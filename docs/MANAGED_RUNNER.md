@@ -28,6 +28,23 @@ GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
 
 ## Установка на узел
 
+Одна команда ставит бинарь, конфигурацию, токен и запускает раннер:
+
+```bash
+# На узле или с рабочей машины
+./deploy/runner/install.sh --url https://taskmesh.example.com --token-file ./runner.token
+```
+
+Токен раннера — отдельная identity с capability `managed_execution`:
+
+```bash
+taskmesh-admin agent --dsn "$TASKMESH_DATABASE_DSN" \
+  --project alpha --name managed-runner \
+  --scope tasks:read,tasks:execute --capability managed_execution
+```
+
+Ручная установка, если скрипт не подходит:
+
 ```bash
 # 1. Бинарь и каталоги
 sudo mkdir -p /opt/taskmesh-runner/{workspaces,logs}
@@ -36,10 +53,7 @@ sudo install -m 0755 taskmesh-runner /opt/taskmesh-runner/taskmesh-runner
 # 2. Конфигурация (см. deploy/runner/config.example.json)
 sudo install -m 0600 config.json /opt/taskmesh-runner/config.json
 
-# 3. Токен раннера: отдельная identity с capability managed_execution
-taskmesh-admin agent --dsn "$TASKMESH_DATABASE_DSN" \
-  --project alpha --name managed-runner \
-  --scope tasks:read,tasks:execute --capability managed_execution
+# 3. Токен
 sudo install -m 0600 token /opt/taskmesh-runner/token
 
 # 4. Запуск
