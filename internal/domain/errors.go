@@ -173,4 +173,6 @@ var (
 	ErrNoActiveRun        = NewError(CodeNoActiveRun, "no active run")
 	ErrRevisionConflict   = NewError(CodeRevisionConflict, "revision conflict")
 	ErrIdempotencyConflic = NewError(CodeIdempotencyConflict, "idempotency conflict")
+	// ErrProjectForbidden is returned when an identity may not access a project.
+	ErrProjectForbidden = NewError(CodeProjectForbidden, "project is not accessible")
 )

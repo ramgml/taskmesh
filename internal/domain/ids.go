@@ -80,6 +80,9 @@ func ParseArtifactID(s string) (ArtifactID, error) {
 // ParseReviewID validates and normalizes a review identifier.
 func ParseReviewID(s string) (ReviewID, error) { return parseID[ReviewID]("review", s) }
 
+// NewGitProfileID generates a new random Git profile identifier.
+func NewGitProfileID() GitProfileID { return GitProfileID(newUUID()) }
+
 // ParseGitProfileID validates and normalizes a Git profile identifier.
 func ParseGitProfileID(s string) (GitProfileID, error) {
 	return parseID[GitProfileID]("git_profile", s)

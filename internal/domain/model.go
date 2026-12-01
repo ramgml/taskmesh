@@ -222,6 +222,7 @@ type ReviewFinding struct {
 type GitProfile struct {
 	ID              GitProfileID `json:"id"`
 	ProjectID       ProjectID    `json:"project_id"`
+	Name            string       `json:"name"`
 	SourceRemote    string       `json:"source_remote"`
 	ResultRemote    string       `json:"result_remote"`
 	TargetBranch    string       `json:"target_branch"`
@@ -241,7 +242,7 @@ type Project struct {
 
 // Agent is a registered logical identity.
 type Agent struct {
-	ID           ProjectID    `json:"id"`
+	ID           AgentID      `json:"id"`
 	ProjectID    ProjectID    `json:"project_id"`
 	Name         string       `json:"name"`
 	Scopes       []Scope      `json:"scopes"`

@@ -6,7 +6,8 @@
 -- +goose Up
 -- +goose StatementBegin
 
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
+-- gen_random_uuid() is a core PostgreSQL function since version 13, so the
+-- schema does not depend on any extension.
 
 -- ---------------------------------------------------------------- projects --
 
