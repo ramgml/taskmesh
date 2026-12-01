@@ -166,8 +166,10 @@ func New(t *testing.T, opts Options) *Harness {
 	poolCfg.MaxConns = opts.MaxConns
 	if poolCfg.MaxConns == 0 {
 		// The concurrency tests open many transactions at once, so the
-		// pool must be larger than the default of a single CPU core.
-		poolCfg.MaxConns = 64
+		// pool must be larger than the default of a single CPU core. The
+		// value stays moderate: the packages of a test run share the
+		// connection limit of the server.
+		poolCfg.MaxConns = 24
 	}
 	poolCfg.MinConns = 1
 

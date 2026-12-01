@@ -7,10 +7,12 @@ package eventstore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/taskmesh/taskmesh/internal/domain"
@@ -29,6 +31,9 @@ type Event struct {
 	AgentID *domain.AgentID
 	// Type is the event type.
 	Type string
+	// ClientEventID makes the event idempotent. A second event with the
+	// same identifier of the same run is rejected.
+	ClientEventID *string
 	// Data is the structured payload of the event.
 	Data map[string]any
 	// CreatedAt is the database timestamp of the event.
@@ -52,6 +57,20 @@ const (
 	TypeRunProgress   = "run.progress"
 )
 
+// ErrDuplicateClientEvent is returned when an event with the same client
+// event id already exists for the run.
+var ErrDuplicateClientEvent = errors.New("eventstore: duplicate client event id")
+
+// isUniqueViolation reports whether the error is a unique constraint
+// violation.
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "23505"
+	}
+	return false
+}
+
 // Repository is the event persistence.
 type Repository struct {
 	pool *pgxpool.Pool
@@ -72,16 +91,31 @@ func (r *Repository) Append(ctx context.Context, tx pgx.Tx, event Event) (Event,
 		return Event{}, fmt.Errorf("eventstore: encode event data: %w", err)
 	}
 
+	// The insert runs inside a savepoint: a duplicate client event id
+	// aborts the statement, and an aborted statement would abort the
+	// whole transaction of the caller.
+	nested, err := tx.Begin(ctx)
+	if err != nil {
+		return Event{}, fmt.Errorf("eventstore: begin savepoint: %w", err)
+	}
+
 	var stored Event
-	err = tx.QueryRow(ctx,
-		`INSERT INTO task_events (task_id, run_id, agent_id, type, data)
-		 VALUES ($1, $2, $3, $4, $5)
+	err = nested.QueryRow(ctx,
+		`INSERT INTO task_events (task_id, run_id, agent_id, type, data, client_event_id)
+		 VALUES ($1, $2, $3, $4, $5, $6)
 		 RETURNING cursor, task_id, run_id, agent_id, type, data, created_at`,
-		event.TaskID, event.RunID, event.AgentID, event.Type, data).
+		event.TaskID, event.RunID, event.AgentID, event.Type, data, event.ClientEventID).
 		Scan(&stored.Cursor, &stored.TaskID, &stored.RunID, &stored.AgentID,
 			&stored.Type, &data, &stored.CreatedAt)
 	if err != nil {
+		_ = nested.Rollback(ctx)
+		if isUniqueViolation(err) {
+			return Event{}, ErrDuplicateClientEvent
+		}
 		return Event{}, fmt.Errorf("eventstore: append event: %w", err)
+	}
+	if err := nested.Commit(ctx); err != nil {
+		return Event{}, fmt.Errorf("eventstore: release savepoint: %w", err)
 	}
 	if err := json.Unmarshal(data, &stored.Data); err != nil {
 		return Event{}, fmt.Errorf("eventstore: decode event data: %w", err)

@@ -303,12 +303,19 @@ CREATE TABLE task_events (
     agent_id   uuid        REFERENCES agents (id) ON DELETE SET NULL,
     type       text        NOT NULL,
     data       jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    -- A client supplied identifier makes a progress event idempotent.
+    client_event_id text,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE INDEX task_events_task_cursor_idx ON task_events (task_id, cursor);
 CREATE INDEX task_events_run_cursor_idx ON task_events (run_id, cursor);
 CREATE INDEX task_events_cursor_idx ON task_events (cursor);
+
+-- A progress event with a client event id is written exactly once.
+CREATE UNIQUE INDEX task_events_client_event_idx
+    ON task_events (run_id, client_event_id)
+    WHERE client_event_id IS NOT NULL;
 
 -- --------------------------------------------------------------- artifacts --
 
