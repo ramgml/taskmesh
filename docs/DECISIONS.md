@@ -79,3 +79,11 @@
 **Решение.** В baseline используются один API service, PostgreSQL, Caddy и Docker Compose. Redis, Kafka, Kubernetes и отдельный scheduler отложены.
 
 **Причина.** Основные гарантии уже обеспечиваются транзакциями PostgreSQL; дополнительная распределённая инфраструктура увеличила бы число failure modes без доказанной нагрузки.
+
+## D13. Go как implementation baseline
+
+**Решение.** Server, Remote MCP, универсальный `taskmesh-mcp` и administrative CLI реализуются на Go в одном module с отдельными entrypoints. Reference toolchain — Go `1.27.4`.
+
+**Причина.** Статические binaries упрощают VPS deployment и установку generic MCP client; язык подходит для concurrent network services и позволяет не смешивать несколько runtime.
+
+**Ограничение.** Go concurrency не заменяет PostgreSQL transactions. Ownership, fencing и locks остаются database-enforced. OpenAPI contract проверяется generated bindings и/или contract tests, поскольку Go HTTP API сам по себе не гарантирует синхронизацию схемы.

@@ -33,13 +33,14 @@ TaskMesh — harness-neutral сервер задач для параллельн
 - [Архитектурные решения](docs/DECISIONS.md) — выбранные варианты и их компромиссы;
 - [AGENTS.md](AGENTS.md) — правила для дальнейшей разработки.
 
-## Предлагаемый стек реализации
+## Технологический baseline
 
-- Python, FastAPI, SQLAlchemy и Alembic;
-- PostgreSQL;
-- Remote MCP через Streamable HTTP и универсальный stdio MCP client;
-- Docker Compose на VPS;
-- Caddy для TLS termination.
+- Go `1.27+`; reference toolchain — `1.27.4`;
+- `net/http` и OpenAPI-first contract;
+- PostgreSQL, `pgx` и `goose` migrations;
+- официальный MCP Go SDK для Remote MCP и универсального stdio client;
+- отдельные binaries для server, `taskmesh-mcp` и `taskmesh-admin`;
+- Docker Compose на VPS и Caddy для TLS termination.
 
 Точные версии и API библиотек проверяются по актуальной документации перед реализацией.
 

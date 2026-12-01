@@ -912,18 +912,20 @@ API service SHOULD быть stateless, чтобы допустить репли�
 
 Для первой реализации фиксируется:
 
-- Python;
-- FastAPI;
-- SQLAlchemy;
-- Alembic;
-- PostgreSQL;
-- официальный/поддерживаемый MCP SDK после проверки актуальной документации;
-- универсальный `taskmesh-mcp` stdio client и встроенная `taskmesh-admin` CLI;
+- Go `1.27+`; reference development toolchain — `1.27.4`;
+- `net/http` для HTTP server;
+- OpenAPI-first contract; generated bindings и/или contract tests MUST исключать расхождение document и handlers;
+- PostgreSQL driver `pgx`;
+- `goose` для migrations;
+- официальный MCP Go SDK после проверки актуальной документации;
+- один Go module с отдельными entrypoints `taskmesh-server`, `taskmesh-mcp` и `taskmesh-admin`;
 - Docker Compose;
 - Caddy;
-- pytest для тестов.
+- `go test` и `go test -race` для unit/in-process tests, реальные PostgreSQL integration/concurrency tests обязательны.
 
-Выбор конкретных версий, async/sync database driver и способа запуска MCP SDK выполняется по актуальной документации на момент реализации и не меняет предметный протокол.
+Go concurrency MUST NOT использоваться как замена PostgreSQL ownership: goroutines, channels и in-memory mutexes не координируют глобальный claim.
+
+Точные library versions, HTTP/OpenAPI code generation approach и MCP SDK setup выбираются по актуальной документации на момент реализации и не меняют предметный протокол.
 
 ## 28. MVP scope
 
