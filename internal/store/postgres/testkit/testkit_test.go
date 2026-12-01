@@ -90,7 +90,7 @@ func TestHarnessInsertRowAndTruncate(t *testing.T) {
 	})
 
 	id := h.InsertRow("testkit_fixtures", []string{"name"}, []any{"row"})
-	if id == 0 {
+	if id == "" {
 		t.Fatal("expected non-zero id")
 	}
 

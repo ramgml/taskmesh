@@ -257,11 +257,12 @@ func (h *Harness) Truncate(tables ...string) {
 }
 
 // InsertRow inserts one row into the given table using the supplied column
-// values and returns the generated identity value, if any.
+// values and returns the value of the "id" column.
 //
 // The helper is intentionally generic: it lets a task own its own fixtures
-// without the harness knowing the production schema.
-func (h *Harness) InsertRow(table string, columns []string, values []any) int64 {
+// without the harness knowing the production schema. Identifiers are
+// returned as strings because TaskMesh uses UUID primary keys.
+func (h *Harness) InsertRow(table string, columns []string, values []any) string {
 	h.t.Helper()
 	if len(columns) != len(values) {
 		h.t.Fatalf("testkit: column/value count mismatch for %s", table)
@@ -286,7 +287,7 @@ func (h *Harness) InsertRow(table string, columns []string, values []any) int64 
 		strings.Join(quotedCols, ", "),
 		strings.Join(placeholders, ", "))
 
-	var id int64
+	var id string
 	if err := h.Pool.QueryRow(ctxBackground(), query, args...).Scan(&id); err != nil {
 		h.t.Fatalf("testkit: insert into %s: %v", table, err)
 	}
