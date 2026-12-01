@@ -144,6 +144,16 @@ CREATE TABLE task_runs (
     workspace_id       text,
     continuation_of    uuid        REFERENCES task_runs (id) ON DELETE SET NULL,
     review_id          uuid,
+    -- The Git handoff is allocated at claim time and never changes
+    -- afterwards. The result manifest of the run is stored separately in
+    -- run_git_results.
+    git_profile_id     uuid        REFERENCES project_git_profiles (id) ON DELETE RESTRICT,
+    source_remote      text,
+    result_remote      text,
+    target_branch      text,
+    result_ref         text,
+    base_commit        text,
+    delivery           text,
     verification_level text        NOT NULL DEFAULT 'self_reported',
     result             jsonb,
     error              jsonb,
