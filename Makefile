@@ -1,0 +1,60 @@
+# TaskMesh developer commands.
+#
+# Targets:
+#   make fmt         gofmt all Go files
+#   make test        unit tests (no external services required)
+#   make race        unit tests with the race detector
+#   make integration PostgreSQL integration tests (requires TEST_DATABASE_URL)
+#   make build       build all binaries into bin/
+#   make smoke       build + run each binary with -version
+#   make check       fmt check, vet, unit tests, race tests
+#   make integration-all  full integration suite (see scripts/integration.sh)
+
+GO ?= go
+BIN_DIR ?= bin
+TEST_DATABASE_URL ?= postgres://taskmesh:taskmesh@127.0.0.1:55432/taskmesh?sslmode=disable
+LDFLAGS ?= -X github.com/taskmesh/taskmesh/internal/buildinfo.Commit=$(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+
+GO_FILES := $(shell find . -name '*.go' -not -path './bin/*')
+
+.PHONY: all fmt fmt-check vet test race integration build smoke check tidy clean
+
+all: check
+
+fmt:
+	$(GO) fmt ./...
+
+fmt-check:
+	@out="$$(gofmt -l $(GO_FILES))"; \
+	if [ -n "$$out" ]; then echo "gofmt needed for:"; echo "$$out"; exit 1; fi
+
+vet:
+	$(GO) vet ./...
+
+test:
+	$(GO) test ./...
+
+race:
+	$(GO) test -race ./...
+
+integration:
+	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" ./scripts/integration.sh
+
+build:
+	mkdir -p $(BIN_DIR)
+	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-server ./cmd/taskmesh-server
+	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-mcp ./cmd/taskmesh-mcp
+	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-admin ./cmd/taskmesh-admin
+
+smoke: build
+	./$(BIN_DIR)/taskmesh-server -version
+	./$(BIN_DIR)/taskmesh-mcp -version
+	./$(BIN_DIR)/taskmesh-admin -version
+
+check: fmt-check vet test race
+
+tidy:
+	$(GO) mod tidy
+
+clean:
+	rm -rf $(BIN_DIR)
