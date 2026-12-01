@@ -9,6 +9,8 @@
 #   make smoke       build + run each binary with -version
 #   make check       fmt check, vet, unit tests, race tests
 #   make integration-all  full integration suite (see scripts/integration.sh)
+#   make docker           build the API image
+#   make backup           back up the database and the artifacts
 
 GO ?= go
 BIN_DIR ?= bin
@@ -17,7 +19,7 @@ LDFLAGS ?= -X github.com/taskmesh/taskmesh/internal/buildinfo.Commit=$(shell git
 
 GO_FILES := $(shell find . -name '*.go' -not -path './bin/*')
 
-.PHONY: all fmt fmt-check vet test race integration build smoke check tidy clean
+.PHONY: all fmt fmt-check vet test race integration build smoke check tidy clean docker backup restore
 
 all: check
 
@@ -56,6 +58,15 @@ check: fmt-check vet test race
 
 tidy:
 	$(GO) mod tidy
+
+docker:
+	docker build -f deploy/Dockerfile -t taskmesh:local .
+
+backup:
+	./scripts/backup.sh
+
+restore:
+	./scripts/restore.sh
 
 clean:
 	rm -rf $(BIN_DIR)

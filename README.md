@@ -27,7 +27,11 @@ TaskMesh — harness-neutral сервер задач для параллельн
 
 ## Статус
 
-Спецификация `v0.1` зафиксирована, реализация идёт по атомарному плану. Готово: доменная модель и правила переходов (IMP-002), схема PostgreSQL (IMP-101), конфигурация и наблюдаемость (IMP-103), bearer authentication и авторизация (IMP-104), идемпотентный store запросов (IMP-105), persistence задач, runs, событий, Git-результатов, reviews и artifacts (IMP-106), административный CLI (IMP-201).
+Спецификация `v0.1` зафиксирована, реализация идёт по атомарному плану.
+
+Готово: доменная модель и правила переходов (IMP-002), схема PostgreSQL (IMP-101), конфигурация и наблюдаемость (IMP-103), bearer authentication и авторизация (IMP-104), идемпотентный store запросов (IMP-105), persistence задач, runs, событий, Git-результатов, reviews и artifacts (IMP-106), административный CLI (IMP-201), task-команды и dependency propagation (IMP-202), workspace и resource locks (IMP-203), Git handoff, dependency inputs и continuation (IMP-208), атомарный claim с fencing и takeover (IMP-204), ownership protocol, heartbeat и progress (IMP-205), complete/fail/block/release (IMP-206), cancel/review/resolve/requeue (IMP-207), artifact storage (IMP-301), OpenAPI-контракт (IMP-003), REST и MCP транспорты (IMP-401–405, IMP-501–505), протокол агента (IMP-506), deployment и backup (IMP-601, IMP-602) и acceptance-сценарии (IMP-701).
+
+Проверки: `gofmt`, `go vet`, unit-тесты, `-race` и integration-тесты на реальном PostgreSQL 17.
 
 ## Документы
 
@@ -46,6 +50,25 @@ TaskMesh — harness-neutral сервер задач для параллельн
 - Docker Compose на VPS и Caddy для TLS termination.
 
 Точные версии и API библиотек проверяются по актуальной документации перед реализацией.
+
+## Запуск
+
+```text
+# PostgreSQL и API
+docker compose -f deploy/docker-compose.yml up -d --build
+
+# Bootstrap чистого контура
+docker compose -f deploy/docker-compose.yml exec api taskmesh-admin bootstrap \
+  --project alpha --agent worker --scope tasks:read,tasks:create,tasks:execute
+```
+
+REST доступен на `/v1`, Remote MCP — на `/mcp`. Универсальный stdio client подключается к тем же серверам:
+
+```text
+taskmesh-mcp --url https://<domain>/mcp --token <token>
+```
+
+Инструкции для агента: [docs/AGENT_PROTOCOL.md](docs/AGENT_PROTOCOL.md). Контракт: [api/openapi.yaml](api/openapi.yaml).
 
 ## Административный CLI
 
