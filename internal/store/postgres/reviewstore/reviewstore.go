@@ -29,7 +29,10 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 // The review and the findings are written in one transaction, so a review
 // never exists without its findings.
 func (r *Repository) Save(ctx context.Context, tx pgx.Tx, review domain.Review) (domain.Review, error) {
-	var stored domain.Review
+	var (
+		stored domain.Review
+		head   *string
+	)
 	err := tx.QueryRow(ctx,
 		`INSERT INTO task_reviews (id, task_id, run_id, task_revision, head_commit,
 			reviewer_id, decision, summary)
@@ -39,10 +42,13 @@ func (r *Repository) Save(ctx context.Context, tx pgx.Tx, review domain.Review) 
 		review.ID, review.TaskID, review.RunID, review.TaskRevision, review.HeadCommit,
 		review.ReviewerID, string(review.Decision), review.Summary).
 		Scan(&stored.ID, &stored.TaskID, &stored.RunID, &stored.TaskRevision,
-			&stored.HeadCommit, &stored.ReviewerID, &stored.Decision, &stored.Summary,
+			&head, &stored.ReviewerID, &stored.Decision, &stored.Summary,
 			&stored.CreatedAt)
 	if err != nil {
 		return domain.Review{}, fmt.Errorf("reviewstore: save review: %w", err)
+	}
+	if head != nil {
+		stored.HeadCommit = *head
 	}
 
 	stored.Findings = make([]domain.ReviewFinding, 0, len(review.Findings))
@@ -230,15 +236,19 @@ func scanReviewRow(row rowScanner) (domain.Review, error) {
 	var (
 		review   domain.Review
 		decision string
+		head     *string
 	)
 	err := row.Scan(&review.ID, &review.TaskID, &review.RunID, &review.TaskRevision,
-		&review.HeadCommit, &review.ReviewerID, &decision, &review.Summary,
+		&head, &review.ReviewerID, &decision, &review.Summary,
 		&review.CreatedAt)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return domain.Review{}, domain.ErrNotFound
 		}
 		return domain.Review{}, fmt.Errorf("reviewstore: scan review: %w", err)
+	}
+	if head != nil {
+		review.HeadCommit = *head
 	}
 	review.Decision = domain.ReviewDecision(decision)
 	review.Findings = []domain.ReviewFinding{}
