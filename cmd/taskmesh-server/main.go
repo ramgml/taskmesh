@@ -1,12 +1,32 @@
-// Command taskmesh-server serves the TaskMesh REST/OpenAPI and Remote MCP API.
+// Command taskmesh-server serves the TaskMesh REST/OpenAPI and Remote MCP
+// API.
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 
+	"github.com/taskmesh/taskmesh/internal/app"
+	"github.com/taskmesh/taskmesh/internal/artifacts"
+	"github.com/taskmesh/taskmesh/internal/auth"
 	"github.com/taskmesh/taskmesh/internal/buildinfo"
+	"github.com/taskmesh/taskmesh/internal/config"
+	"github.com/taskmesh/taskmesh/internal/httpapi"
+	"github.com/taskmesh/taskmesh/internal/logging"
+	"github.com/taskmesh/taskmesh/internal/mcpserver"
+	"github.com/taskmesh/taskmesh/internal/service/claim"
+	"github.com/taskmesh/taskmesh/internal/service/commands"
+	"github.com/taskmesh/taskmesh/internal/service/runs"
+	"github.com/taskmesh/taskmesh/internal/service/tasks"
+	"github.com/taskmesh/taskmesh/internal/store/postgres"
+	pgauth "github.com/taskmesh/taskmesh/internal/store/postgres/auth"
 )
 
 func main() {
@@ -18,6 +38,106 @@ func main() {
 		return
 	}
 
-	fmt.Fprintln(os.Stderr, "taskmesh-server: HTTP and MCP listeners are not implemented yet (see docs/IMPLEMENTATION_PLAN.md, IMP-401/IMP-501).")
-	os.Exit(1)
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "taskmesh-server: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	logger := logging.Logger(logging.Config{
+		Level:  cfg.Logging.Level,
+		Format: cfg.Logging.Format,
+	})
+
+	ctx, stop := signal.NotifyContext(context.Background(),
+		os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := postgres.Connect(ctx, postgres.Config{
+		DSN:             cfg.Database.DSN,
+		MaxConns:        cfg.Database.MaxConns,
+		MinConns:        cfg.Database.MinConns,
+		ConnectTimeout:  cfg.Database.ConnectTimeout,
+		ApplicationName: "taskmesh-server",
+	})
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	storage, err := artifacts.NewLocalStorage(cfg.Artifacts.RootDir)
+	if err != nil {
+		return err
+	}
+
+	version := buildinfo.Current()
+	health := app.NewHealthHandler(pool, cfg.Database.ConnectTimeout, version.Version)
+	health.SetReady(false)
+
+	authenticator := &auth.Authenticator{Store: pgauth.NewStore(pool)}
+
+	taskService := tasks.NewService(pool)
+	claimService := claim.NewService(pool)
+	runService := runs.NewService(pool)
+	commandService := commands.NewService(pool)
+	artifactService := artifacts.NewService(pool, storage)
+
+	restHandler := httpapi.New(httpapi.Dependencies{
+		Tasks:     taskService,
+		Claims:    claimService,
+		Runs:      runService,
+		Commands:  commandService,
+		Artifacts: artifactService,
+		Auth:      authenticator,
+		Health:    health,
+	})
+
+	mcpHandler := mcpserver.Handler(mcpserver.Dependencies{
+		Tasks:     taskService,
+		Claims:    claimService,
+		Runs:      runService,
+		Commands:  commandService,
+		Artifacts: artifactService,
+		Auth:      authenticator,
+	})
+
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", mcpHandler)
+	mux.Handle("/v1/", restHandler)
+	mux.Handle("/healthz", restHandler)
+	mux.Handle("/readyz", restHandler)
+
+	handler := mux
+
+	server := &app.Server{
+		ListenAddr:      cfg.HTTP.Addr,
+		Handler:         handler,
+		Logger:          logger,
+		ReadTimeout:     cfg.HTTP.ReadTimeout,
+		WriteTimeout:    cfg.HTTP.WriteTimeout,
+		IdleTimeout:     cfg.HTTP.IdleTimeout,
+		ShutdownTimeout: cfg.HTTP.ShutdownTimeout,
+	}
+	if err := server.Listen(); err != nil {
+		return err
+	}
+
+	health.SetReady(true)
+	logger.Info("taskmesh-server started",
+		slog.String("address", server.BoundAddr()),
+		slog.String("version", version.Version),
+		slog.String("commit", version.Commit),
+	)
+
+	if err := server.Serve(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	logger.Info("taskmesh-server stopped")
+	return nil
 }

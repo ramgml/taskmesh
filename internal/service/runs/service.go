@@ -491,3 +491,27 @@ func optional(value string) *string {
 	}
 	return &value
 }
+
+// GitHandoff returns the public Git handoff of a run.
+//
+// The read model never contains credentials: the reviewer fetches the result
+// with its own credentials (SPEC §26 GIT-004).
+func (s *Service) GitHandoff(ctx context.Context, principal *auth.Principal,
+	runID domain.RunID) (githandoff.ReviewerHandoff, error) {
+
+	if err := principal.RequireScope(domain.ScopeTasksRead); err != nil {
+		return githandoff.ReviewerHandoff{}, err
+	}
+	run, err := s.runs.Get(ctx, runID)
+	if err != nil {
+		return githandoff.ReviewerHandoff{}, err
+	}
+	task, err := s.tasks.Get(ctx, run.TaskID)
+	if err != nil {
+		return githandoff.ReviewerHandoff{}, err
+	}
+	if err := principal.RequireProject(task.ProjectID); err != nil {
+		return githandoff.ReviewerHandoff{}, err
+	}
+	return s.git.HandoffForRun(ctx, runID)
+}

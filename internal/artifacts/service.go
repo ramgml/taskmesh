@@ -501,3 +501,20 @@ func mediaType(value string) string {
 	}
 	return value
 }
+
+// Metadata returns the metadata of an artifact without its content.
+func (s *Service) Metadata(ctx context.Context, principal *auth.Principal,
+	artifactID domain.ArtifactID) (domain.Artifact, error) {
+
+	if err := principal.RequireScope(domain.ScopeTasksRead); err != nil {
+		return domain.Artifact{}, err
+	}
+	artifact, err := s.artifacts.ByID(ctx, artifactID)
+	if err != nil {
+		return domain.Artifact{}, err
+	}
+	if artifact.ProjectID != principal.ProjectID {
+		return domain.Artifact{}, domain.ErrProjectForbidden
+	}
+	return artifact, nil
+}

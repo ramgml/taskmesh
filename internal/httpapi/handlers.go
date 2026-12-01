@@ -1,0 +1,1180 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/taskmesh/taskmesh/internal/app"
+	"github.com/taskmesh/taskmesh/internal/artifacts"
+	"github.com/taskmesh/taskmesh/internal/auth"
+	"github.com/taskmesh/taskmesh/internal/domain"
+	"github.com/taskmesh/taskmesh/internal/service/claim"
+	"github.com/taskmesh/taskmesh/internal/service/commands"
+	"github.com/taskmesh/taskmesh/internal/service/runs"
+	"github.com/taskmesh/taskmesh/internal/service/tasks"
+	"github.com/taskmesh/taskmesh/internal/store/postgres"
+	"github.com/taskmesh/taskmesh/internal/store/postgres/eventstore"
+)
+
+// Dependencies are the services of the HTTP transport.
+type Dependencies struct {
+	// Tasks is the task service.
+	Tasks *tasks.Service
+	// Claims is the claim service.
+	Claims *claim.Service
+	// Runs is the run service.
+	Runs *runs.Service
+	// Commands is the command service.
+	Commands *commands.Service
+	// Artifacts is the artifact service.
+	Artifacts *artifacts.Service
+	// Auth authenticates the requests.
+	Auth *auth.Authenticator
+	// Health serves the liveness and readiness endpoints.
+	Health *app.HealthHandler
+}
+
+// New builds the HTTP handler of the API.
+func New(deps Dependencies) http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /healthz", deps.Health.Liveness)
+	mux.HandleFunc("GET /readyz", deps.Health.Readiness)
+
+	handler := &handler{deps: deps}
+
+	mux.Handle("POST /v1/tasks", handler.authenticated(handler.createTask))
+	mux.Handle("GET /v1/tasks", handler.authenticated(handler.listTasks))
+	mux.Handle("GET /v1/tasks/{id}", handler.authenticated(handler.getTask))
+	mux.Handle("PATCH /v1/tasks/{id}", handler.authenticated(handler.updateTask))
+	mux.Handle("POST /v1/tasks/{id}/subtasks", handler.authenticated(handler.createSubtask))
+	mux.Handle("POST /v1/tasks/{id}/dependencies", handler.authenticated(handler.addDependency))
+	mux.Handle("DELETE /v1/tasks/{id}/dependencies", handler.authenticated(handler.removeDependency))
+	mux.Handle("POST /v1/tasks/{id}/cancel", handler.authenticated(handler.cancelTask))
+	mux.Handle("POST /v1/tasks/{id}/resolve", handler.authenticated(handler.resolveTask))
+	mux.Handle("POST /v1/tasks/{id}/requeue", handler.authenticated(handler.requeueTask))
+	mux.Handle("POST /v1/tasks/{id}/review", handler.authenticated(handler.reviewTask))
+	mux.Handle("POST /v1/claims", handler.authenticated(handler.claim))
+	mux.Handle("POST /v1/runs/{id}/heartbeat", handler.authenticated(handler.heartbeat))
+	mux.Handle("POST /v1/runs/{id}/events", handler.authenticated(handler.progress))
+	mux.Handle("POST /v1/runs/{id}/complete", handler.authenticated(handler.complete))
+	mux.Handle("POST /v1/runs/{id}/fail", handler.authenticated(handler.fail))
+	mux.Handle("POST /v1/runs/{id}/block", handler.authenticated(handler.block))
+	mux.Handle("POST /v1/runs/{id}/release", handler.authenticated(handler.release))
+	mux.Handle("GET /v1/runs/{id}/git-handoff", handler.authenticated(handler.gitHandoff))
+	mux.Handle("POST /v1/runs/{id}/artifacts", handler.authenticated(handler.uploadArtifact))
+	mux.Handle("GET /v1/artifacts/{id}", handler.authenticated(handler.getArtifact))
+	mux.Handle("GET /v1/artifacts/{id}/content", handler.authenticated(handler.downloadArtifact))
+	mux.Handle("GET /v1/events", handler.authenticated(handler.listEvents))
+
+	return mux
+}
+
+// handler holds the services of the API.
+type handler struct {
+	deps Dependencies
+}
+
+// principalKey is the context key of the authenticated identity.
+type principalKey struct{}
+
+// authenticated wraps a handler with the bearer authentication.
+func (h *handler) authenticated(next func(http.ResponseWriter, *http.Request, *auth.Principal)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		principal, err := h.deps.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		next(w, r, principal)
+	})
+}
+
+// taskCreateBody is the body of a task creation.
+type taskCreateBody struct {
+	Title                string         `json:"title"`
+	Instructions         string         `json:"instructions"`
+	AcceptanceCriteria   []string       `json:"acceptance_criteria"`
+	DependsOn            []string       `json:"depends_on"`
+	Priority             int            `json:"priority"`
+	RequiredCapabilities []string       `json:"required_capabilities"`
+	ExecutionPolicy      string         `json:"execution_policy"`
+	ReviewPolicy         string         `json:"review_policy"`
+	WorkspaceMode        string         `json:"workspace_mode"`
+	ExclusiveResources   []string       `json:"exclusive_resources"`
+	MaxAttempts          int            `json:"max_attempts"`
+	LeaseSeconds         int            `json:"lease_seconds"`
+	AvailableAt          *string        `json:"available_at"`
+	Context              map[string]any `json:"context"`
+	GitProfileID         *string        `json:"git_profile_id"`
+	BaseCommit           string         `json:"base_commit"`
+	AssignmentPolicy     string         `json:"assignment_policy"`
+	PreferredAgentID     *string        `json:"preferred_agent_id"`
+	PreferredUntil       *string        `json:"preferred_until"`
+	RequestKey           string         `json:"request_key"`
+}
+
+// createTask answers POST /v1/tasks.
+func (h *handler) createTask(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	var body taskCreateBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	request, err := body.toCreateRequest(requestKey(r, body.RequestKey))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	task, err := h.deps.Tasks.Create(r.Context(), principal, request)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, task)
+}
+
+// toCreateRequest converts the body of a task creation.
+func (b taskCreateBody) toCreateRequest(key domain.RequestKey) (tasks.CreateRequest, error) {
+	dependencies := make([]domain.TaskID, 0, len(b.DependsOn))
+	for _, value := range b.DependsOn {
+		dependencies = append(dependencies, domain.TaskID(value))
+	}
+
+	request := tasks.CreateRequest{
+		Title:                b.Title,
+		Instructions:         b.Instructions,
+		AcceptanceCriteria:   b.AcceptanceCriteria,
+		DependsOn:            dependencies,
+		Priority:             b.Priority,
+		RequiredCapabilities: capabilitySlice(b.RequiredCapabilities),
+		ExecutionPolicy:      domain.ExecutionPolicy(b.ExecutionPolicy),
+		ReviewPolicy:         domain.ReviewPolicy(b.ReviewPolicy),
+		WorkspaceMode:        domain.WorkspaceMode(b.WorkspaceMode),
+		ExclusiveResources:   b.ExclusiveResources,
+		MaxAttempts:          b.MaxAttempts,
+		LeaseSeconds:         b.LeaseSeconds,
+		Context:              b.Context,
+		BaseCommit:           b.BaseCommit,
+		AssignmentPolicy:     domain.AssignmentPolicy(b.AssignmentPolicy),
+		RequestKey:           key,
+	}
+	if b.GitProfileID != nil {
+		value := domain.GitProfileID(*b.GitProfileID)
+		request.GitProfileID = &value
+	}
+	if b.PreferredAgentID != nil {
+		value := domain.AgentID(*b.PreferredAgentID)
+		request.PreferredAgentID = &value
+	}
+	if b.AvailableAt != nil {
+		parsed, err := parseTime(*b.AvailableAt)
+		if err != nil {
+			return tasks.CreateRequest{}, err
+		}
+		request.AvailableAt = &parsed
+	}
+	if b.PreferredUntil != nil {
+		parsed, err := parseTime(*b.PreferredUntil)
+		if err != nil {
+			return tasks.CreateRequest{}, err
+		}
+		request.PreferredUntil = &parsed
+	}
+	return request, nil
+}
+
+// listTasks answers GET /v1/tasks.
+func (h *handler) listTasks(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	filter := tasks.ListFilter{
+		Limit: queryInt(r, "limit", 0),
+	}
+
+	statuses := stringSlice(r.URL.Query().Get("status"))
+	for _, status := range statuses {
+		filter.Statuses = append(filter.Statuses, domain.TaskStatus(status))
+	}
+	if parent := strings.TrimSpace(r.URL.Query().Get("parent_task_id")); parent != "" {
+		value := domain.TaskID(parent)
+		filter.ParentTaskID = &value
+	}
+	if only := strings.TrimSpace(r.URL.Query().Get("only_subtasks")); only == "true" {
+		filter.OnlySubtasks = true
+	}
+	if cursor := strings.TrimSpace(r.URL.Query().Get("cursor")); cursor != "" {
+		parsed, err := postgres.ParseCursor(cursor)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		filter.Cursor = &parsed
+	}
+
+	list, next, err := h.deps.Tasks.List(r.Context(), principal, filter)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tasks":       list,
+		"next_cursor": next.String(),
+	})
+}
+
+// getTask answers GET /v1/tasks/{id}.
+func (h *handler) getTask(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	task, err := h.deps.Tasks.Get(r.Context(), principal, domain.TaskID(id))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	diagnostics, err := h.deps.Tasks.Diagnostics(r.Context(), principal, task.ID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	dependencies, err := h.deps.Tasks.Dependencies(r.Context(), principal, task.ID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task":         task,
+		"diagnostics":  diagnostics,
+		"dependencies": dependencies,
+	})
+}
+
+// taskUpdateBody is the body of a task update.
+type taskUpdateBody struct {
+	ExpectedRevision     int64          `json:"expected_revision"`
+	Title                *string        `json:"title"`
+	Instructions         *string        `json:"instructions"`
+	AcceptanceCriteria   []string       `json:"acceptance_criteria"`
+	Priority             *int           `json:"priority"`
+	RequiredCapabilities []string       `json:"required_capabilities"`
+	ExecutionPolicy      *string        `json:"execution_policy"`
+	ReviewPolicy         *string        `json:"review_policy"`
+	WorkspaceMode        *string        `json:"workspace_mode"`
+	ExclusiveResources   []string       `json:"exclusive_resources"`
+	MaxAttempts          *int           `json:"max_attempts"`
+	AvailableAt          *string        `json:"available_at"`
+	Context              map[string]any `json:"context"`
+	GitProfileID         *string        `json:"git_profile_id"`
+	BaseCommit           *string        `json:"base_commit"`
+	AssignmentPolicy     *string        `json:"assignment_policy"`
+	PreferredAgentID     *string        `json:"preferred_agent_id"`
+	PreferredUntil       *string        `json:"preferred_until"`
+	RequestKey           string         `json:"request_key"`
+}
+
+// updateTask answers PATCH /v1/tasks/{id}.
+func (h *handler) updateTask(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body taskUpdateBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	request := tasks.UpdateRequest{
+		TaskID:           domain.TaskID(id),
+		ExpectedRevision: body.ExpectedRevision,
+		Title:            body.Title,
+		Instructions:     body.Instructions,
+		Priority:         body.Priority,
+		MaxAttempts:      body.MaxAttempts,
+		Context:          body.Context,
+		BaseCommit:       body.BaseCommit,
+		RequestKey:       requestKey(r, body.RequestKey),
+	}
+	if body.AcceptanceCriteria != nil {
+		request.AcceptanceCriteria = body.AcceptanceCriteria
+	}
+	if body.RequiredCapabilities != nil {
+		request.RequiredCapabilities = capabilitySlice(body.RequiredCapabilities)
+	}
+	if body.ExclusiveResources != nil {
+		request.ExclusiveResources = body.ExclusiveResources
+	}
+	if body.ExecutionPolicy != nil {
+		value := domain.ExecutionPolicy(*body.ExecutionPolicy)
+		request.ExecutionPolicy = &value
+	}
+	if body.ReviewPolicy != nil {
+		value := domain.ReviewPolicy(*body.ReviewPolicy)
+		request.ReviewPolicy = &value
+	}
+	if body.WorkspaceMode != nil {
+		value := domain.WorkspaceMode(*body.WorkspaceMode)
+		request.WorkspaceMode = &value
+	}
+	if body.AssignmentPolicy != nil {
+		value := domain.AssignmentPolicy(*body.AssignmentPolicy)
+		request.AssignmentPolicy = &value
+	}
+	if body.GitProfileID != nil {
+		value := domain.GitProfileID(*body.GitProfileID)
+		request.GitProfileID = &value
+	}
+	if body.PreferredAgentID != nil {
+		value := domain.AgentID(*body.PreferredAgentID)
+		request.PreferredAgentID = &value
+	}
+	if body.AvailableAt != nil {
+		parsed, err := parseTime(*body.AvailableAt)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		request.AvailableAt = &parsed
+	}
+	if body.PreferredUntil != nil {
+		parsed, err := parseTime(*body.PreferredUntil)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		request.PreferredUntil = &parsed
+	}
+
+	task, err := h.deps.Tasks.Update(r.Context(), principal, request)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+// createSubtask answers POST /v1/tasks/{id}/subtasks.
+func (h *handler) createSubtask(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body taskCreateBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+	request, err := body.toCreateRequest(requestKey(r, body.RequestKey))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	task, err := h.deps.Tasks.CreateSubtask(r.Context(), principal, domain.TaskID(id), request)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, task)
+}
+
+// dependencyBody is the body of a dependency change.
+type dependencyBody struct {
+	DependsOnID string `json:"depends_on_id"`
+}
+
+// addDependency answers POST /v1/tasks/{id}/dependencies.
+func (h *handler) addDependency(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body dependencyBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+	if strings.TrimSpace(body.DependsOnID) == "" {
+		writeError(w, errorf(domain.CodeInvalidRequest, "depends_on_id is required"))
+		return
+	}
+
+	task, err := h.deps.Tasks.AddDependency(r.Context(), principal,
+		domain.TaskID(id), domain.TaskID(body.DependsOnID))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+// removeDependency answers DELETE /v1/tasks/{id}/dependencies.
+func (h *handler) removeDependency(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body dependencyBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+	if strings.TrimSpace(body.DependsOnID) == "" {
+		writeError(w, errorf(domain.CodeInvalidRequest, "depends_on_id is required"))
+		return
+	}
+
+	task, err := h.deps.Tasks.RemoveDependency(r.Context(), principal,
+		domain.TaskID(id), domain.TaskID(body.DependsOnID))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+// cancelBody is the body of a cancel command.
+type cancelBody struct {
+	Reason     string `json:"reason"`
+	RequestKey string `json:"request_key"`
+}
+
+// cancelTask answers POST /v1/tasks/{id}/cancel.
+func (h *handler) cancelTask(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body cancelBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	task, err := h.deps.Commands.Cancel(r.Context(), principal, commands.CancelRequest{
+		TaskID:     domain.TaskID(id),
+		Reason:     body.Reason,
+		RequestKey: requestKey(r, body.RequestKey),
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+// resolveBody is the body of a resolve command.
+type resolveBody struct {
+	Decision   string `json:"decision"`
+	RequestKey string `json:"request_key"`
+}
+
+// resolveTask answers POST /v1/tasks/{id}/resolve.
+func (h *handler) resolveTask(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body resolveBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	task, err := h.deps.Commands.Resolve(r.Context(), principal, commands.ResolveRequest{
+		TaskID:     domain.TaskID(id),
+		Decision:   body.Decision,
+		RequestKey: requestKey(r, body.RequestKey),
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+// requeueBody is the body of a requeue command.
+type requeueBody struct {
+	AdditionalAttempts int    `json:"additional_attempts"`
+	Reason             string `json:"reason"`
+	RequestKey         string `json:"request_key"`
+}
+
+// requeueTask answers POST /v1/tasks/{id}/requeue.
+func (h *handler) requeueTask(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body requeueBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	task, err := h.deps.Commands.Requeue(r.Context(), principal, commands.RequeueRequest{
+		TaskID:             domain.TaskID(id),
+		AdditionalAttempts: body.AdditionalAttempts,
+		Reason:             body.Reason,
+		RequestKey:         requestKey(r, body.RequestKey),
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+// reviewBody is the body of a review command.
+type reviewBody struct {
+	RunID        string        `json:"run_id"`
+	TaskRevision int64         `json:"task_revision"`
+	HeadCommit   string        `json:"head_commit"`
+	Decision     string        `json:"decision"`
+	Summary      string        `json:"summary"`
+	Findings     []findingBody `json:"findings"`
+	RequestKey   string        `json:"request_key"`
+}
+
+// findingBody is a finding of a review.
+type findingBody struct {
+	ID       string `json:"id"`
+	Severity string `json:"severity"`
+	Path     string `json:"path"`
+	Line     int    `json:"line"`
+	Body     string `json:"body"`
+	Required bool   `json:"required"`
+}
+
+// reviewTask answers POST /v1/tasks/{id}/review.
+func (h *handler) reviewTask(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body reviewBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+	if strings.TrimSpace(body.RunID) == "" {
+		writeError(w, errorf(domain.CodeInvalidRequest, "run_id is required"))
+		return
+	}
+
+	findings := make([]domain.ReviewFinding, 0, len(body.Findings))
+	for _, finding := range body.Findings {
+		findingID := domain.NewReviewFindingID()
+		if strings.TrimSpace(finding.ID) != "" {
+			findingID = domain.ReviewFindingID(finding.ID)
+		}
+		findings = append(findings, domain.ReviewFinding{
+			ID:       findingID,
+			Severity: finding.Severity,
+			Path:     finding.Path,
+			Line:     finding.Line,
+			Body:     finding.Body,
+			Required: finding.Required,
+		})
+	}
+
+	result, err := h.deps.Commands.Review(r.Context(), principal, commands.ReviewRequest{
+		TaskID:       domain.TaskID(id),
+		RunID:        domain.RunID(body.RunID),
+		TaskRevision: body.TaskRevision,
+		HeadCommit:   body.HeadCommit,
+		Decision:     domain.ReviewDecision(body.Decision),
+		Summary:      body.Summary,
+		Findings:     findings,
+		RequestKey:   requestKey(r, body.RequestKey),
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// claimBody is the body of a claim.
+type claimBody struct {
+	TaskID               string         `json:"task_id"`
+	Workspace            *workspaceBody `json:"workspace"`
+	ClientInstanceID     string         `json:"client_instance_id"`
+	RequiredCapabilities []string       `json:"required_capabilities"`
+	RequestKey           string         `json:"request_key"`
+}
+
+// workspaceBody is the workspace binding of a claim.
+type workspaceBody struct {
+	HostID           string `json:"host_id"`
+	WorkspaceID      string `json:"workspace_id"`
+	ClientInstanceID string `json:"client_instance_id"`
+}
+
+// claim answers POST /v1/claims.
+func (h *handler) claim(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	var body claimBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	request := claim.Request{
+		ClientInstanceID:     body.ClientInstanceID,
+		RequiredCapabilities: capabilitySlice(body.RequiredCapabilities),
+		RequestKey:           requestKey(r, body.RequestKey),
+	}
+	if strings.TrimSpace(body.TaskID) != "" {
+		value := domain.TaskID(body.TaskID)
+		request.TaskID = &value
+	}
+	if body.Workspace != nil {
+		request.Workspace = &domain.WorkspaceBinding{
+			HostID:           body.Workspace.HostID,
+			WorkspaceID:      body.Workspace.WorkspaceID,
+			ClientInstanceID: body.Workspace.ClientInstanceID,
+		}
+	}
+
+	if request.TaskID != nil {
+		result, err := h.deps.Claims.Claim(r.Context(), principal, request)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+
+	result, err := h.deps.Claims.ClaimNext(r.Context(), principal, request)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if !result.Claimed {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// runCommandBody is the common body of the run commands.
+type runCommandBody struct {
+	FencingToken int64  `json:"fencing_token"`
+	RequestKey   string `json:"request_key"`
+}
+
+// heartbeat answers POST /v1/runs/{id}/heartbeat.
+func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body runCommandBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	result, err := h.deps.Runs.Heartbeat(r.Context(), principal, runs.HeartbeatRequest{
+		RunID:        domain.RunID(id),
+		FencingToken: domain.FencingToken(body.FencingToken),
+		RequestKey:   requestKey(r, body.RequestKey),
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// progressBody is the body of a progress event.
+type progressBody struct {
+	FencingToken  int64          `json:"fencing_token"`
+	ClientEventID string         `json:"client_event_id"`
+	Message       string         `json:"message"`
+	Data          map[string]any `json:"data"`
+	RenewLease    bool           `json:"renew_lease"`
+	LeaseSeconds  int            `json:"lease_seconds"`
+}
+
+// progress answers POST /v1/runs/{id}/events.
+func (h *handler) progress(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body progressBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	result, err := h.deps.Runs.Progress(r.Context(), principal, runs.ProgressRequest{
+		RunID:         domain.RunID(id),
+		FencingToken:  domain.FencingToken(body.FencingToken),
+		ClientEventID: body.ClientEventID,
+		Message:       body.Message,
+		Data:          body.Data,
+		RenewLease:    body.RenewLease,
+		LeaseSeconds:  body.LeaseSeconds,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, result)
+}
+
+// completeBody is the body of a completion.
+type completeBody struct {
+	FencingToken int64       `json:"fencing_token"`
+	Result       *resultBody `json:"result"`
+	RequestKey   string      `json:"request_key"`
+}
+
+// resultBody is the result of a run.
+type resultBody struct {
+	Outcome   string         `json:"outcome"`
+	Summary   string         `json:"summary"`
+	Checks    []checkBody    `json:"checks"`
+	Artifacts []artifactBody `json:"artifacts"`
+	Git       *gitBody       `json:"git"`
+}
+
+// checkBody is a check of a result.
+type checkBody struct {
+	Name    string `json:"name"`
+	Status  string `json:"status"`
+	Details string `json:"details"`
+}
+
+// artifactBody is an artifact reference of a result.
+type artifactBody struct {
+	ArtifactID string `json:"artifact_id"`
+	RunID      string `json:"run_id"`
+	Name       string `json:"name"`
+	MediaType  string `json:"media_type"`
+	Size       int64  `json:"size"`
+	SHA256     string `json:"sha256"`
+}
+
+// gitBody is the Git result of a run.
+type gitBody struct {
+	Kind             string            `json:"kind"`
+	Delivery         string            `json:"delivery"`
+	GitProfileID     string            `json:"git_profile_id"`
+	BaseCommit       string            `json:"base_commit"`
+	HeadCommit       string            `json:"head_commit"`
+	ResultRef        string            `json:"result_ref"`
+	TargetBranch     string            `json:"target_branch"`
+	BundleArtifactID string            `json:"bundle_artifact_id"`
+	InputResults     []inputResultBody `json:"input_results"`
+	Checks           []string          `json:"checks"`
+	Verification     string            `json:"verification"`
+}
+
+// inputResultBody is a Git input of a result.
+type inputResultBody struct {
+	RunID      string `json:"run_id"`
+	HeadCommit string `json:"head_commit"`
+}
+
+// complete answers POST /v1/runs/{id}/complete.
+func (h *handler) complete(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body completeBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	request := runs.CompleteRequest{
+		RunID:        domain.RunID(id),
+		FencingToken: domain.FencingToken(body.FencingToken),
+		RequestKey:   requestKey(r, body.RequestKey),
+	}
+	if body.Result != nil {
+		request.Result = body.Result.toDomain()
+	}
+
+	result, err := h.deps.Runs.Complete(r.Context(), principal, request)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// toDomain converts the result of a request.
+func (b *resultBody) toDomain() domain.RunResult {
+	result := domain.RunResult{
+		Outcome: b.Outcome,
+		Summary: b.Summary,
+	}
+	for _, check := range b.Checks {
+		result.Checks = append(result.Checks, domain.Check{
+			Name: check.Name, Status: check.Status, Details: check.Details,
+		})
+	}
+	for _, artifact := range b.Artifacts {
+		result.Artifacts = append(result.Artifacts, domain.ArtifactRef{
+			ArtifactID: domain.ArtifactID(artifact.ArtifactID),
+			RunID:      domain.RunID(artifact.RunID),
+			Name:       artifact.Name,
+			MediaType:  artifact.MediaType,
+			Size:       artifact.Size,
+			SHA256:     artifact.SHA256,
+		})
+	}
+	if b.Git != nil {
+		git := &domain.GitResult{
+			Kind:         b.Git.Kind,
+			Delivery:     b.Git.Delivery,
+			GitProfileID: domain.GitProfileID(b.Git.GitProfileID),
+			BaseCommit:   b.Git.BaseCommit,
+			HeadCommit:   b.Git.HeadCommit,
+			ResultRef:    b.Git.ResultRef,
+			TargetBranch: b.Git.TargetBranch,
+			Checks:       b.Git.Checks,
+			Verification: domain.VerificationLevel(b.Git.Verification),
+		}
+		if b.Git.BundleArtifactID != "" {
+			value := domain.ArtifactID(b.Git.BundleArtifactID)
+			git.BundleArtifactID = &value
+		}
+		for _, input := range b.Git.InputResults {
+			git.InputResults = append(git.InputResults, domain.GitInputResult{
+				RunID:      domain.RunID(input.RunID),
+				HeadCommit: input.HeadCommit,
+			})
+		}
+		result.Git = git
+	}
+	return result
+}
+
+// failBody is the body of a failure.
+type failBody struct {
+	FencingToken int64     `json:"fencing_token"`
+	Error        errorBody `json:"error"`
+	RequestKey   string    `json:"request_key"`
+}
+
+// errorBody is the error of a failure.
+type errorBody struct {
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable"`
+}
+
+// fail answers POST /v1/runs/{id}/fail.
+func (h *handler) fail(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body failBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	result, err := h.deps.Runs.Fail(r.Context(), principal, runs.FailRequest{
+		RunID:        domain.RunID(id),
+		FencingToken: domain.FencingToken(body.FencingToken),
+		Error: domain.RunError{
+			Code:      body.Error.Code,
+			Message:   body.Error.Message,
+			Retryable: body.Error.Retryable,
+		},
+		RequestKey: requestKey(r, body.RequestKey),
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// blockBody is the body of a block command.
+type blockBody struct {
+	FencingToken int64  `json:"fencing_token"`
+	Reason       string `json:"reason"`
+	RequestKey   string `json:"request_key"`
+}
+
+// block answers POST /v1/runs/{id}/block.
+func (h *handler) block(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body blockBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	result, err := h.deps.Runs.Block(r.Context(), principal, runs.BlockRequest{
+		RunID:        domain.RunID(id),
+		FencingToken: domain.FencingToken(body.FencingToken),
+		Reason:       body.Reason,
+		RequestKey:   requestKey(r, body.RequestKey),
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// release answers POST /v1/runs/{id}/release.
+func (h *handler) release(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body blockBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	result, err := h.deps.Runs.Release(r.Context(), principal, runs.ReleaseRequest{
+		RunID:        domain.RunID(id),
+		FencingToken: domain.FencingToken(body.FencingToken),
+		Reason:       body.Reason,
+		RequestKey:   requestKey(r, body.RequestKey),
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// gitHandoff answers GET /v1/runs/{id}/git-handoff.
+func (h *handler) gitHandoff(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	handoff, err := h.deps.Runs.GitHandoff(r.Context(), principal, domain.RunID(id))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, handoff)
+}
+
+// uploadArtifact answers POST /v1/runs/{id}/artifacts.
+func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	contentType := r.Header.Get("Content-Type")
+	mediaType, params, err := mime.ParseMediaType(contentType)
+	if err != nil || !strings.HasPrefix(mediaType, "multipart/") {
+		writeError(w, errorf(domain.CodeInvalidRequest,
+			"the artifact must be sent as a multipart upload"))
+		return
+	}
+
+	reader := multipartReader(r, params["boundary"])
+	if reader == nil {
+		writeError(w, errorf(domain.CodeInvalidRequest, "the multipart boundary is missing"))
+		return
+	}
+
+	var (
+		file       io.Reader
+		fileName   string
+		fileType   string
+		sha256     string
+		fenceToken int64
+	)
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			writeError(w, errorf(domain.CodeInvalidRequest, "the multipart body is invalid"))
+			return
+		}
+		switch part.FormName() {
+		case "file":
+			file = part
+			fileName = part.FileName()
+			fileType = part.Header.Get("Content-Type")
+		case "name":
+			value, _ := io.ReadAll(io.LimitReader(part, 4096))
+			fileName = strings.TrimSpace(string(value))
+		case "media_type":
+			value, _ := io.ReadAll(io.LimitReader(part, 4096))
+			fileType = strings.TrimSpace(string(value))
+		case "sha256":
+			value, _ := io.ReadAll(io.LimitReader(part, 4096))
+			sha256 = strings.TrimSpace(string(value))
+		case "fencing_token":
+			value, _ := io.ReadAll(io.LimitReader(part, 4096))
+			parsed, _ := strconv.ParseInt(strings.TrimSpace(string(value)), 10, 64)
+			fenceToken = parsed
+		}
+	}
+	if file == nil {
+		writeError(w, errorf(domain.CodeInvalidRequest, "the file part is required"))
+		return
+	}
+
+	artifact, err := h.deps.Artifacts.Create(r.Context(), principal, artifacts.CreateRequest{
+		RunID:        domain.RunID(id),
+		FencingToken: domain.FencingToken(fenceToken),
+		Name:         fileName,
+		MediaType:    fileType,
+		Content:      file,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	finalized, err := h.deps.Artifacts.Finalize(r.Context(), principal, artifacts.FinalizeRequest{
+		ArtifactID: artifact.ID,
+		SHA256:     sha256,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, finalized)
+}
+
+// getArtifact answers GET /v1/artifacts/{id}.
+func (h *handler) getArtifact(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	artifact, err := h.deps.Artifacts.Metadata(r.Context(), principal, domain.ArtifactID(id))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, artifact)
+}
+
+// downloadArtifact answers GET /v1/artifacts/{id}/content.
+func (h *handler) downloadArtifact(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	artifact, content, err := h.deps.Artifacts.Get(r.Context(), principal, domain.ArtifactID(id))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer func() { _ = content.Close() }()
+
+	w.Header().Set("Content-Type", artifact.MediaType)
+	w.Header().Set("Content-Length", strconv.FormatInt(artifact.Size, 10))
+	w.Header().Set("X-Artifact-SHA256", artifact.SHA256)
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.Copy(w, content); err != nil {
+		return
+	}
+}
+
+// listEvents answers GET /v1/events.
+func (h *handler) listEvents(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	filter := eventstore.Filter{
+		After: postgres.EventCursor(queryInt64(r, "after", 0)),
+		Limit: queryInt(r, "limit", 0),
+	}
+	if task := strings.TrimSpace(r.URL.Query().Get("task_id")); task != "" {
+		value := domain.TaskID(task)
+		filter.TaskID = &value
+	}
+	if run := strings.TrimSpace(r.URL.Query().Get("run_id")); run != "" {
+		value := domain.RunID(run)
+		filter.RunID = &value
+	}
+
+	events, err := h.deps.Runs.Events(r.Context(), principal, filter)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	var next int64
+	if len(events) > 0 {
+		next = int64(events[len(events)-1].Cursor)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events":      events,
+		"next_cursor": next,
+	})
+}
+
+// multipartReader returns a reader of a multipart body.
+func multipartReader(r *http.Request, boundary string) *multipart.Reader {
+	if strings.TrimSpace(boundary) == "" {
+		return nil
+	}
+	return multipart.NewReader(r.Body, boundary)
+}
+
+// parseTime parses a timestamp of a request.
+func parseTime(value string) (time.Time, error) {
+	parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(value))
+	if err != nil {
+		return time.Time{}, domain.NewError(domain.CodeInvalidRequest,
+			"the timestamp %q is invalid", value)
+	}
+	return parsed.UTC(), nil
+}
+
+// ensure the context import stays used by the helpers of the package.
+var _ = context.Background
+var _ = json.Marshal

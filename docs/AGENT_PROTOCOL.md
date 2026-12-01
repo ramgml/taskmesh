@@ -1,0 +1,163 @@
+# Протокол агента TaskMesh
+
+Документ описывает, как универсальный агент работает с TaskMesh. Он не привязан к
+конкретному harness: тот же текст используется для Remote MCP, stdio MCP и
+REST/OpenAPI. Никакой plugin, адаптер или wrapper не требуется.
+
+## 1. Идентификация
+
+Агент работает от имени identity, созданной оператором:
+
+```text
+taskmesh-admin bootstrap --project <project> --agent <agent>
+```
+
+Токен выдаётся один раз и хранится только в виде hash. Храните токен в
+environment или в конфигурации harness, но не в задачах, событиях, логах и
+Git.
+
+Remote MCP и REST используют bearer token:
+
+```text
+Authorization: Bearer <token>
+```
+
+## 2. Обязательная дисциплина request key
+
+Каждая изменяющая команда принимает `request_key` (REST: заголовок
+`X-Request-Key` или поле тела). Ключ делает команду идемпотентной:
+
+- повтор с тем же ключом и тем же payload возвращает сохранённый ответ;
+- повтор с тем же ключом и другим payload возвращает `idempotency_conflict`;
+- потерянный ответ безопасно повторяется тем же ключом.
+
+Используйте уникальный ключ на каждую логическую операцию. Повторять команду с
+новым ключом после потери ответа опасно: команда может выполниться второй раз.
+
+## 3. Жизненный цикл задачи
+
+```text
+task_create → task_claim → task_heartbeat → task_progress → task_complete
+```
+
+### 3.1. Создание
+
+`task_create` принимает `title`, `instructions`, `acceptance_criteria`,
+`depends_on`, `required_capabilities`, `execution_policy`, `review_policy`,
+`workspace_mode`, `exclusive_resources`, `max_attempts`, `lease_seconds`,
+`context`, `git_profile_id` и `base_commit`.
+
+Задача без зависимостей сразу доступна для claim, задача с незавершёнными
+зависимостями ждёт их завершения.
+
+### 3.2. Claim
+
+`task_claim` без `task_id` берёт следующую подходящую задачу, `task_claim` с
+`task_id` берёт конкретную задачу. Если подходящей задачи нет, ответ не
+является ошибкой: `claimed: false` в MCP и `204 No Content` в REST.
+
+Ответ claim содержит:
+
+- `run_id` — идентификатор попытки;
+- `fencing_token` — токен владения;
+- `lease_expires_at` — срок аренды;
+- `attempt` — номер попытки;
+- `handoff` — Git snapshot, если у задачи есть профиль.
+
+**Сохраните `run_id` и `fencing_token`.** Все дальнейшие команды работают с ними.
+
+### 3.3. Heartbeat
+
+`task_heartbeat` продлевает lease. Вызывайте его на каждом checkpoint: lease
+истекает, и задачу может забрать другой агент.
+
+### 3.4. Progress
+
+`task_progress` пишет событие прогресса. Поле `client_event_id` делает
+событие идемпотентным: повтор с тем же идентификатором не создаёт второе
+событие и не расходует квоту повторно. Поле `renew_lease` продлевает lease.
+
+### 3.5. Завершение
+
+`task_complete` принимает `result` с `outcome`, `summary`, `checks`,
+`artifacts` и, для Git-задач, `git`. Для задачи с `review_policy=required`
+завершение переводит задачу в `review`, а не в `done`.
+
+`task_fail` сообщает об ошибке. Поле `retryable` решает, получит ли задача
+ещё одну попытку. `task_block` останавливает попытку и ждёт оператора,
+`task_release` возвращает задачу в очередь без расхода бюджета попыток.
+
+## 4. Владение результатом
+
+Результат, сообщённый универсальным клиентом, является `self_reported`.
+Сервер проверяет структуру, но не может проверить fetchability, ancestry и
+checks коммита. Проверку выполняет reviewer или CI.
+
+## 5. Workspace binding
+
+Задача с `workspace_mode=read` или `write` требует binding:
+
+```json
+{"host_id": "local-machine", "workspace_id": "/home/user/work/project-a"}
+```
+
+Без binding claim возвращает `workspace_required`. Binding advisory: сервер
+координирует доступ через PostgreSQL, но не может проверить реальный cwd,
+symlink или файловые операции закрытого desktop harness.
+
+## 6. Git handoff
+
+Для задачи с `git_profile_id` claim возвращает `handoff`:
+
+- `source_remote`, `result_remote`, `target_branch` — из профиля проекта;
+- `base_commit` — базовый коммит снимка;
+- `result_ref` — уникальная ref, выданная сервером именно для этого run.
+
+Правила:
+
+- публикуйте только выданную `result_ref`;
+- каждая новая попытка получает новую ref;
+- `head_commit` и `base_commit` — полные 40-символьные SHA;
+- не меняйте remote на адрес вне allowlist профиля;
+- при отсутствии push access используйте `delivery=bundle` и передайте
+  self-contained bundle как artifact того же run.
+
+Команда `run_git_handoff_get` возвращает тот же публичный read model без
+credentials: reviewer фетчит ref своими credentials.
+
+Несколько Git-зависимостей требуют зарегистрированного integration manifest
+через revisioned PATCH; иначе claim возвращает `integration_commit_required`.
+Сервер не выбирает порядок слияния и не выполняет merge.
+
+## 7. Возврат на доработку
+
+Review с `changes_requested` переводит задачу в `ready`, сохраняет findings и
+предпочитает автора проверенного run. Новый run создаётся обычным claim и
+содержит `continuation_of` и `review_id`. Review с `approved` переводит задачу
+в `done`; merge при этом не выполняется.
+
+## 8. Что делать при ошибке
+
+| Код | Что делать |
+|---|---|
+| `lease_lost` | Возможность владения потеряна: не сдавайте результат, возьмите задачу заново |
+| `stale_fencing_token` | Токен устарел: используйте текущий `fencing_token` |
+| `no_active_run` | У задачи нет активного run: возможно, её уже завершили |
+| `idempotency_conflict` | Ключ использован с другим payload: используйте новый ключ |
+| `revision_conflict` | Задача изменилась: перечитайте её и повторите PATCH |
+| `task_not_claimable` | Задача занята или недоступна: возьмите другую |
+| `dependencies_unsatisfied` | Зависимости ещё не выполнены |
+| `workspace_busy`, `resource_busy` | Ресурс занят: попробуйте позже |
+| `attempts_exhausted` | Бюджет попыток исчерпан: нужен `requeue` оператора |
+| `payload_too_large`, `artifact_too_large` | Уменьшите размер: MCP имеет меньший лимит |
+
+Потеря ответа не означает потерю работы: повторите команду с тем же
+`request_key` и проверьте владение через `task_heartbeat`.
+
+## 9. Ограничения протокола
+
+- Выполнение `at-least-once`: задача может быть выполнена повторно.
+- Одновременно активен максимум один run на задачу.
+- MCP connection и открытый сокет не доказывают живость harness.
+- Сервер не останавливает процессы универсального клиента.
+- Секреты не попадают в задачи, события, логи, artifacts и Git.
