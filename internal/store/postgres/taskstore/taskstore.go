@@ -37,6 +37,20 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 // The task is created with status pending; the transition to ready happens
 // in the service layer once the dependencies are resolved.
 func (r *Repository) Create(ctx context.Context, task domain.Task) (domain.Task, error) {
+	return r.create(ctx, r.pool, task)
+}
+
+// CreateTx stores a new task inside an open transaction.
+//
+// The service layer needs the task and its dependency edges in one
+// transaction: a rejected dependency must not leave a half created task
+// behind.
+func (r *Repository) CreateTx(ctx context.Context, tx pgx.Tx, task domain.Task) (domain.Task, error) {
+	return r.create(ctx, tx, task)
+}
+
+// create stores a new task through the given querier.
+func (r *Repository) create(ctx context.Context, q querier, task domain.Task) (domain.Task, error) {
 	criteria, err := json.Marshal(orEmptyStrings(task.AcceptanceCriteria))
 	if err != nil {
 		return domain.Task{}, fmt.Errorf("taskstore: encode acceptance criteria: %w", err)
@@ -50,7 +64,7 @@ func (r *Repository) Create(ctx context.Context, task domain.Task) (domain.Task,
 		return domain.Task{}, fmt.Errorf("taskstore: encode integration manifest: %w", err)
 	}
 
-	row := r.pool.QueryRow(ctx,
+	row := q.QueryRow(ctx,
 		`INSERT INTO tasks (
 			id, project_id, parent_task_id, title, instructions, acceptance_criteria,
 			status, priority, required_capabilities, execution_policy, review_policy,
@@ -289,6 +303,9 @@ type SchedulingDiagnostics struct {
 	AvailableAt time.Time
 	// UnmetCapabilities lists the capabilities the caller is missing.
 	UnmetCapabilities []domain.Capability
+	// ManagedOnly reports that the task requires a managed runner and the
+	// caller cannot execute it.
+	ManagedOnly bool
 }
 
 // Diagnostics returns the scheduling diagnostics of a task.
@@ -394,6 +411,64 @@ func (r *Repository) RemoveDependency(ctx context.Context, tx pgx.Tx,
 // Dependencies returns the tasks the given task depends on.
 func (r *Repository) Dependencies(ctx context.Context, taskID domain.TaskID) ([]domain.TaskID, error) {
 	rows, err := r.pool.Query(ctx,
+		`SELECT depends_on_id FROM task_dependencies WHERE task_id = $1
+		 ORDER BY depends_on_id`, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("taskstore: dependencies: %w", err)
+	}
+	defer rows.Close()
+
+	dependencies := make([]domain.TaskID, 0)
+	for rows.Next() {
+		var id domain.TaskID
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("taskstore: scan dependency: %w", err)
+		}
+		dependencies = append(dependencies, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("taskstore: iterate dependencies: %w", err)
+	}
+	return dependencies, nil
+}
+
+// DependentsTx returns the tasks that depend on the given task inside an
+// open transaction.
+//
+// The propagation service needs the dependents of a task in the same
+// transaction as the terminal transition, so it cannot use the pool based
+// read.
+func (r *Repository) DependentsTx(ctx context.Context, tx pgx.Tx,
+	taskID domain.TaskID) ([]domain.TaskID, error) {
+
+	rows, err := tx.Query(ctx,
+		`SELECT task_id FROM task_dependencies WHERE depends_on_id = $1
+		 ORDER BY task_id`, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("taskstore: dependents: %w", err)
+	}
+	defer rows.Close()
+
+	dependents := make([]domain.TaskID, 0)
+	for rows.Next() {
+		var id domain.TaskID
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("taskstore: scan dependent: %w", err)
+		}
+		dependents = append(dependents, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("taskstore: iterate dependents: %w", err)
+	}
+	return dependents, nil
+}
+
+// DependenciesTx returns the tasks the given task depends on inside an open
+// transaction.
+func (r *Repository) DependenciesTx(ctx context.Context, tx pgx.Tx,
+	taskID domain.TaskID) ([]domain.TaskID, error) {
+
+	rows, err := tx.Query(ctx,
 		`SELECT depends_on_id FROM task_dependencies WHERE task_id = $1
 		 ORDER BY depends_on_id`, taskID)
 	if err != nil {
@@ -632,4 +707,9 @@ func IsUniqueViolation(err error) bool {
 		return pgErr.Code == "23505"
 	}
 	return false
+}
+
+// querier is the common part of a pool and a transaction.
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
