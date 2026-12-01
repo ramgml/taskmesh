@@ -147,7 +147,7 @@ TaskMesh MUST поставлять один универсальный stdio MCP
 
 ### CONN-009. Нет harness-specific кода
 
-Все операции задач MUST быть доступны в каждом профиле без изменений сервера, `taskmesh-mcp` или harness под конкретное приложение. Дополнительные standard authentication flows MAY добавляться как новые generic profiles.
+Все task lifecycle и event operations MUST быть доступны в каждом профиле без изменений сервера, `taskmesh-mcp` или harness под конкретное приложение. MCP artifacts гарантированы в пределах documented small-artifact limit; large-artifact upload/download требует `HTTP` profile и не считается нарушением MCP parity. Дополнительные standard authentication flows MAY добавляться как новые generic profiles.
 
 ## 8. Поддерживаемые сценарии
 
@@ -232,13 +232,14 @@ Secrets MUST NOT помещаться в `instructions`, `context`, acceptance c
 
 Claim сохраняет snapshot revision в Run. Изменение Task MUST NOT незаметно менять содержание уже выполняемого Run.
 
-MVP-политика изменения активной задачи:
+MVP-политика изменения задачи:
 
-- изменение применяется к следующему run;
-- оператор MAY отдельно запросить cancel текущего run;
-- результат run всегда содержит `task_revision`, по которой он выполнен.
+- содержательные, dependency и execution changes разрешены в `pending`, `ready`, `blocked`, `failed` и `cancelled`;
+- такой PATCH в `running` или `review` возвращает `invalid_state`: сначала требуется явный cancel/requeue, чтобы старый результат не мог завершить невыполненную revision;
+- результат Run всегда содержит `task_revision`, по которой он выполнен;
+- review action содержит `run_id` и `task_revision` и принимает только результат текущей revision, находящийся в `review`.
 
-`PATCH` MUST принимать `expected_revision` и MUST NOT напрямую изменять `status`, `current_run_id`, fencing или locks. Состояние меняется только специализированными командами.
+`PATCH` MUST принимать `expected_revision` и request key и MUST NOT напрямую изменять `status`, `current_run_id`, fencing или locks. Состояние меняется только специализированными командами.
 
 ### 9.2. Иерархия и подзадачи
 
@@ -350,7 +351,9 @@ failed/cancelled/blocked ──admin requeue──> pending или ready
 
 ### DEP-001
 
-Task без активного Run с незавершёнными, но ещё viable dependencies MUST находиться в `pending` и MUST NOT выдаваться в claim. Viable statuses: `pending`, `ready`, `running`, `blocked` и `review`. Активный Run завершает свою immutable revision; новые dependencies применяются при поиске следующего Run.
+Task с незавершёнными, но ещё viable dependencies MUST NOT выдаваться в claim. При создании, resolve, requeue и dependency completion такая Task переводится в `pending`, если нет другого operator hold. Viable statuses: `pending`, `ready`, `running`, `blocked` и `review`.
+
+Явный `blocked` сохраняется до `resolve`, даже если dependencies стали viable после requeue. Таким образом dependency state не отменяет operator hold автоматически.
 
 ### DEP-002
 
@@ -362,7 +365,7 @@ Task без активного Run с незавершёнными, но ещё 
 
 ### DEP-004
 
-Если зависимость стала `failed` или `cancelled`, зависимая Task переводится в `blocked` с machine-readable reason. Это правило рекурсивно применяется к транзитивным потомкам. `requeue` из `done` запрещён, а изменение dependency set активной Task применяется только к следующему Run, поэтому baseline API не создаёт активного потомка с внезапно failed/cancelled исходной зависимостью.
+Если зависимость стала `failed` или `cancelled`, зависимая Task переводится в `blocked` с machine-readable reason. Это правило рекурсивно применяется к транзитивным потомкам. `requeue` из `done` запрещён, а изменение dependency set в `running/review` запрещено, поэтому baseline API не создаёт активного потомка с внезапно failed/cancelled исходной зависимостью.
 
 Для восстановления оператор сначала делает `requeue` failed/cancelled dependency, затем `resolve` потомка. Потомок переходит в `pending`, пока зависимость снова не станет `done`.
 
@@ -381,7 +384,7 @@ Claim MUST выполняться в одной PostgreSQL transaction:
 3. заблокировать task row через `FOR UPDATE SKIP LOCKED`;
 4. проверить status, dependencies, capabilities, execution policy, resources и workspace;
 5. при необходимости атомарно закрыть истёкший run и увеличить `failed_attempts`;
-6. если attempt budget исчерпан, перевести Task в `failed` и продолжить поиск другого кандидата;
+6. если attempt budget исчерпан, перевести Task в `failed`; для `claim_next` продолжить поиск, а для explicit `task_id` вернуть `attempts_exhausted` без подмены Task;
 7. увеличить `fencing_seq`;
 8. создать Run;
 9. создать locks с transactional conflict enforcement;
@@ -405,7 +408,7 @@ MVP ordering: `priority DESC`, затем `created_at ASC`. Строгий FIFO 
 
 ### CLAIM-005. Claim конкретной задачи
 
-Клиент MAY передать `task_id`. Невозможность claim возвращает стабильный machine-readable reason.
+Клиент MAY передать `task_id`. Невозможность claim возвращает стабильный machine-readable reason. Explicit claim MUST NOT возвращать Run другой Task ни при каком исходе, включая исчерпание budget истёкшей попытки.
 
 ### CLAIM-006. Claim следующей задачи
 
@@ -459,7 +462,9 @@ MCP и REST MUST предоставлять `task_heartbeat`. Heartbeat соде
 - fencing token совпадает;
 - задача и run не находятся в запрещающем терминальном/cancelled состоянии.
 
-Heartbeat, complete, fail, block, release и artifact mutations MUST блокировать task row в одной PostgreSQL transaction либо использовать эквивалентный conditional update по `task_id + run_id + current_run_id + fencing_token + active status`. В той же транзакции изменяются Task/Run, locks, events и idempotency record. Read-check-write отдельными транзакциями запрещён.
+**Каждая команда, изменяющая существующие Task/Run/lease/events/locks**, MUST блокировать task row в одной PostgreSQL transaction либо использовать эквивалентный conditional transition. Это включает heartbeat, progress, complete, fail, block, release, artifact finalize, update, cancel, review, resolve и requeue. Для Run ownership conditional update включает `task_id + run_id + current_run_id + fencing_token + active status`.
+
+В той же транзакции изменяются Task/Run, locks, events и idempotency record. Read-check-write отдельными транзакциями запрещён. Поэтому progress после takeover, double transition cancel/complete и cancel/review race невозможны: результат определяется порядком сериализации.
 
 Истёкший, но ещё текущий Run сохраняет право на mutation до takeover/cancel. Поэтому late complete допустим, если claim не успел первым; при обратном порядке блокировки complete старого Run отклоняется.
 
@@ -613,7 +618,9 @@ Review доступен через REST и MCP identity со scope `review`. Rev
 
 ### IDEM-001. Request keys
 
-Create, update, claim, complete, fail, block, release, cancel, resolve, requeue, review и artifact creation MUST принимать request key. Ключ уникален в scope `agent identity + operation + key`; сервер сохраняет canonical payload hash и полный response.
+Create, update, claim, complete, fail, block, release, cancel, resolve, requeue, review и artifact creation MUST принимать request key. Ключ уникален в scope `agent identity + operation + key`; сервер сохраняет canonical request fingerprint и полный response.
+
+Fingerprint включает transport-independent operation, все target resource IDs (`task_id`, `run_id`, `artifact_id`), HTTP method/normalized route для REST либо tool name для MCP и canonical payload. Одинаковые key/body для другого Task/Run/Artifact имеют другой fingerprint и возвращают `idempotency_conflict`, а не сохранённый ответ чужого ресурса.
 
 ### IDEM-002. Порядок replay
 
@@ -621,8 +628,8 @@ Create, update, claim, complete, fail, block, release, cancel, resolve, requeue,
 
 1. authenticate и authorize agent для соответствующего project/action;
 2. найти idempotency record;
-3. при том же payload hash вернуть сохранённый response;
-4. при другом payload вернуть `idempotency_conflict`;
+3. при том же request fingerprint вернуть сохранённый response;
+4. при другом payload или target resource ID вернуть `idempotency_conflict`;
 5. только при отсутствии record выполнять обычные active/fencing/state checks.
 
 Поэтому повтор успешного complete возвращает сохранённый ответ даже после перехода Run из `active`, а повтор claim не захватывает другую Task. Replay работает после API restart и одинаково для REST/MCP.
@@ -729,6 +736,7 @@ task_cancel
 task_resolve
 task_requeue
 task_review
+event_list
 artifact_put
 artifact_get
 ```
@@ -755,11 +763,11 @@ MCP instructions описывают безопасный lifecycle, но не з
 
 ### MCP-006. Паритет команд
 
-`task_update` соответствует revisioned PATCH, `task_create_subtask` — subtask endpoint, `task_review/resolve/requeue` — одноимённым Task actions. Request keys и structured errors обязательны на обоих транспортах. `task_requeue` доступен только administration scope.
+`task_update` соответствует revisioned PATCH, `task_create_subtask` — subtask endpoint, `task_review/resolve/requeue` — одноимённым Task actions, `event_list` — `GET /v1/events` с теми же cursor/filter semantics. Request keys и structured errors обязательны на обоих транспортах. `task_requeue` доступен только administration scope.
 
 ### MCP-007. Artifacts
 
-`artifact_put` принимает name, media type, base64 content, SHA-256 и request key, сохраняя small finalized artifact атомарно. Максимальный MCP artifact size ограничен конфигурацией; большие artifacts передаются через REST multipart endpoint. `artifact_get` возвращает metadata и base64 content в пределах download limit либо authenticated REST download reference.
+`artifact_put` принимает name, media type, base64 content, SHA-256 и request key, сохраняя small finalized artifact атомарно. Максимальный MCP artifact size ограничен конфигурацией; большие artifacts передаются через REST multipart endpoint и требуют `HTTP` capability. `artifact_get` возвращает metadata и base64 content в пределах download limit; для большего content возвращается `artifact_too_large` с metadata, без утверждения, что MCP-only client может выполнить HTTP download.
 
 ## 22. Модель данных PostgreSQL
 
@@ -783,7 +791,7 @@ MCP instructions описывают безопасный lifecycle, но не з
 - уникальность активного exclusive resource lock;
 - индексы очереди по status/available_at/priority/created_at;
 - индекс по `lease_expires_at` для текущих runs;
-- уникальность scoped request key, stored payload hash и response;
+- уникальность scoped request key, stored request fingerprint и response;
 - foreign keys для dependencies/runs/events/artifacts;
 - cursor index для events;
 - SHA-256 и finalized state у artifacts.
@@ -958,7 +966,7 @@ API service SHOULD быть stateless, чтобы допустить репли�
 | `S-MCP` | Qwen Code `0.24.6` как stock stdio MCP host | Generic `taskmesh-mcp` command + credentials | Harness-specific adapter/plugin или изменение TaskMesh под Qwen |
 | `HTTP` | Harness с shell + stock HTTP client | OpenAPI URL + credentials | MCP или custom integration code |
 
-Для каждого MCP profile выполняется create → idempotent claim → progress → artifact → complete. Форм-фактор desktop/IDE не требует отдельного server code: он использует один из этих же профилей. Release compatibility report фиксирует фактически проверенные версии клиентов; непроверенные transport/auth сочетания не заявляются как поддерживаемые.
+Для каждого MCP profile выполняется create → idempotent claim → progress → event_list → small artifact → complete. Форм-фактор desktop/IDE не требует отдельного server code: он использует один из этих же профилей. Release compatibility report фиксирует фактически проверенные версии клиентов; непроверенные transport/auth сочетания не заявляются как поддерживаемые.
 
 ### ACC-002. HTTP без MCP
 
@@ -978,15 +986,15 @@ N задач и M клиентов не приводят к дублирован
 
 ### ACC-006. Mutation/takeover races
 
-Повторяемые tests для heartbeat, complete, fail, block, release и artifact creation против takeover подтверждают сериализацию через task row, отсутствие двойного ownership и невозможность мутации старого Run после takeover.
+Повторяемые tests для heartbeat, progress, complete, fail, block, release и artifact finalize против takeover подтверждают сериализацию через task row, отсутствие двойного ownership и невозможность мутации старого Run после takeover. Отдельно проверяются races cancel/complete, cancel/review и cancel/resolve/requeue; итог зависит только от порядка transactional transition.
 
 ### ACC-007. Идемпотентность
 
-Повтор create с тем же key/payload возвращает ту же Task; другой payload даёт conflict. Повтор complete возвращает сохранённый response после `done/review` и после API restart, не создавая новых переходов.
+Повтор create с тем же key/fingerprint возвращает ту же Task; другой payload даёт conflict. Повтор complete возвращает сохранённый response после `done/review` и после API restart, не создавая новых переходов. Тот же key и body для другого Run/Task возвращают `idempotency_conflict`, а не response исходного ресурса.
 
 ### ACC-008. Зависимости
 
-Задача не выдаётся до `done` зависимостей; цикл отклоняется; failed и cancelled dependencies рекурсивно блокируют потомков. После `requeue` dependency и `resolve` потомка проверяются переходы `blocked → pending → ready` без bypass claim.
+Задача не выдаётся до `done` зависимостей; цикл отклоняется; failed и cancelled dependencies рекурсивно блокируют потомков. После `requeue` dependency, но до `resolve`, потомок остаётся `blocked`; после resolve проверяются переходы `blocked → pending → ready` без bypass claim.
 
 ### ACC-009. Workspace
 
@@ -998,7 +1006,7 @@ N задач и M клиентов не приводят к дублирован
 
 ### ACC-011. Revision snapshot
 
-Изменение Task не меняет snapshot активного Run; результат указывает исходную revision. PATCH со stale `expected_revision` отклоняется.
+Содержательный/dependency/execution PATCH в `running/review` отклоняется, поэтому старый Run не может завершить невыполненную новую revision. Для разрешённых статусов PATCH со stale `expected_revision` отклоняется. Review без совпадающих `run_id/task_revision` не может approve чужой или устаревший результат.
 
 ### ACC-012. Authorization
 
@@ -1026,7 +1034,7 @@ Cancel отражается в следующем client response; рестар�
 
 ### ACC-018. Attempt budget
 
-Проверяются backoff/`available_at`, последняя retryable failure, истечение последней разрешённой попытки, release, block, review rework и admin requeue с `additional_attempts`. История Runs не сбрасывается и failure budget не обходится.
+Проверяются backoff/`available_at`, последняя retryable failure, истечение последней разрешённой попытки, release, block, review rework и admin requeue с `additional_attempts`. Explicit claim исчерпанной Task возвращает `attempts_exhausted` и никогда не подставляет другую Task. История Runs не сбрасывается и failure budget не обходится.
 
 ### ACC-019. Review parity
 
@@ -1034,7 +1042,7 @@ Cancel отражается в следующем client response; рестар�
 
 ### ACC-020. Artifact contract
 
-REST multipart и MCP base64 artifact paths сохраняют content, проверяют SHA-256, ограничивают размер и запрещают mutation после finalize. Complete с unfinalized/чужим artifact отклоняется.
+REST multipart и MCP base64 small-artifact paths сохраняют content, проверяют SHA-256, ограничивают размер и запрещают mutation после finalize. MCP large-artifact request получает явный limit error; large upload/download проверяется через `HTTP` profile. Complete с unfinalized/чужим artifact отклоняется.
 
 ### ACC-021. Clean bootstrap
 
@@ -1043,6 +1051,19 @@ REST multipart и MCP base64 artifact paths сохраняют content, пров
 ### ACC-022. Managed scheduling diagnostics
 
 До реализации runner явный claim managed Task возвращает `managed_execution_required`; generic no-claim остаётся `204/claimed:false`, а `task_get/list` показывают причину.
+
+### ACC-023. Request-key matrix
+
+Для **каждой** request-key операции — create, update, claim, complete, fail, block, release, cancel, resolve, requeue, review и artifact creation — параметризованный acceptance test проверяет:
+
+1. same key + same fingerprint возвращает сохранённый response;
+2. same key + другой payload возвращает `idempotency_conflict`;
+3. same key/body + другой target resource ID возвращает `idempotency_conflict`;
+4. concurrent same key создаёт не более одной domain mutation;
+5. replay после API restart сохраняет то же поведение;
+6. не появляются повторные Runs, transitions, audit events или artifacts.
+
+Отдельно проверяется progress event ID: retry не создаёт дубликат, а event replay после takeover не воскрешает старый Run. MCP `event_list` возвращает тот же cursor sequence, что и REST.
 
 ## 30. Последующие этапы
 
