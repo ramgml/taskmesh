@@ -456,3 +456,48 @@ func ResultRef(profile domain.GitProfile, taskID domain.TaskID,
 	runID domain.RunID) (string, error) {
 	return resultRef(profile, taskID, runID)
 }
+
+// ValidateManifest checks the registration of an integration manifest.
+//
+// The manifest may only name the direct dependencies with an accepted Git
+// result, and every SHA must be a full commit SHA. The server cannot prove
+// the ancestry of the integration commit from a single SHA, so the manifest
+// stays self reported until a reviewer or a CI verifies it
+// (SPEC §26 GIT-008).
+func (s *Service) ValidateManifest(ctx context.Context, tx pgx.Tx,
+	task domain.Task, manifest *domain.IntegrationManifest) error {
+
+	if manifest == nil {
+		return nil
+	}
+	if len(manifest.InputResults) == 0 {
+		return domain.NewError(domain.CodeIntegrationCommitReq,
+			"the integration manifest must name the input runs").
+			WithDetail("task_id", string(task.ID))
+	}
+	if !manifest.Verification.Valid() {
+		return domain.NewError(domain.CodeInvalidRequest,
+			"the integration manifest has an unknown verification level %q",
+			manifest.Verification)
+	}
+	if !IsFullSHA(manifest.TargetBaseCommit) {
+		return domain.NewError(domain.CodeInvalidRequest,
+			"the integration manifest must use a full target base SHA")
+	}
+	if !IsFullSHA(manifest.IntegrationCommit) {
+		return domain.NewError(domain.CodeInvalidRequest,
+			"the integration manifest must use a full integration commit SHA")
+	}
+	for _, input := range manifest.InputResults {
+		if !IsFullSHA(input.HeadCommit) {
+			return domain.NewError(domain.CodeInvalidRequest,
+				"the integration manifest must use full commit SHAs")
+		}
+	}
+
+	inputs, _, err := s.ResolveInputs(ctx, tx, task)
+	if err != nil {
+		return err
+	}
+	return validateManifest(task, inputs, manifest)
+}

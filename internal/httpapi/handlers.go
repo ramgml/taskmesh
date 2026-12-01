@@ -7,6 +7,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/artifacts"
 	"github.com/taskmesh/taskmesh/internal/auth"
 	"github.com/taskmesh/taskmesh/internal/domain"
+	"github.com/taskmesh/taskmesh/internal/ratelimit"
 	"github.com/taskmesh/taskmesh/internal/service/claim"
 	"github.com/taskmesh/taskmesh/internal/service/commands"
 	"github.com/taskmesh/taskmesh/internal/service/runs"
@@ -22,6 +24,25 @@ import (
 	"github.com/taskmesh/taskmesh/internal/store/postgres"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/eventstore"
 )
+
+// Limits are the limits of the HTTP transport.
+//
+// The values come from the configuration of the deployment, so an operator
+// can bound the request size and the request rate without a rebuild.
+type Limits struct {
+	// MaxRequestBytes bounds the body of a request.
+	MaxRequestBytes int64
+	// Timeout bounds the duration of a request.
+	Timeout time.Duration
+	// RateLimitPerMinute is the number of requests of an identity in one
+	// minute. Zero disables the limit.
+	RateLimitPerMinute int
+	// RateBurst is the largest number of requests of an identity that are
+	// accepted at once.
+	RateBurst int
+	// MaxArtifactBytes bounds the body of an artifact upload.
+	MaxArtifactBytes int64
+}
 
 // Dependencies are the services of the HTTP transport.
 type Dependencies struct {
@@ -39,58 +60,113 @@ type Dependencies struct {
 	Auth *auth.Authenticator
 	// Health serves the liveness and readiness endpoints.
 	Health *app.HealthHandler
+	// Limits are the limits of the transport.
+	Limits Limits
+	// RateLimiter bounds the request rate of an identity.
+	RateLimiter *ratelimit.Limiter
+}
+
+// Routes returns the routes of the API.
+//
+// The list is used by the contract test: the OpenAPI document and the
+// registered routes must not diverge (SPEC §20 CONN-002).
+func Routes(deps Dependencies) []string {
+	_, routes := newMux(deps)
+	sort.Strings(routes)
+	return routes
+}
+
+// newMux builds the router of the API and returns the registered routes.
+func newMux(deps Dependencies) (*http.ServeMux, []string) {
+	mux := http.NewServeMux()
+	routes := make([]string, 0, 32)
+
+	register := func(pattern string, h http.Handler) {
+		mux.Handle(pattern, h)
+		routes = append(routes, pattern)
+	}
+	registerFunc := func(pattern string, h http.HandlerFunc) {
+		mux.HandleFunc(pattern, h)
+		routes = append(routes, pattern)
+	}
+
+	registerFunc("GET /healthz", deps.Health.Liveness)
+	registerFunc("GET /readyz", deps.Health.Readiness)
+
+	handler := &handler{deps: deps, maxBodyBytes: deps.Limits.MaxRequestBytes}
+
+	register("POST /v1/tasks", handler.authenticated(handler.createTask))
+	register("GET /v1/tasks", handler.authenticated(handler.listTasks))
+	register("GET /v1/tasks/{id}", handler.authenticated(handler.getTask))
+	register("PATCH /v1/tasks/{id}", handler.authenticated(handler.updateTask))
+	register("POST /v1/tasks/{id}/subtasks", handler.authenticated(handler.createSubtask))
+	register("POST /v1/tasks/{id}/dependencies", handler.authenticated(handler.addDependency))
+	register("DELETE /v1/tasks/{id}/dependencies", handler.authenticated(handler.removeDependency))
+	register("POST /v1/tasks/{id}/cancel", handler.authenticated(handler.cancelTask))
+	register("POST /v1/tasks/{id}/resolve", handler.authenticated(handler.resolveTask))
+	register("POST /v1/tasks/{id}/requeue", handler.authenticated(handler.requeueTask))
+	register("POST /v1/tasks/{id}/review", handler.authenticated(handler.reviewTask))
+	register("POST /v1/claims", handler.authenticated(handler.claim))
+	register("POST /v1/runs/{id}/heartbeat", handler.authenticated(handler.heartbeat))
+	register("POST /v1/runs/{id}/events", handler.authenticated(handler.progress))
+	register("POST /v1/runs/{id}/complete", handler.authenticated(handler.complete))
+	register("POST /v1/runs/{id}/fail", handler.authenticated(handler.fail))
+	register("POST /v1/runs/{id}/block", handler.authenticated(handler.block))
+	register("POST /v1/runs/{id}/release", handler.authenticated(handler.release))
+	register("GET /v1/runs/{id}/git-handoff", handler.authenticated(handler.gitHandoff))
+	register("POST /v1/runs/{id}/artifacts", handler.authenticated(handler.uploadArtifact))
+	register("GET /v1/artifacts/{id}", handler.authenticated(handler.getArtifact))
+	register("GET /v1/artifacts/{id}/content", handler.authenticated(handler.downloadArtifact))
+	register("GET /v1/events", handler.authenticated(handler.listEvents))
+
+	return mux, routes
 }
 
 // New builds the HTTP handler of the API.
+//
+// The middleware chain bounds the request size and the request rate before
+// the request reaches the domain.
 func New(deps Dependencies) http.Handler {
-	mux := http.NewServeMux()
+	mux, _ := newMux(deps)
 
-	mux.HandleFunc("GET /healthz", deps.Health.Liveness)
-	mux.HandleFunc("GET /readyz", deps.Health.Readiness)
-
-	handler := &handler{deps: deps}
-
-	mux.Handle("POST /v1/tasks", handler.authenticated(handler.createTask))
-	mux.Handle("GET /v1/tasks", handler.authenticated(handler.listTasks))
-	mux.Handle("GET /v1/tasks/{id}", handler.authenticated(handler.getTask))
-	mux.Handle("PATCH /v1/tasks/{id}", handler.authenticated(handler.updateTask))
-	mux.Handle("POST /v1/tasks/{id}/subtasks", handler.authenticated(handler.createSubtask))
-	mux.Handle("POST /v1/tasks/{id}/dependencies", handler.authenticated(handler.addDependency))
-	mux.Handle("DELETE /v1/tasks/{id}/dependencies", handler.authenticated(handler.removeDependency))
-	mux.Handle("POST /v1/tasks/{id}/cancel", handler.authenticated(handler.cancelTask))
-	mux.Handle("POST /v1/tasks/{id}/resolve", handler.authenticated(handler.resolveTask))
-	mux.Handle("POST /v1/tasks/{id}/requeue", handler.authenticated(handler.requeueTask))
-	mux.Handle("POST /v1/tasks/{id}/review", handler.authenticated(handler.reviewTask))
-	mux.Handle("POST /v1/claims", handler.authenticated(handler.claim))
-	mux.Handle("POST /v1/runs/{id}/heartbeat", handler.authenticated(handler.heartbeat))
-	mux.Handle("POST /v1/runs/{id}/events", handler.authenticated(handler.progress))
-	mux.Handle("POST /v1/runs/{id}/complete", handler.authenticated(handler.complete))
-	mux.Handle("POST /v1/runs/{id}/fail", handler.authenticated(handler.fail))
-	mux.Handle("POST /v1/runs/{id}/block", handler.authenticated(handler.block))
-	mux.Handle("POST /v1/runs/{id}/release", handler.authenticated(handler.release))
-	mux.Handle("GET /v1/runs/{id}/git-handoff", handler.authenticated(handler.gitHandoff))
-	mux.Handle("POST /v1/runs/{id}/artifacts", handler.authenticated(handler.uploadArtifact))
-	mux.Handle("GET /v1/artifacts/{id}", handler.authenticated(handler.getArtifact))
-	mux.Handle("GET /v1/artifacts/{id}/content", handler.authenticated(handler.downloadArtifact))
-	mux.Handle("GET /v1/events", handler.authenticated(handler.listEvents))
-
-	return mux
+	var chain http.Handler = mux
+	chain = app.RequestIDMiddleware(chain)
+	if deps.Limits.Timeout > 0 {
+		chain = app.TimeoutMiddleware(deps.Limits.Timeout)(chain)
+	}
+	if deps.Limits.MaxRequestBytes > 0 {
+		chain = app.BodyLimitMiddleware(deps.Limits.MaxRequestBytes)(chain)
+	}
+	return chain
 }
 
 // handler holds the services of the API.
 type handler struct {
 	deps Dependencies
+	// maxBodyBytes bounds the JSON body of a request.
+	maxBodyBytes int64
 }
 
 // principalKey is the context key of the authenticated identity.
 type principalKey struct{}
 
 // authenticated wraps a handler with the bearer authentication.
+//
+// The rate limit is checked after the authentication, because the limit
+// belongs to the identity and not to the connection.
 func (h *handler) authenticated(next func(http.ResponseWriter, *http.Request, *auth.Principal)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		principal, err := h.deps.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
 		if err != nil {
 			writeError(w, err)
+			return
+		}
+		if allowed, retryAfter := h.deps.RateLimiter.Allow(string(principal.AgentID)); !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
+			writeError(w, domain.NewError(domain.CodeRateLimited,
+				"the identity exceeded the request rate of %d requests per minute",
+				h.deps.Limits.RateLimitPerMinute).
+				WithDetail("retry_after_seconds", int(retryAfter.Seconds())+1))
 			return
 		}
 		next(w, r, principal)
@@ -118,13 +194,14 @@ type taskCreateBody struct {
 	AssignmentPolicy     string         `json:"assignment_policy"`
 	PreferredAgentID     *string        `json:"preferred_agent_id"`
 	PreferredUntil       *string        `json:"preferred_until"`
+	IntegrationManifest  *manifestBody  `json:"integration_manifest"`
 	RequestKey           string         `json:"request_key"`
 }
 
 // createTask answers POST /v1/tasks.
 func (h *handler) createTask(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
 	var body taskCreateBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -141,6 +218,39 @@ func (h *handler) createTask(w http.ResponseWriter, r *http.Request, principal *
 		return
 	}
 	writeJSON(w, http.StatusCreated, task)
+}
+
+// manifestBody is the integration manifest of a task.
+//
+// The manifest is registered by an external integrator and stays self
+// reported: the server cannot prove the ancestry of the integration commit
+// from a single SHA.
+type manifestBody struct {
+	InputResults      []inputResultBody `json:"input_results"`
+	TargetBaseCommit  string            `json:"target_base_commit"`
+	IntegrationCommit string            `json:"integration_commit"`
+	Checks            []string          `json:"checks"`
+	Verification      string            `json:"verification"`
+}
+
+// toDomain converts the body of an integration manifest.
+func (b *manifestBody) toDomain() *domain.IntegrationManifest {
+	if b == nil {
+		return nil
+	}
+	manifest := &domain.IntegrationManifest{
+		TargetBaseCommit:  b.TargetBaseCommit,
+		IntegrationCommit: b.IntegrationCommit,
+		Checks:            b.Checks,
+		Verification:      domain.VerificationLevel(b.Verification),
+	}
+	for _, input := range b.InputResults {
+		manifest.InputResults = append(manifest.InputResults, domain.GitInputResult{
+			RunID:      domain.RunID(input.RunID),
+			HeadCommit: input.HeadCommit,
+		})
+	}
+	return manifest
 }
 
 // toCreateRequest converts the body of a task creation.
@@ -166,6 +276,7 @@ func (b taskCreateBody) toCreateRequest(key domain.RequestKey) (tasks.CreateRequ
 		Context:              b.Context,
 		BaseCommit:           b.BaseCommit,
 		AssignmentPolicy:     domain.AssignmentPolicy(b.AssignmentPolicy),
+		IntegrationManifest:  b.IntegrationManifest.toDomain(),
 		RequestKey:           key,
 	}
 	if b.GitProfileID != nil {
@@ -282,6 +393,7 @@ type taskUpdateBody struct {
 	AssignmentPolicy     *string        `json:"assignment_policy"`
 	PreferredAgentID     *string        `json:"preferred_agent_id"`
 	PreferredUntil       *string        `json:"preferred_until"`
+	IntegrationManifest  *manifestBody  `json:"integration_manifest"`
 	RequestKey           string         `json:"request_key"`
 }
 
@@ -293,21 +405,22 @@ func (h *handler) updateTask(w http.ResponseWriter, r *http.Request, principal *
 		return
 	}
 	var body taskUpdateBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
 
 	request := tasks.UpdateRequest{
-		TaskID:           domain.TaskID(id),
-		ExpectedRevision: body.ExpectedRevision,
-		Title:            body.Title,
-		Instructions:     body.Instructions,
-		Priority:         body.Priority,
-		MaxAttempts:      body.MaxAttempts,
-		Context:          body.Context,
-		BaseCommit:       body.BaseCommit,
-		RequestKey:       requestKey(r, body.RequestKey),
+		TaskID:              domain.TaskID(id),
+		ExpectedRevision:    body.ExpectedRevision,
+		Title:               body.Title,
+		Instructions:        body.Instructions,
+		Priority:            body.Priority,
+		MaxAttempts:         body.MaxAttempts,
+		Context:             body.Context,
+		BaseCommit:          body.BaseCommit,
+		IntegrationManifest: body.IntegrationManifest.toDomain(),
+		RequestKey:          requestKey(r, body.RequestKey),
 	}
 	if body.AcceptanceCriteria != nil {
 		request.AcceptanceCriteria = body.AcceptanceCriteria
@@ -375,7 +488,7 @@ func (h *handler) createSubtask(w http.ResponseWriter, r *http.Request, principa
 		return
 	}
 	var body taskCreateBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -406,7 +519,7 @@ func (h *handler) addDependency(w http.ResponseWriter, r *http.Request, principa
 		return
 	}
 	var body dependencyBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -432,7 +545,7 @@ func (h *handler) removeDependency(w http.ResponseWriter, r *http.Request, princ
 		return
 	}
 	var body dependencyBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -464,7 +577,7 @@ func (h *handler) cancelTask(w http.ResponseWriter, r *http.Request, principal *
 		return
 	}
 	var body cancelBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -495,7 +608,7 @@ func (h *handler) resolveTask(w http.ResponseWriter, r *http.Request, principal 
 		return
 	}
 	var body resolveBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -527,7 +640,7 @@ func (h *handler) requeueTask(w http.ResponseWriter, r *http.Request, principal 
 		return
 	}
 	var body requeueBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -574,7 +687,7 @@ func (h *handler) reviewTask(w http.ResponseWriter, r *http.Request, principal *
 		return
 	}
 	var body reviewBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -635,7 +748,7 @@ type workspaceBody struct {
 // claim answers POST /v1/claims.
 func (h *handler) claim(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
 	var body claimBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -693,7 +806,7 @@ func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request, principal *a
 		return
 	}
 	var body runCommandBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -728,7 +841,7 @@ func (h *handler) progress(w http.ResponseWriter, r *http.Request, principal *au
 		return
 	}
 	var body progressBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -811,7 +924,7 @@ func (h *handler) complete(w http.ResponseWriter, r *http.Request, principal *au
 		return
 	}
 	var body completeBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -903,7 +1016,7 @@ func (h *handler) fail(w http.ResponseWriter, r *http.Request, principal *auth.P
 		return
 	}
 	var body failBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -940,7 +1053,7 @@ func (h *handler) block(w http.ResponseWriter, r *http.Request, principal *auth.
 		return
 	}
 	var body blockBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -966,7 +1079,7 @@ func (h *handler) release(w http.ResponseWriter, r *http.Request, principal *aut
 		return
 	}
 	var body blockBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -1006,6 +1119,12 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 	if err != nil {
 		writeError(w, err)
 		return
+	}
+
+	// The upload body is bounded by the artifact limit of the
+	// configuration: a bigger upload is rejected before it is read.
+	if h.deps.Limits.MaxArtifactBytes > 0 && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, h.deps.Limits.MaxArtifactBytes)
 	}
 
 	contentType := r.Header.Get("Content-Type")

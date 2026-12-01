@@ -26,6 +26,7 @@ import (
 
 	"github.com/taskmesh/taskmesh/internal/auth"
 	"github.com/taskmesh/taskmesh/internal/domain"
+	"github.com/taskmesh/taskmesh/internal/service/githandoff"
 	"github.com/taskmesh/taskmesh/internal/store/postgres"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/eventstore"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/taskstore"
@@ -37,6 +38,7 @@ type Service struct {
 	tasks  *taskstore.Repository
 	events *eventstore.Repository
 	idem   *postgres.Store
+	git    *githandoff.Service
 }
 
 // NewService creates a task service.
@@ -46,6 +48,7 @@ func NewService(pool *pgxpool.Pool) *Service {
 		tasks:  taskstore.NewRepository(pool),
 		events: eventstore.NewRepository(pool),
 		idem:   postgres.NewStore(pool),
+		git:    githandoff.NewService(pool),
 	}
 }
 
@@ -91,6 +94,9 @@ type CreateRequest struct {
 	PreferredAgentID *domain.AgentID
 	// PreferredUntil is the deadline of the assignment preference.
 	PreferredUntil *time.Time
+	// IntegrationManifest registers the integration commit of a task with
+	// several Git dependencies (SPEC §26 GIT-008).
+	IntegrationManifest *domain.IntegrationManifest
 	// RequestKey makes the command idempotent.
 	RequestKey domain.RequestKey
 }
@@ -164,6 +170,14 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 
 	for _, dependency := range req.DependsOn {
 		if err := s.tasks.AddDependency(ctx, tx, created.ID, dependency); err != nil {
+			return domain.Task{}, err
+		}
+	}
+
+	// The integration manifest names the direct Git dependencies of the
+	// task, so it can only be checked after the dependencies are stored.
+	if created.IntegrationManifest != nil {
+		if err := s.git.ValidateManifest(ctx, tx, created, created.IntegrationManifest); err != nil {
 			return domain.Task{}, err
 		}
 	}
@@ -257,6 +271,9 @@ type UpdateRequest struct {
 	PreferredAgentID *domain.AgentID
 	// PreferredUntil is the new preference deadline.
 	PreferredUntil *time.Time
+	// IntegrationManifest registers the integration commit of a task with
+	// several Git dependencies (SPEC §26 GIT-008).
+	IntegrationManifest *domain.IntegrationManifest
 	// RequestKey makes the command idempotent.
 	RequestKey domain.RequestKey
 }
@@ -337,6 +354,14 @@ func (s *Service) Update(ctx context.Context, principal *auth.Principal,
 
 	if err := validateTask(&task); err != nil {
 		return domain.Task{}, err
+	}
+
+	// The integration manifest is checked against the current dependencies
+	// of the task before it becomes part of the new revision.
+	if req.IntegrationManifest != nil {
+		if err := s.git.ValidateManifest(ctx, tx, task, req.IntegrationManifest); err != nil {
+			return domain.Task{}, err
+		}
 	}
 
 	updated, err := s.tasks.Update(ctx, tx, task.ID, req.ExpectedRevision, task)
@@ -606,6 +631,7 @@ func (s *Service) buildTask(principal *auth.Principal, req CreateRequest) (domai
 		AssignmentPolicy:     req.AssignmentPolicy,
 		PreferredAgentID:     req.PreferredAgentID,
 		PreferredUntil:       req.PreferredUntil,
+		IntegrationManifest:  req.IntegrationManifest,
 		CreatedBy:            principal.AgentID,
 	}
 
@@ -714,6 +740,9 @@ func applyUpdate(task *domain.Task, req UpdateRequest) {
 	}
 	if req.PreferredUntil != nil {
 		task.PreferredUntil = req.PreferredUntil
+	}
+	if req.IntegrationManifest != nil {
+		task.IntegrationManifest = req.IntegrationManifest
 	}
 }
 

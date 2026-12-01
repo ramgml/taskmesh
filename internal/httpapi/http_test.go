@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/taskmesh/taskmesh/internal/app"
@@ -17,6 +18,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/auth"
 	"github.com/taskmesh/taskmesh/internal/domain"
 	"github.com/taskmesh/taskmesh/internal/httpapi"
+	"github.com/taskmesh/taskmesh/internal/ratelimit"
 	"github.com/taskmesh/taskmesh/internal/service/claim"
 	"github.com/taskmesh/taskmesh/internal/service/commands"
 	"github.com/taskmesh/taskmesh/internal/service/runs"
@@ -33,6 +35,12 @@ type fixture struct {
 }
 
 func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	return newFixtureWithLimits(t, 600, 60)
+}
+
+// newFixtureWithLimits creates a fixture with a custom request rate.
+func newFixtureWithLimits(t *testing.T, rate, burst int) *fixture {
 	t.Helper()
 	h := testkit.New(t, testkit.Options{
 		Migrations: testkit.MigrationSource{FS: migrations.FS, Dir: migrations.Dir},
@@ -67,11 +75,17 @@ func newFixture(t *testing.T) *fixture {
 	handler := httpapi.New(httpapi.Dependencies{
 		Tasks:     tasks.NewService(h.Pool),
 		Claims:    claim.NewService(h.Pool),
-		Runs:      runs.NewService(h.Pool),
+		Runs:      runs.NewService(h.Pool, runs.DefaultLimits()),
 		Commands:  commands.NewService(h.Pool),
 		Artifacts: artifacts.NewService(h.Pool, storage),
 		Auth:      authenticator,
 		Health:    app.NewHealthHandler(h.Pool, 0, "test"),
+		Limits: httpapi.Limits{
+			MaxRequestBytes:    1 << 20,
+			RateLimitPerMinute: rate,
+			RateBurst:          burst,
+		},
+		RateLimiter: ratelimit.New(rate, burst),
 	})
 
 	server := httptest.NewServer(handler)
@@ -330,5 +344,40 @@ func TestEventsAreReturnedInCursorOrder(t *testing.T) {
 		if page.Events[i].Cursor <= page.Events[i-1].Cursor {
 			t.Fatal("the cursors must increase")
 		}
+	}
+}
+
+func TestRateLimitRejectsExcessRequests(t *testing.T) {
+	limited := newFixtureWithLimits(t, 1, 1)
+
+	status, data := limited.do(t, http.MethodPost, "/v1/tasks",
+		map[string]any{"title": "task"})
+	if status != http.StatusCreated {
+		t.Fatalf("the first request must pass: %d %s", status, data)
+	}
+
+	status, data = limited.do(t, http.MethodPost, "/v1/tasks",
+		map[string]any{"title": "task"})
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429: %s", status, data)
+	}
+	var failure struct {
+		Code string `json:"code"`
+	}
+	decode(t, data, &failure)
+	if failure.Code != string(domain.CodeRateLimited) {
+		t.Fatalf("code = %q, want rate_limited", failure.Code)
+	}
+}
+
+func TestOversizedRequestIsRejected(t *testing.T) {
+	f := newFixture(t)
+
+	large := strings.Repeat("a", 2*1024*1024)
+	status, data := f.do(t, http.MethodPost, "/v1/tasks", map[string]any{
+		"title": "task", "instructions": large,
+	})
+	if status != http.StatusBadRequest && status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 400 or 413: %s", status, data)
 	}
 }

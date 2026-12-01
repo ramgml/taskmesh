@@ -61,7 +61,7 @@ func TestStdioClientForwardsMessages(t *testing.T) {
 	handler := mcpserver.Handler(mcpserver.Dependencies{
 		Tasks:     tasks.NewService(h.Pool),
 		Claims:    claim.NewService(h.Pool),
-		Runs:      runs.NewService(h.Pool),
+		Runs:      runs.NewService(h.Pool, runs.DefaultLimits()),
 		Commands:  commands.NewService(h.Pool),
 		Artifacts: artifacts.NewService(h.Pool, storage),
 		Auth:      &auth.Authenticator{Store: store},

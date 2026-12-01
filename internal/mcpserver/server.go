@@ -7,9 +7,12 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -18,6 +21,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/artifacts"
 	"github.com/taskmesh/taskmesh/internal/auth"
 	"github.com/taskmesh/taskmesh/internal/domain"
+	"github.com/taskmesh/taskmesh/internal/ratelimit"
 	"github.com/taskmesh/taskmesh/internal/service/claim"
 	"github.com/taskmesh/taskmesh/internal/service/commands"
 	"github.com/taskmesh/taskmesh/internal/service/runs"
@@ -42,6 +46,27 @@ type Dependencies struct {
 	Auth *auth.Authenticator
 	// Instructions are the harness-neutral agent instructions.
 	Instructions string
+	// Limits are the limits of the MCP transport.
+	Limits Limits
+	// RateLimiter bounds the request rate of an identity.
+	RateLimiter *ratelimit.Limiter
+}
+
+// Limits are the limits of the MCP transport.
+//
+// The values come from the configuration of the deployment.
+type Limits struct {
+	// MaxRequestBytes bounds the body of a request.
+	MaxRequestBytes int64
+	// RateLimitPerMinute is the number of requests of an identity in one
+	// minute. Zero disables the limit.
+	RateLimitPerMinute int
+	// RateBurst is the largest number of requests of an identity that are
+	// accepted at once.
+	RateBurst int
+	// MaxArtifactBytes is the largest artifact of the MCP profile. Bigger
+	// artifacts are transferred through the HTTP profile.
+	MaxArtifactBytes int64
 }
 
 // Handler builds the Streamable HTTP handler of the MCP profile.
@@ -49,6 +74,9 @@ type Dependencies struct {
 // The identity is resolved from the bearer token of the HTTP request, so the
 // MCP profile uses exactly the same authorization as the REST profile.
 func Handler(deps Dependencies) http.Handler {
+	if deps.Limits.MaxArtifactBytes <= 0 {
+		deps.Limits.MaxArtifactBytes = artifacts.MaxSmallArtifactBytes
+	}
 	return mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		principal, err := deps.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
 		if err != nil {
@@ -96,15 +124,24 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 				for _, status := range stringArg(args, "status") {
 					filter.Statuses = append(filter.Statuses, domain.TaskStatus(status))
 				}
-				if parent := stringArg(args, "parent_task_id"); len(parent) > 0 && parent[0] != "" {
-					value := domain.TaskID(parent[0])
+				if parent := textArg(args, "parent_task_id"); parent != "" {
+					value := domain.TaskID(parent)
 					filter.ParentTaskID = &value
 				}
-				list, _, err := deps.Tasks.List(ctx, principal, filter)
+				if cursor := textArg(args, "cursor"); cursor != "" {
+					parsed, err := postgres.ParseCursor(cursor)
+					if err != nil {
+						return nil, err
+					}
+					filter.Cursor = &parsed
+				}
+				list, next, err := deps.Tasks.List(ctx, principal, filter)
 				if err != nil {
 					return nil, err
 				}
-				return map[string]any{"tasks": list}, nil
+				return map[string]any{
+					"tasks": list, "next_cursor": next.String(),
+				}, nil
 			},
 		},
 		{
@@ -163,12 +200,93 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 			},
 		},
 		{
+			name:        "task_update",
+			description: "Create a new revision of a task. The command requires the expected revision.",
+			handler: func(ctx context.Context, principal *auth.Principal,
+				args map[string]any) (any, error) {
+				id, err := idArg(args, "task_id")
+				if err != nil {
+					return nil, err
+				}
+				revision := int64Arg(args, "expected_revision")
+				if revision <= 0 {
+					return nil, domain.NewError(domain.CodeInvalidRequest,
+						"expected_revision is required")
+				}
+				request := tasks.UpdateRequest{
+					TaskID:           domain.TaskID(id),
+					ExpectedRevision: revision,
+					RequestKey:       domain.RequestKey(textArg(args, "request_key")),
+					Context:          mapArg(args, "context"),
+				}
+				if value := textArg(args, "title"); value != "" {
+					request.Title = &value
+				}
+				if value := textArg(args, "instructions"); value != "" {
+					request.Instructions = &value
+				}
+				if value := intArg(args, "priority"); value != 0 {
+					request.Priority = &value
+				}
+				if value := intArg(args, "max_attempts"); value != 0 {
+					request.MaxAttempts = &value
+				}
+				if list := stringArg(args, "acceptance_criteria"); list != nil {
+					request.AcceptanceCriteria = list
+				}
+				if list := stringArg(args, "exclusive_resources"); list != nil {
+					request.ExclusiveResources = list
+				}
+				if list := stringArg(args, "required_capabilities"); list != nil {
+					request.RequiredCapabilities = capabilityArgs(args)
+				}
+				if value := textArg(args, "execution_policy"); value != "" {
+					policy := domain.ExecutionPolicy(value)
+					request.ExecutionPolicy = &policy
+				}
+				if value := textArg(args, "review_policy"); value != "" {
+					policy := domain.ReviewPolicy(value)
+					request.ReviewPolicy = &policy
+				}
+				if value := textArg(args, "workspace_mode"); value != "" {
+					mode := domain.WorkspaceMode(value)
+					request.WorkspaceMode = &mode
+				}
+				if value := textArg(args, "assignment_policy"); value != "" {
+					policy := domain.AssignmentPolicy(value)
+					request.AssignmentPolicy = &policy
+				}
+				if value := textArg(args, "git_profile_id"); value != "" {
+					profile := domain.GitProfileID(value)
+					request.GitProfileID = &profile
+				}
+				if value := textArg(args, "preferred_agent_id"); value != "" {
+					agent := domain.AgentID(value)
+					request.PreferredAgentID = &agent
+				}
+				if value := textArg(args, "base_commit"); value != "" {
+					request.BaseCommit = &value
+				}
+				if value := manifestArg(args); value != nil {
+					request.IntegrationManifest = value
+				}
+				return deps.Tasks.Update(ctx, principal, request)
+			},
+		},
+		{
 			name:        "task_claim",
 			description: "Claim a task or the next suitable task of the project.",
 			handler: func(ctx context.Context, principal *auth.Principal,
 				args map[string]any) (any, error) {
+				// The request key is mandatory: a claim without a key
+				// cannot be replayed safely after a lost answer.
+				key := textArg(args, "request_key")
+				if key == "" {
+					return nil, domain.NewError(domain.CodeInvalidRequest,
+						"request_key is required for a claim")
+				}
 				request := claim.Request{
-					RequestKey:           domain.RequestKey(textArg(args, "request_key")),
+					RequestKey:           domain.RequestKey(key),
 					ClientInstanceID:     textArg(args, "client_instance_id"),
 					RequiredCapabilities: capabilityArgs(args),
 				}
@@ -411,8 +529,113 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 			},
 		},
 		{
-			name:        "run_events_list",
-			description: "Read the events of a task or a run after a cursor.",
+			name:        "artifact_put",
+			description: "Store a small artifact of a run. The content is base64 encoded and the artifact is finalized atomically.",
+			handler: func(ctx context.Context, principal *auth.Principal,
+				args map[string]any) (any, error) {
+				runID, err := idArg(args, "run_id")
+				if err != nil {
+					return nil, err
+				}
+				name := textArg(args, "name")
+				if name == "" {
+					return nil, domain.NewError(domain.CodeInvalidRequest,
+						"the argument \"name\" is required")
+				}
+				encoded := textArg(args, "content")
+				if encoded == "" {
+					return nil, domain.NewError(domain.CodeInvalidRequest,
+						"the argument \"content\" is required")
+				}
+				content, err := base64.StdEncoding.DecodeString(encoded)
+				if err != nil {
+					return nil, domain.NewError(domain.CodeInvalidRequest,
+						"the content is not valid base64")
+				}
+				if int64(len(content)) > deps.Limits.MaxArtifactBytes {
+					return nil, domain.NewError(domain.CodeArtifactTooLarge,
+						"the artifact exceeds the limit of %d bytes of the MCP profile",
+						deps.Limits.MaxArtifactBytes).
+						WithDetail("size", len(content)).
+						WithDetail("limit", deps.Limits.MaxArtifactBytes)
+				}
+
+				key := textArg(args, "request_key")
+				if key == "" {
+					return nil, domain.NewError(domain.CodeInvalidRequest,
+						"request_key is required for an artifact upload")
+				}
+
+				artifact, err := deps.Artifacts.Create(ctx, principal, artifacts.CreateRequest{
+					RunID:        domain.RunID(runID),
+					FencingToken: domain.FencingToken(int64Arg(args, "fencing_token")),
+					Name:         name,
+					MediaType:    textArg(args, "media_type"),
+					Content:      bytes.NewReader(content),
+					RequestKey:   domain.RequestKey(key),
+					Small:        true,
+				})
+				if err != nil {
+					return nil, err
+				}
+
+				finalized, err := deps.Artifacts.Finalize(ctx, principal, artifacts.FinalizeRequest{
+					ArtifactID: artifact.ID,
+					SHA256:     textArg(args, "sha256"),
+				})
+				if err != nil {
+					// A replay of the same request key finds the
+					// artifact already finalized.
+					if domain.CodeOf(err) == domain.CodeInvalidState {
+						existing, metaErr := deps.Artifacts.Metadata(ctx, principal, artifact.ID)
+						if metaErr != nil {
+							return nil, metaErr
+						}
+						return existing, nil
+					}
+					return nil, err
+				}
+				return finalized, nil
+			},
+		},
+		{
+			name:        "artifact_get",
+			description: "Get the metadata and the base64 content of a small artifact.",
+			handler: func(ctx context.Context, principal *auth.Principal,
+				args map[string]any) (any, error) {
+				id, err := idArg(args, "artifact_id")
+				if err != nil {
+					return nil, err
+				}
+				artifact, content, err := deps.Artifacts.Get(ctx, principal, domain.ArtifactID(id))
+				if err != nil {
+					return nil, err
+				}
+				defer func() { _ = content.Close() }()
+
+				if artifact.Size > deps.Limits.MaxArtifactBytes {
+					// The metadata is returned, but the content stays
+					// unavailable for an MCP-only client.
+					return nil, domain.NewError(domain.CodeArtifactTooLarge,
+						"the artifact is too large for the MCP profile").
+						WithDetail("artifact_id", string(artifact.ID)).
+						WithDetail("size", artifact.Size).
+						WithDetail("limit", deps.Limits.MaxArtifactBytes)
+				}
+
+				raw, err := io.ReadAll(io.LimitReader(content, deps.Limits.MaxArtifactBytes+1))
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{
+					"artifact": artifact,
+					"content":  base64.StdEncoding.EncodeToString(raw),
+				}, nil
+			},
+		},
+		{
+			name:        "event_list",
+			description: "Read the events of the project after a cursor.",
 			handler: func(ctx context.Context, principal *auth.Principal,
 				args map[string]any) (any, error) {
 				filter := eventstore.Filter{
@@ -442,6 +665,15 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 			Description: item.description,
 		}, func(ctx context.Context, request *mcp.CallToolRequest,
 			input map[string]any) (*mcp.CallToolResult, any, error) {
+
+			// The rate limit belongs to the identity, so it is checked
+			// per call and not per connection.
+			if allowed, retryAfter := deps.RateLimiter.Allow(string(principal.AgentID)); !allowed {
+				return errorResult(domain.NewError(domain.CodeRateLimited,
+					"the identity exceeded the request rate of %d requests per minute",
+					deps.Limits.RateLimitPerMinute).
+					WithDetail("retry_after_seconds", int(retryAfter.Seconds())+1)), nil, nil
+			}
 
 			output, err := item.handler(ctx, principal, input)
 			if err != nil {
@@ -504,6 +736,7 @@ func createRequest(args map[string]any) (tasks.CreateRequest, error) {
 		Context:              mapArg(args, "context"),
 		BaseCommit:           textArg(args, "base_commit"),
 		AssignmentPolicy:     domain.AssignmentPolicy(textArg(args, "assignment_policy")),
+		IntegrationManifest:  manifestArg(args),
 		RequestKey:           domain.RequestKey(textArg(args, "request_key")),
 	}
 	if value := stringArg(args, "git_profile_id"); len(value) > 0 && value[0] != "" {
@@ -515,6 +748,36 @@ func createRequest(args map[string]any) (tasks.CreateRequest, error) {
 		request.PreferredAgentID = &agent
 	}
 	return request, nil
+}
+
+// manifestArg converts the integration manifest of the arguments.
+//
+// The manifest names the direct Git dependencies of the task and stays self
+// reported until a reviewer or a CI verifies the integration commit.
+func manifestArg(args map[string]any) *domain.IntegrationManifest {
+	value, ok := args["integration_manifest"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	manifest := &domain.IntegrationManifest{
+		TargetBaseCommit:  asString(value["target_base_commit"]),
+		IntegrationCommit: asString(value["integration_commit"]),
+		Checks:            stringArg(value, "checks"),
+		Verification:      domain.VerificationLevel(asString(value["verification"])),
+	}
+	if list, ok := value["input_results"].([]any); ok {
+		for _, item := range list {
+			input, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			manifest.InputResults = append(manifest.InputResults, domain.GitInputResult{
+				RunID:      domain.RunID(asString(input["run_id"])),
+				HeadCommit: asString(input["head_commit"]),
+			})
+		}
+	}
+	return manifest
 }
 
 // runResult converts the arguments of a completion.

@@ -50,7 +50,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 
 	return &fixture{
-		runs:    runs.NewService(h.Pool),
+		runs:    runs.NewService(h.Pool, runs.DefaultLimits()),
 		claims:  claim.NewService(h.Pool),
 		tasks:   tasks.NewService(h.Pool),
 		harness: h,

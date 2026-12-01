@@ -113,10 +113,18 @@ func statusOf(code domain.ErrorCode) int {
 // An unknown field is rejected, so a typo in a request never silently
 // changes the meaning of a command.
 func decodeJSON(r *http.Request, target any) error {
+	return decodeJSONLimit(r, target, maxBodyBytes)
+}
+
+// decodeJSONLimit decodes the body of a request with an explicit limit.
+func decodeJSONLimit(r *http.Request, target any, limit int64) error {
 	if r.Body == nil {
 		return domain.NewError(domain.CodeInvalidRequest, "the request body is required")
 	}
-	decoder := json.NewDecoder(io.LimitReader(r.Body, maxBodyBytes))
+	if limit <= 0 {
+		limit = maxBodyBytes
+	}
+	decoder := json.NewDecoder(io.LimitReader(r.Body, limit))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		if errors.Is(err, io.EOF) {

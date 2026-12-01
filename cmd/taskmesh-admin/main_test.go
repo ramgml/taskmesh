@@ -130,3 +130,39 @@ func TestUnknownCommandFails(t *testing.T) {
 func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
+
+func TestGrantsUpdatesTheScopes(t *testing.T) {
+	h := testkit.New(t, testkit.Options{
+		Migrations: testkit.MigrationSource{FS: migrations.FS, Dir: migrations.Dir},
+	})
+	dsn := dsnFor(t, h)
+
+	var out bytes.Buffer
+	if err := run([]string{"bootstrap", "--dsn", dsn,
+		"--project", "alpha", "--agent", "worker",
+		"--scope", "tasks:read"}, &out); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+
+	out.Reset()
+	if err := run([]string{"grants", "--dsn", dsn,
+		"--project", "alpha", "--agent", "worker",
+		"--scope", "tasks:read,tasks:execute,review",
+		"--capability", "http"}, &out); err != nil {
+		t.Fatalf("grants: %v", err)
+	}
+	if !strings.Contains(out.String(), "tasks:execute") {
+		t.Fatalf("the scopes must be reported:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := run([]string{"list", "--dsn", dsn, "--project", "alpha"}, &out); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if !strings.Contains(out.String(), "agent worker") {
+		t.Fatalf("the agent must be listed:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "tasks:execute") {
+		t.Fatalf("the scopes must be listed:\n%s", out.String())
+	}
+}

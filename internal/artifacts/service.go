@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -125,6 +126,21 @@ func (s *LocalStorage) Remove(ctx context.Context, path string) error {
 		}
 	}
 	return nil
+}
+
+// fingerprintPayload is the stable part of an upload request.
+//
+// The content itself is not part of the fingerprint: the checksum of the
+// stored content identifies it.
+type fingerprintPayload struct {
+	// Name is the name of the artifact inside the run.
+	Name string `json:"name"`
+	// MediaType is the content type of the artifact.
+	MediaType string `json:"media_type"`
+	// Size is the size of the content.
+	Size int64 `json:"size"`
+	// SHA256 is the checksum of the content.
+	SHA256 string `json:"sha256"`
 }
 
 // Service is the artifact service.
@@ -240,6 +256,42 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// The request key makes the upload idempotent: a replay of the same
+	// request returns the stored artifact instead of a second one.
+	if req.RequestKey != "" {
+		fingerprint, err := domain.NewRequestFingerprint(postgres.OpArtifactCreate,
+			"POST /v1/runs/{id}/artifacts",
+			domain.FingerprintTarget{RunID: req.RunID}, fingerprintPayload{
+				Name:      req.Name,
+				MediaType: mediaType(req.MediaType),
+				Size:      size,
+				SHA256:    checksum,
+			})
+		if err != nil {
+			_ = s.storage.Remove(ctx, path)
+			return domain.Artifact{}, err
+		}
+		record, err := s.idem.Reserve(ctx, tx, principal.AgentID,
+			postgres.OpArtifactCreate, req.RequestKey, fingerprint,
+			domain.FingerprintTarget{RunID: req.RunID})
+		if err != nil {
+			_ = s.storage.Remove(ctx, path)
+			return domain.Artifact{}, err
+		}
+		if record != nil {
+			_ = s.storage.Remove(ctx, path)
+			if !record.Completed {
+				return domain.Artifact{}, domain.NewError(domain.CodeIdempotencyConflict,
+					"request key %q is already in progress", req.RequestKey)
+			}
+			var replayed domain.Artifact
+			if err := json.Unmarshal(record.Response, &replayed); err != nil {
+				return domain.Artifact{}, fmt.Errorf("artifacts: decode replayed artifact: %w", err)
+			}
+			return replayed, nil
+		}
+	}
+
 	artifact := domain.Artifact{
 		ID:        artifactID,
 		RunID:     run.ID,
@@ -271,6 +323,14 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 	}); err != nil {
 		_ = s.storage.Remove(ctx, path)
 		return domain.Artifact{}, err
+	}
+
+	if req.RequestKey != "" {
+		if err := s.idem.Complete(ctx, tx, principal.AgentID, postgres.OpArtifactCreate,
+			req.RequestKey, 201, stored); err != nil {
+			_ = s.storage.Remove(ctx, path)
+			return domain.Artifact{}, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {

@@ -35,6 +35,29 @@ import (
 	"github.com/taskmesh/taskmesh/internal/store/postgres/taskstore"
 )
 
+// Limits are the limits of the run activity.
+//
+// The values come from the configuration of the deployment: the correctness
+// of the protocol never depends on their concrete value.
+type Limits struct {
+	// MaxEventBytes is the largest payload of a progress event.
+	MaxEventBytes int64
+	// MaxEventsPerRun is the total number of events of a run.
+	MaxEventsPerRun int
+	// MaxEventsPerMinute is the number of events of a run in one minute.
+	MaxEventsPerMinute int
+}
+
+// DefaultLimits returns the limits used when the configuration does not
+// override them.
+func DefaultLimits() Limits {
+	return Limits{
+		MaxEventBytes:      MaxEventBytes,
+		MaxEventsPerRun:    MaxEventsPerRun,
+		MaxEventsPerMinute: MaxEventsPerMinute,
+	}
+}
+
 // Service is the run service.
 type Service struct {
 	pool       *pgxpool.Pool
@@ -46,10 +69,23 @@ type Service struct {
 	locks      *locks.Manager
 	git        *githandoff.Service
 	propagator *tasks.Propagator
+	limits     Limits
 }
 
 // NewService creates a run service.
-func NewService(pool *pgxpool.Pool) *Service {
+//
+// The limits of the run activity come from the configuration of the
+// deployment.
+func NewService(pool *pgxpool.Pool, limits Limits) *Service {
+	if limits.MaxEventBytes <= 0 {
+		limits.MaxEventBytes = MaxEventBytes
+	}
+	if limits.MaxEventsPerRun <= 0 {
+		limits.MaxEventsPerRun = MaxEventsPerRun
+	}
+	if limits.MaxEventsPerMinute <= 0 {
+		limits.MaxEventsPerMinute = MaxEventsPerMinute
+	}
 	return &Service{
 		pool:       pool,
 		tasks:      taskstore.NewRepository(pool),
@@ -60,6 +96,7 @@ func NewService(pool *pgxpool.Pool) *Service {
 		locks:      locks.NewManager(pool),
 		git:        githandoff.NewService(pool),
 		propagator: tasks.NewPropagator(pool),
+		limits:     limits,
 	}
 }
 
@@ -287,11 +324,11 @@ func (s *Service) Progress(ctx context.Context, principal *auth.Principal,
 	if err != nil {
 		return ProgressResult{}, err
 	}
-	if size > MaxEventBytes {
+	if int64(size) > s.limits.MaxEventBytes {
 		return ProgressResult{}, domain.NewError(domain.CodePayloadTooLarge,
-			"the progress event exceeds the size limit of %d bytes", MaxEventBytes).
+			"the progress event exceeds the size limit of %d bytes", s.limits.MaxEventBytes).
 			WithDetail("size", size).
-			WithDetail("limit", MaxEventBytes)
+			WithDetail("limit", s.limits.MaxEventBytes)
 	}
 
 	// The quota is checked before the event is written. A duplicate event
@@ -404,10 +441,10 @@ func (s *Service) checkQuota(ctx context.Context, tx pgx.Tx, run domain.Run) err
 		`SELECT count(*) FROM task_events WHERE run_id = $1`, run.ID).Scan(&total); err != nil {
 		return fmt.Errorf("runs: count events: %w", err)
 	}
-	if total >= MaxEventsPerRun {
+	if total >= s.limits.MaxEventsPerRun {
 		return domain.NewError(domain.CodeRateLimited,
-			"the run reached the limit of %d events", MaxEventsPerRun).
-			WithDetail("limit", MaxEventsPerRun)
+			"the run reached the limit of %d events", s.limits.MaxEventsPerRun).
+			WithDetail("limit", s.limits.MaxEventsPerRun)
 	}
 
 	var recent int
@@ -416,10 +453,10 @@ func (s *Service) checkQuota(ctx context.Context, tx pgx.Tx, run domain.Run) err
 		 WHERE run_id = $1 AND created_at > now() - interval '1 minute'`, run.ID).Scan(&recent); err != nil {
 		return fmt.Errorf("runs: count recent events: %w", err)
 	}
-	if recent >= MaxEventsPerMinute {
+	if recent >= s.limits.MaxEventsPerMinute {
 		return domain.NewError(domain.CodeRateLimited,
-			"the run reached the limit of %d events per minute", MaxEventsPerMinute).
-			WithDetail("limit", MaxEventsPerMinute)
+			"the run reached the limit of %d events per minute", s.limits.MaxEventsPerMinute).
+			WithDetail("limit", s.limits.MaxEventsPerMinute)
 	}
 	return nil
 }

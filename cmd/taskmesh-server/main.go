@@ -21,6 +21,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/httpapi"
 	"github.com/taskmesh/taskmesh/internal/logging"
 	"github.com/taskmesh/taskmesh/internal/mcpserver"
+	"github.com/taskmesh/taskmesh/internal/ratelimit"
 	"github.com/taskmesh/taskmesh/internal/service/claim"
 	"github.com/taskmesh/taskmesh/internal/service/commands"
 	"github.com/taskmesh/taskmesh/internal/service/runs"
@@ -84,7 +85,11 @@ func run() error {
 
 	taskService := tasks.NewService(pool)
 	claimService := claim.NewService(pool)
-	runService := runs.NewService(pool)
+	runService := runs.NewService(pool, runs.Limits{
+		MaxEventBytes:      cfg.Limits.MaxEventBytes,
+		MaxEventsPerRun:    cfg.Limits.MaxEventsPerRun,
+		MaxEventsPerMinute: cfg.Limits.EventRatePerMinute,
+	})
 	commandService := commands.NewService(pool)
 	artifactService := artifacts.NewService(pool, storage)
 
@@ -96,6 +101,14 @@ func run() error {
 		Artifacts: artifactService,
 		Auth:      authenticator,
 		Health:    health,
+		Limits: httpapi.Limits{
+			MaxRequestBytes:    cfg.Limits.MaxRequestBytes,
+			Timeout:            cfg.HTTP.WriteTimeout,
+			RateLimitPerMinute: cfg.Limits.RateLimitPerMinute,
+			RateBurst:          cfg.Limits.RateBurst,
+			MaxArtifactBytes:   cfg.Artifacts.MaxRequestBytes,
+		},
+		RateLimiter: ratelimit.New(cfg.Limits.RateLimitPerMinute, cfg.Limits.RateBurst),
 	})
 
 	mcpHandler := mcpserver.Handler(mcpserver.Dependencies{
@@ -105,6 +118,13 @@ func run() error {
 		Commands:  commandService,
 		Artifacts: artifactService,
 		Auth:      authenticator,
+		Limits: mcpserver.Limits{
+			MaxRequestBytes:    cfg.Limits.MaxRequestBytes,
+			RateLimitPerMinute: cfg.Limits.RateLimitPerMinute,
+			RateBurst:          cfg.Limits.RateBurst,
+			MaxArtifactBytes:   artifacts.MaxSmallArtifactBytes,
+		},
+		RateLimiter: ratelimit.New(cfg.Limits.RateLimitPerMinute, cfg.Limits.RateBurst),
 	})
 
 	mux := http.NewServeMux()

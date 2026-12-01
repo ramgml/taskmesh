@@ -31,6 +31,8 @@ Usage:
   taskmesh-admin git-profile --project NAME --name NAME --source URL --result URL --branch BRANCH
   taskmesh-admin rotate      --agent NAME --project NAME
   taskmesh-admin revoke      --agent NAME --project NAME
+  taskmesh-admin grants      --agent NAME --project NAME --scope LIST --capability LIST
+  taskmesh-admin list        [--project NAME]
   taskmesh-admin version
 
 Common flags:
@@ -124,6 +126,10 @@ func run(args []string, out io.Writer) error {
 		return rotateToken(ctx, out, service, *projectName, *agentName)
 	case "revoke":
 		return revoke(ctx, out, service, *projectName, *agentName)
+	case "grants":
+		return grants(ctx, out, service, *projectName, *agentName, *scopes, *capabilities)
+	case "list":
+		return list(ctx, out, service, *projectName)
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return fmt.Errorf("unknown command %q", args[0])
@@ -261,6 +267,79 @@ func revoke(ctx context.Context, out io.Writer, service *admin.Service, project,
 	}
 	fmt.Fprintf(out, "agent %s revoked\n", agent)
 	return nil
+}
+
+// grants replaces the scopes and the capabilities of an agent.
+func grants(ctx context.Context, out io.Writer, service *admin.Service,
+	project, agent, scopes, capabilities string) error {
+
+	if project == "" || agent == "" {
+		return errors.New("--project and --agent are required")
+	}
+
+	projectID, err := projectIDByName(ctx, service, project)
+	if err != nil {
+		return err
+	}
+	agentID, err := agentIDByName(ctx, service, projectID, agent)
+	if err != nil {
+		return err
+	}
+
+	updated, err := service.UpdateGrants(ctx, agentID,
+		parseScopes(scopes), parseCapabilities(capabilities))
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "agent %s updated\n", updated.Name)
+	fmt.Fprintf(out, "scopes: %s\n", joinScopes(updated.Scopes))
+	fmt.Fprintf(out, "capabilities: %s\n", joinCapabilities(updated.Capabilities))
+	return nil
+}
+
+// list prints the projects and the agents of the deployment.
+func list(ctx context.Context, out io.Writer, service *admin.Service, project string) error {
+	projects, err := service.Projects(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, item := range projects {
+		if project != "" && item.Name != project {
+			continue
+		}
+		fmt.Fprintf(out, "project %s (%s)\n", item.Name, item.ID)
+
+		agents, err := service.Agents(ctx, item.ID)
+		if err != nil {
+			return err
+		}
+		for _, agent := range agents {
+			fmt.Fprintf(out, "  agent %s (%s) scopes=%s capabilities=%s revoked=%t\n",
+				agent.Name, agent.ID, joinScopes(agent.Scopes),
+				joinCapabilities(agent.Capabilities), agent.RevokedAt != nil)
+		}
+	}
+	return nil
+}
+
+// joinScopes renders the scopes of an agent.
+func joinScopes(scopes []domain.Scope) string {
+	values := make([]string, 0, len(scopes))
+	for _, scope := range scopes {
+		values = append(values, string(scope))
+	}
+	return strings.Join(values, ",")
+}
+
+// joinCapabilities renders the capabilities of an agent.
+func joinCapabilities(capabilities []domain.Capability) string {
+	values := make([]string, 0, len(capabilities))
+	for _, capability := range capabilities {
+		values = append(values, string(capability))
+	}
+	return strings.Join(values, ",")
 }
 
 func projectIDByName(ctx context.Context, service *admin.Service, name string) (domain.ProjectID, error) {

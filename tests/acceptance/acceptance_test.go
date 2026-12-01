@@ -74,7 +74,7 @@ func newScenario(t *testing.T) *scenario {
 	return &scenario{
 		tasks:     tasks.NewService(h.Pool),
 		claims:    claim.NewService(h.Pool),
-		runs:      runs.NewService(h.Pool),
+		runs:      runs.NewService(h.Pool, runs.DefaultLimits()),
 		commands:  commands.NewService(h.Pool),
 		locks:     locks.NewManager(h.Pool),
 		git:       githandoff.NewService(h.Pool),
