@@ -114,6 +114,10 @@ func New(t *testing.T, opts Options) *Harness {
 
 	schema := "tm_test_" + randomToken()
 	h.Schema = schema
+	// Every session of this harness reports a unique application name, so
+	// that the cleanup can terminate the sessions that still hold locks on
+	// the test schema.
+	appName := "taskmesh-test-" + randomToken()
 
 	adminPool, err := pgxpool.New(ctxBackground(), h.adminDSN)
 	if err != nil {
@@ -127,13 +131,26 @@ func New(t *testing.T, opts Options) *Harness {
 	}
 
 	t.Cleanup(func() {
-		h.Close()
 		cleanupPool, err := pgxpool.New(ctxBackground(), h.adminDSN)
 		if err != nil {
 			t.Logf("testkit: cleanup connect failed: %v", err)
+			h.Close()
 			return
 		}
 		defer cleanupPool.Close()
+
+		// A failed test may leave a transaction open on the test schema.
+		// Terminating those sessions releases the locks; otherwise the
+		// pool close and the DROP SCHEMA below would block forever.
+		if _, err := cleanupPool.Exec(ctxBackground(),
+			`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+			 WHERE datname = current_database() AND application_name = $1 AND pid <> pg_backend_pid()`,
+			appName); err != nil {
+			t.Logf("testkit: terminate test sessions failed: %v", err)
+		}
+
+		h.Close()
+
 		if _, err := cleanupPool.Exec(ctxBackground(),
 			"DROP SCHEMA IF EXISTS "+pgx.Identifier{schema}.Sanitize()+" CASCADE"); err != nil {
 			t.Logf("testkit: drop schema %s failed: %v", schema, err)
@@ -145,6 +162,7 @@ func New(t *testing.T, opts Options) *Harness {
 		t.Fatalf("testkit: parse DSN: %v", err)
 	}
 	poolCfg.ConnConfig.RuntimeParams["search_path"] = schema + ",pg_catalog,public"
+	poolCfg.ConnConfig.RuntimeParams["application_name"] = appName
 	poolCfg.MaxConns = opts.MaxConns
 	if poolCfg.MaxConns == 0 {
 		poolCfg.MaxConns = 8
@@ -193,10 +211,22 @@ func (h *Harness) Migrate(src MigrationSource) error {
 }
 
 // Close closes the pool of the harness.
+//
+// The pool close is bounded: a test that left a transaction open must not
+// block the whole test binary.
 func (h *Harness) Close() {
 	h.once.Do(func() {
-		if h.Pool != nil {
+		if h.Pool == nil {
+			return
+		}
+		done := make(chan struct{})
+		go func() {
 			h.Pool.Close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
 		}
 	})
 }

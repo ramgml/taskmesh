@@ -335,9 +335,13 @@ CREATE TABLE idempotency_records (
     operation    text        NOT NULL,
     request_key  text        NOT NULL,
     fingerprint  text        NOT NULL,
-    task_id      uuid        REFERENCES tasks (id) ON DELETE CASCADE,
-    run_id       uuid        REFERENCES task_runs (id) ON DELETE CASCADE,
-    artifact_id  uuid        REFERENCES artifacts (id) ON DELETE CASCADE,
+    -- The target identifiers are recorded for conflict detection. They are
+    -- plain references without foreign keys: a reservation is written
+    -- before the referenced resource exists (for example when a task is
+    -- created).
+    task_id      uuid,
+    run_id       uuid,
+    artifact_id  uuid,
     status_code  integer,
     response     jsonb,
     created_at   timestamptz NOT NULL DEFAULT now(),
