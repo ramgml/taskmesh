@@ -72,6 +72,22 @@ taskmesh-mcp --url https://<domain>/mcp --token <token>
 
 Инструкции для агента: [docs/AGENT_PROTOCOL.md](docs/AGENT_PROTOCOL.md). Контракт: [api/openapi.yaml](api/openapi.yaml).
 
+## Проверка развёрнутого контура
+
+```text
+# Схема и identity
+taskmesh-admin migrate --dsn "$TASKMESH_DATABASE_DSN"
+taskmesh-admin bootstrap --dsn "$TASKMESH_DATABASE_DSN" \
+  --project alpha --agent worker --scope tasks:read,tasks:create,tasks:execute
+
+# Полный жизненный цикл: постановка, получение, heartbeat, progress, завершение
+TASKMESH_SMOKE_TOKEN=<token> ./scripts/smoke.sh http://127.0.0.1:8090
+```
+
+Скрипт `scripts/smoke.sh` работает поверх REST и проверяет живой сервер: он
+создаёт задачу, забирает её, продлевает lease, пишет progress-событие,
+завершает run и убеждается, что задача освободилась.
+
 ## Административный CLI
 
 Проекты, identities и credentials создаются через встроенный `taskmesh-admin`. Прямой SQL для этого не требуется.
