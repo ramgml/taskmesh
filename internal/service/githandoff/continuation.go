@@ -20,7 +20,7 @@ type Continuation struct {
 	// ReviewID is the review that requested the rework.
 	ReviewID domain.ReviewID
 	// BaseCommit is the head commit of the reviewed result.
-	BaseCommit string
+	BaseCommit string `json:"base_commit"`
 	// AssignmentPolicy is the policy that applies to the next claim.
 	AssignmentPolicy domain.AssignmentPolicy
 	// PreferredAgentID is the agent that performed the reviewed run.
@@ -28,7 +28,7 @@ type Continuation struct {
 	// PreferredUntil is the deadline of the assignment preference.
 	PreferredUntil *time.Time
 	// Findings are the open findings of the review.
-	Findings []domain.ReviewFinding
+	Findings []domain.ReviewFinding `json:"findings"`
 }
 
 // DefaultPreferredWindow is the duration of the assignment preference after
@@ -103,37 +103,37 @@ func (s *Service) reviewFindings(ctx context.Context, reviewID domain.ReviewID) 
 // (SPEC §26 GIT-004).
 type ReviewerHandoff struct {
 	// Task is the task the result belongs to.
-	Task domain.Task
+	Task domain.Task `json:"task"`
 	// Run is the reviewed run.
-	Run domain.Run
+	Run domain.Run `json:"run"`
 	// Profile is the Git remote profile of the project.
-	Profile domain.GitProfile
+	Profile domain.GitProfile `json:"profile"`
 	// Handoff is the immutable Git snapshot of the run.
-	Handoff domain.GitHandoff
+	Handoff domain.GitHandoff `json:"handoff"`
 	// HeadCommit is the reported head commit.
-	HeadCommit string
+	HeadCommit string `json:"head_commit"`
 	// Delivery is the delivery of the result.
-	Delivery string
+	Delivery string `json:"delivery"`
 	// ResultRef is the server issued result ref.
-	ResultRef string
+	ResultRef string `json:"result_ref"`
 	// BaseCommit is the base commit of the run.
 	BaseCommit string
 	// TargetBranch is the target branch of the profile.
-	TargetBranch string
+	TargetBranch string `json:"target_branch"`
 	// Inputs are the Git results the run was built on.
-	Inputs []domain.GitInputResult
+	Inputs []domain.GitInputResult `json:"inputs"`
 	// Integration is the integration manifest of a multi-input task.
-	Integration *domain.IntegrationManifest
+	Integration *domain.IntegrationManifest `json:"integration,omitempty"`
 	// Checks are the self reported checks of the result.
-	Checks []string
+	Checks []string `json:"checks"`
 	// Verification is the verification level of the result.
-	Verification domain.VerificationLevel
+	Verification domain.VerificationLevel `json:"verification"`
 	// Review is the review record of the run, if any.
-	Review *domain.Review
+	Review *domain.Review `json:"review,omitempty"`
 	// Findings are the findings of the review.
 	Findings []domain.ReviewFinding
 	// ContinuationOf is the reviewed run of a rework.
-	ContinuationOf *domain.RunID
+	ContinuationOf *domain.RunID `json:"continuation_of,omitempty"`
 }
 
 // HandoffForRun builds the reviewer read model of a run.

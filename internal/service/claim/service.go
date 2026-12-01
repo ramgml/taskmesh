@@ -86,15 +86,15 @@ type Request struct {
 // Result is the outcome of a claim.
 type Result struct {
 	// Claimed reports whether a run was allocated.
-	Claimed bool
+	Claimed bool `json:"claimed"`
 	// Task is the claimed task.
-	Task *domain.Task
+	Task *domain.Task `json:"task,omitempty"`
 	// Run is the allocated run.
-	Run *domain.Run
+	Run *domain.Run `json:"run,omitempty"`
 	// Handoff is the Git snapshot of the run, if the task has a profile.
-	Handoff *domain.GitHandoff
+	Handoff *domain.GitHandoff `json:"handoff,omitempty"`
 	// Reason is the machine readable reason of a failed claim.
-	Reason string
+	Reason string `json:"reason,omitempty"`
 }
 
 // errorResponse is the stored response of a claim that failed.

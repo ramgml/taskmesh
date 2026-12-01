@@ -83,3 +83,12 @@ func TestJSONFormatIsValidJSON(t *testing.T) {
 		t.Fatalf("record = %v", record)
 	}
 }
+
+func TestLoggerWithoutWriterDoesNotPanic(t *testing.T) {
+	logger := logging.Logger(logging.Config{Level: "info", Format: "json"})
+
+	if logger == nil {
+		t.Fatal("the logger must be created")
+	}
+	logger.Info("the logger must accept a record")
+}

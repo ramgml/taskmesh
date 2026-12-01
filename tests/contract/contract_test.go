@@ -185,3 +185,145 @@ func TestErrorSchemaIsDocumented(t *testing.T) {
 		t.Fatal("the field code must be required")
 	}
 }
+
+// TestRequestBodiesMatchTheDocument проверяет, что сервер принимает все
+// поля, которые документирует контракт.
+//
+// Расхождение такого рода не видно по маршрутам: документ может обещать
+// поле, которое сервер отвергнет с invalid_request.
+func TestRequestBodiesMatchTheDocument(t *testing.T) {
+	parsed := loadDocument(t)
+	bodies := httpapi.RequestBodies()
+
+	for operation, fields := range bodies {
+		path, method, ok := splitOperation(operation)
+		if !ok {
+			t.Fatalf("the operation %q is malformed", operation)
+		}
+		operations, ok := parsed.Paths[path]
+		if !ok {
+			t.Errorf("the path %q is not documented", path)
+			continue
+		}
+		node, ok := operations[method]
+		if !ok {
+			t.Errorf("the operation %q is not documented", operation)
+			continue
+		}
+
+		documented := documentedRequestFields(t, node)
+		if len(documented) == 0 {
+			continue
+		}
+
+		accepted := make(map[string]bool, len(fields))
+		for _, field := range fields {
+			accepted[field] = true
+		}
+		for _, field := range documented {
+			if !accepted[field] {
+				t.Errorf("the operation %s documents the field %q, the server does not accept it",
+					operation, field)
+			}
+		}
+	}
+}
+
+// splitOperation splits an operation into its path and its method.
+func splitOperation(operation string) (string, string, bool) {
+	parts := strings.SplitN(operation, " ", 2)
+	if len(parts) != 2 {
+		return "", "", false
+	}
+	return parts[1], strings.ToLower(parts[0]), true
+}
+
+// documentedRequestFields returns the fields of the JSON body of an
+// operation.
+func documentedRequestFields(t *testing.T, node yaml.Node) []string {
+	t.Helper()
+
+	var operation struct {
+		RequestBody struct {
+			Content map[string]struct {
+				Schema struct {
+					Ref string `yaml:"$ref"`
+				} `yaml:"schema"`
+			} `yaml:"content"`
+		} `yaml:"requestBody"`
+	}
+	if err := node.Decode(&operation); err != nil {
+		t.Fatalf("decode operation: %v", err)
+	}
+
+	jsonBody, ok := operation.RequestBody.Content["application/json"]
+	if !ok {
+		return nil
+	}
+	ref := jsonBody.Schema.Ref
+	if ref == "" {
+		return nil
+	}
+
+	name := ref[strings.LastIndex(ref, "/")+1:]
+	parsed := loadDocument(t)
+	schema, ok := parsed.Components.Schemas[name]
+	if !ok {
+		t.Fatalf("the schema %q is not documented", name)
+	}
+
+	var decoded struct {
+		Properties map[string]yaml.Node `yaml:"properties"`
+	}
+	if err := schema.Decode(&decoded); err != nil {
+		t.Fatalf("decode schema %q: %v", name, err)
+	}
+
+	fields := make([]string, 0, len(decoded.Properties))
+	for field := range decoded.Properties {
+		fields = append(fields, field)
+	}
+	sort.Strings(fields)
+	return fields
+}
+
+// TestRequestBodiesAreDocumented проверяет, что сервер не принимает поля,
+// которых нет в контракте.
+//
+// Клиент должен знать о каждом поле, которое сервер понимает: иначе агент
+// не сможет опереться на документ.
+func TestRequestBodiesAreDocumented(t *testing.T) {
+	parsed := loadDocument(t)
+	bodies := httpapi.RequestBodies()
+
+	for operation, fields := range bodies {
+		path, method, ok := splitOperation(operation)
+		if !ok {
+			t.Fatalf("the operation %q is malformed", operation)
+		}
+		operations, ok := parsed.Paths[path]
+		if !ok {
+			continue
+		}
+		node, ok := operations[method]
+		if !ok {
+			continue
+		}
+
+		documented := documentedRequestFields(t, node)
+		if len(documented) == 0 {
+			continue
+		}
+
+		known := make(map[string]bool, len(documented))
+		for _, field := range documented {
+			known[field] = true
+		}
+		for _, field := range fields {
+			if !known[field] {
+				t.Errorf("the operation %s accepts the field %q, the contract does not document it",
+					operation, field)
+			}
+		}
+	}
+}

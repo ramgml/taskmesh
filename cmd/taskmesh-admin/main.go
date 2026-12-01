@@ -71,7 +71,7 @@ func run(args []string, out io.Writer) error {
 	flags.SetOutput(os.Stderr)
 	flags.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 
-	dsn := flags.String("dsn", os.Getenv("TASKMESH_DATABASE_URL"), "PostgreSQL connection string")
+	dsn := flags.String("dsn", "", "PostgreSQL connection string")
 	projectName := flags.String("project", "", "project name")
 	agentName := flags.String("agent", "", "agent name")
 	name := flags.String("name", "", "resource name")
@@ -86,12 +86,29 @@ func run(args []string, out io.Writer) error {
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
-	if *dsn == "" {
-		return errors.New("--dsn or TASKMESH_DATABASE_URL is required")
+	// The connection string comes from the flag or from the environment.
+	// The server and the administrative CLI use the same variable names, so
+	// a deployment needs one configuration for both binaries.
+	resolved := *dsn
+	if resolved == "" {
+		resolved = os.Getenv("TASKMESH_DATABASE_DSN")
 	}
+	if resolved == "" {
+		resolved = os.Getenv("TASKMESH_DATABASE_URL")
+	}
+	if resolved == "" {
+		return errors.New("--dsn or TASKMESH_DATABASE_DSN is required")
+	}
+	*dsn = resolved
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+
+	// The migration runs before the pool: the schema must exist before
+	// the administrative commands touch it.
+	if args[0] == "migrate" {
+		return migrate(ctx, out, *dsn)
+	}
 
 	pool, err := postgres.Connect(ctx, postgres.Config{
 		DSN:             *dsn,
@@ -340,6 +357,20 @@ func joinCapabilities(capabilities []domain.Capability) string {
 		values = append(values, string(capability))
 	}
 	return strings.Join(values, ",")
+}
+
+// migrate applies the pending schema migrations.
+//
+// The command exists so that a deployment never needs manual SQL.
+func migrate(ctx context.Context, out io.Writer, dsn string) error {
+	if dsn == "" {
+		return errors.New("--dsn or TASKMESH_DATABASE_DSN is required")
+	}
+	if err := postgres.Migrate(ctx, dsn); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "the schema is up to date")
+	return nil
 }
 
 func projectIDByName(ctx context.Context, service *admin.Service, name string) (domain.ProjectID, error) {

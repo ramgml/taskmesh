@@ -41,11 +41,11 @@ type CompleteRequest struct {
 // TerminalResult is the outcome of a terminal command.
 type TerminalResult struct {
 	// Run is the terminal run.
-	Run domain.Run
+	Run domain.Run `json:"run"`
 	// Task is the task after the transition.
-	Task domain.Task
+	Task domain.Task `json:"task"`
 	// Status is the new status of the task.
-	Status domain.TaskStatus
+	Status domain.TaskStatus `json:"status"`
 }
 
 // Complete finishes a run with a result.

@@ -177,9 +177,9 @@ type HeartbeatRequest struct {
 // HeartbeatResult is the outcome of a heartbeat.
 type HeartbeatResult struct {
 	// Run is the run of the heartbeat.
-	Run domain.Run
+	Run domain.Run `json:"run"`
 	// LeaseExpiresAt is the new deadline of the lease.
-	LeaseExpiresAt time.Time
+	LeaseExpiresAt time.Time `json:"lease_expires_at"`
 }
 
 // Heartbeat extends the lease of the current run.
@@ -283,11 +283,11 @@ type ProgressRequest struct {
 // ProgressResult is the outcome of a progress event.
 type ProgressResult struct {
 	// Event is the stored event.
-	Event eventstore.Event
+	Event eventstore.Event `json:"event"`
 	// Duplicate reports that the event was already stored.
-	Duplicate bool
+	Duplicate bool `json:"duplicate"`
 	// LeaseExpiresAt is the new deadline of the lease, if it was renewed.
-	LeaseExpiresAt *time.Time
+	LeaseExpiresAt *time.Time `json:"lease_expires_at,omitempty"`
 }
 
 // Progress stores a progress event of a run.

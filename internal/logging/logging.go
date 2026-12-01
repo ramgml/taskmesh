@@ -28,6 +28,11 @@ var secretKeys = map[string]bool{
 
 // Logger builds the application logger.
 func Logger(cfg Config) *slog.Logger {
+	// A handler without a writer panics on the first record, so the
+	// standard output is used when the caller does not set one.
+	if cfg.Writer == nil {
+		cfg.Writer = os.Stdout
+	}
 	opts := &slog.HandlerOptions{Level: parseLevel(cfg.Level)}
 	var handler slog.Handler
 	switch strings.ToLower(cfg.Format) {

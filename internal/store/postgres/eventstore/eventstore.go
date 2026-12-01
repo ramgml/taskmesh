@@ -22,22 +22,22 @@ import (
 // Event is a single entry of the task event stream.
 type Event struct {
 	// Cursor is the monotonic position of the event.
-	Cursor postgres.EventCursor
+	Cursor postgres.EventCursor `json:"cursor"`
 	// TaskID is the task the event belongs to.
-	TaskID *domain.TaskID
+	TaskID *domain.TaskID `json:"task_id,omitempty"`
 	// RunID is the run the event belongs to.
-	RunID *domain.RunID
+	RunID *domain.RunID `json:"run_id,omitempty"`
 	// AgentID is the identity that produced the event.
-	AgentID *domain.AgentID
+	AgentID *domain.AgentID `json:"agent_id,omitempty"`
 	// Type is the event type.
-	Type string
+	Type string `json:"type"`
 	// ClientEventID makes the event idempotent. A second event with the
 	// same identifier of the same run is rejected.
-	ClientEventID *string
+	ClientEventID *string `json:"client_event_id,omitempty"`
 	// Data is the structured payload of the event.
-	Data map[string]any
+	Data map[string]any `json:"data,omitempty"`
 	// CreatedAt is the database timestamp of the event.
-	CreatedAt time.Time
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // Event types used by TaskMesh.

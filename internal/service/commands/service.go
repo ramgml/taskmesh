@@ -198,9 +198,9 @@ type ReviewRequest struct {
 // ReviewResult is the outcome of a review.
 type ReviewResult struct {
 	// Task is the task after the review.
-	Task domain.Task
+	Task domain.Task `json:"task"`
 	// Review is the stored review record.
-	Review domain.Review
+	Review domain.Review `json:"review"`
 }
 
 // Review stores a review record and applies its decision.

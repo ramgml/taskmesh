@@ -307,16 +307,16 @@ func (r *Repository) List(ctx context.Context, filter ListFilter) ([]domain.Task
 // claim.
 type SchedulingDiagnostics struct {
 	// Ready reports whether the task can be claimed right now.
-	Ready bool
+	Ready bool `json:"ready"`
 	// BlockedBy lists the tasks that still have to be completed.
-	BlockedBy []domain.TaskID
+	BlockedBy []domain.TaskID `json:"blocked_by"`
 	// AvailableAt is the moment the task becomes eligible.
-	AvailableAt time.Time
+	AvailableAt time.Time `json:"available_at"`
 	// UnmetCapabilities lists the capabilities the caller is missing.
-	UnmetCapabilities []domain.Capability
+	UnmetCapabilities []domain.Capability `json:"unmet_capabilities"`
 	// ManagedOnly reports that the task requires a managed runner and the
 	// caller cannot execute it.
-	ManagedOnly bool
+	ManagedOnly bool `json:"managed_only"`
 }
 
 // Diagnostics returns the scheduling diagnostics of a task.

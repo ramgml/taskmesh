@@ -400,6 +400,9 @@ paths:
                   additionalProperties: true
                 renew_lease:
                   type: boolean
+                lease_seconds:
+                  type: integer
+                  minimum: 1
       responses:
         "201":
           description: The stored event.

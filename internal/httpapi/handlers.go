@@ -7,6 +7,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -795,6 +796,7 @@ func (h *handler) claim(w http.ResponseWriter, r *http.Request, principal *auth.
 // runCommandBody is the common body of the run commands.
 type runCommandBody struct {
 	FencingToken int64  `json:"fencing_token"`
+	LeaseSeconds int    `json:"lease_seconds,omitempty"`
 	RequestKey   string `json:"request_key"`
 }
 
@@ -814,6 +816,7 @@ func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request, principal *a
 	result, err := h.deps.Runs.Heartbeat(r.Context(), principal, runs.HeartbeatRequest{
 		RunID:        domain.RunID(id),
 		FencingToken: domain.FencingToken(body.FencingToken),
+		LeaseSeconds: body.LeaseSeconds,
 		RequestKey:   requestKey(r, body.RequestKey),
 	})
 	if err != nil {
@@ -1297,3 +1300,51 @@ func parseTime(value string) (time.Time, error) {
 // ensure the context import stays used by the helpers of the package.
 var _ = context.Background
 var _ = json.Marshal
+
+// RequestBodies returns the fields of the request body of every operation.
+//
+// The contract test compares the fields with the OpenAPI document, so a
+// documented field that the server does not accept cannot slip through.
+func RequestBodies() map[string][]string {
+	bodies := map[string]any{
+		"POST /v1/tasks":                     taskCreateBody{},
+		"POST /v1/tasks/{id}/subtasks":       taskCreateBody{},
+		"PATCH /v1/tasks/{id}":               taskUpdateBody{},
+		"POST /v1/tasks/{id}/dependencies":   dependencyBody{},
+		"DELETE /v1/tasks/{id}/dependencies": dependencyBody{},
+		"POST /v1/tasks/{id}/cancel":         cancelBody{},
+		"POST /v1/tasks/{id}/resolve":        resolveBody{},
+		"POST /v1/tasks/{id}/requeue":        requeueBody{},
+		"POST /v1/tasks/{id}/review":         reviewBody{},
+		"POST /v1/claims":                    claimBody{},
+		"POST /v1/runs/{id}/heartbeat":       runCommandBody{},
+		"POST /v1/runs/{id}/events":          progressBody{},
+		"POST /v1/runs/{id}/complete":        completeBody{},
+		"POST /v1/runs/{id}/fail":            failBody{},
+		"POST /v1/runs/{id}/block":           blockBody{},
+		"POST /v1/runs/{id}/release":         blockBody{},
+	}
+
+	fields := make(map[string][]string, len(bodies))
+	for operation, body := range bodies {
+		fields[operation] = jsonFields(body)
+	}
+	return fields
+}
+
+// jsonFields returns the JSON names of the fields of a structure.
+func jsonFields(value any) []string {
+	reflected := reflect.TypeOf(value)
+	names := make([]string, 0, reflected.NumField())
+	for i := 0; i < reflected.NumField(); i++ {
+		field := reflected.Field(i)
+		tag := field.Tag.Get("json")
+		name := strings.Split(tag, ",")[0]
+		if name == "" || name == "-" {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}

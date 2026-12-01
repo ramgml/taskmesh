@@ -16,10 +16,10 @@ import (
 // already delivered rows (SPEC §20, ACC-011).
 type Cursor struct {
 	// CreatedAt is the creation timestamp of the last delivered row.
-	CreatedAt time.Time
+	CreatedAt time.Time `json:"created_at"`
 	// ID is the identifier of the last delivered row. It breaks ties
 	// between rows sharing the same timestamp.
-	ID string
+	ID string `json:"id"`
 }
 
 // String renders the cursor value.
