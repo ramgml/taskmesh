@@ -27,9 +27,12 @@ COPY --from=build /out/taskmesh-server /usr/local/bin/taskmesh-server
 COPY --from=build /out/taskmesh-admin /usr/local/bin/taskmesh-admin
 COPY --from=build /out/taskmesh-mcp /usr/local/bin/taskmesh-mcp
 
-ENV TASKMESH_ARTIFACTS_ROOT=/var/lib/taskmesh/artifacts
+ENV TASKMESH_ARTIFACTS_ROOT_DIR=/var/lib/taskmesh/artifacts
 USER taskmesh
 
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/taskmesh-server"]
+COPY deploy/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

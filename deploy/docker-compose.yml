@@ -31,9 +31,9 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      TASKMESH_DATABASE_URL: postgres://taskmesh:${POSTGRES_PASSWORD}@postgres:5432/taskmesh?sslmode=disable
+      TASKMESH_DATABASE_DSN: postgres://taskmesh:${POSTGRES_PASSWORD}@postgres:5432/taskmesh?sslmode=disable
       TASKMESH_HTTP_ADDR: ":8080"
-      TASKMESH_ARTIFACTS_ROOT: /var/lib/taskmesh/artifacts
+      TASKMESH_ARTIFACTS_ROOT_DIR: /var/lib/taskmesh/artifacts
       TASKMESH_LOG_LEVEL: info
       TASKMESH_LOG_FORMAT: json
     volumes:

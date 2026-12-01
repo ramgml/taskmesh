@@ -56,13 +56,19 @@ TaskMesh — harness-neutral сервер задач для параллельн
 ## Запуск
 
 ```text
-# PostgreSQL и API
+# Конфигурация: домен и пароль базы
+cp deploy/.env.example deploy/.env && $EDITOR deploy/.env
+
+# PostgreSQL и API; миграции применяются при старте контейнера
 docker compose -f deploy/docker-compose.yml up -d --build
 
-# Bootstrap чистого контура
+# Bootstrap чистого контура: project, agent и одноразовый токен
 docker compose -f deploy/docker-compose.yml exec api taskmesh-admin bootstrap \
   --project alpha --agent worker --scope tasks:read,tasks:create,tasks:execute
 ```
+
+API доступен только через Caddy: контейнер `api` не публикует порт наружу, а
+TLS терминирует Caddy по имени домена из `.env`.
 
 REST доступен на `/v1`, Remote MCP — на `/mcp`. Универсальный stdio client подключается к тем же серверам:
 
