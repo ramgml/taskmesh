@@ -223,6 +223,7 @@ Runner MAY запускать headless harness и получать `managed`-з�
 | `context` | Дополнительные структурированные данные |
 | `git_profile_id` | Необязательная ссылка на зарегистрированный Git remote profile |
 | `base_commit` | Полный исходный commit SHA для Git-задачи |
+| `integration_manifest` | Optional self-reported manifest для нескольких прямых Git inputs |
 | `assignment_policy` | `any`, `prefer_original` или `original_only` |
 | `preferred_agent_id` | Предпочитаемый исполнитель доработки |
 | `preferred_until` | Срок exclusive preference перед fallback для `prefer_original` |
@@ -688,6 +689,7 @@ Retryable failure использует exponential backoff с jitter и `failed_
 | `POST /v1/runs/{id}/fail` | Сообщить ошибку |
 | `POST /v1/runs/{id}/block` | Запросить вмешательство |
 | `POST /v1/runs/{id}/release` | Вернуть задачу |
+| `GET /v1/runs/{id}/git-handoff` | Получить reviewer/worker Git handoff без credentials |
 | `POST /v1/runs/{id}/artifacts` | Создать finalized artifact multipart upload |
 | `GET /v1/artifacts/{id}` | Получить metadata/checksum |
 | `GET /v1/artifacts/{id}/content` | Скачать immutable content |
@@ -756,6 +758,7 @@ task_resolve
 task_requeue
 task_review
 event_list
+run_git_handoff_get
 artifact_put
 artifact_get
 ```
@@ -787,6 +790,12 @@ MCP instructions описывают безопасный lifecycle, но не з
 ### MCP-007. Artifacts
 
 `artifact_put` принимает name, media type, base64 content, SHA-256 и request key, сохраняя small finalized artifact атомарно. Максимальный MCP artifact size ограничен конфигурацией; большие artifacts передаются через REST multipart endpoint и требуют `HTTP` capability. `artifact_get` возвращает metadata и base64 content в пределах download limit; для большего content возвращается `artifact_too_large` с metadata, без утверждения, что MCP-only client может выполнить HTTP download.
+
+### MCP-008. Git handoff read model
+
+REST `GET /v1/runs/{id}/git-handoff` и MCP `run_git_handoff_get` возвращают один read model: source/result remote profile, base/head SHA, unique result ref, delivery/bundle artifact, continuation_of/review_id, findings и input results/integration manifest.
+
+Доступ требует project read authorization. Credentials не возвращаются. Worker и reviewer MUST использовать этот публичный интерфейс, а не SQL/internal service fixtures.
 
 ## 22. Модель данных PostgreSQL
 
@@ -944,7 +953,7 @@ Profiles настраивает operator. Git credentials и host secrets не �
 
 Claim Git-задачи выделяет уникальный `result_ref`, включающий как минимум `task_id` и `run_id`, и snapshot `base_commit`.
 
-Worker публикует только выданную result ref. Retry и каждая доработка получают новую ref; перезапись результата другого Run запрещена policy и проверяется по returned `head_commit`.
+Worker публикует только выданную result ref. **Каждый новый Run** получает новую ref; idempotent replay claim возвращает исходный Run и исходную ref. Перезапись результата другого Run запрещена policy и проверяется по returned `head_commit`.
 
 ### GIT-003. Remote integrity и allowlist
 
@@ -953,6 +962,7 @@ Complete Git-результата содержит:
 ```json
 {
   "kind": "git",
+  "delivery": "remote",
   "git_profile_id": "project-a-github",
   "base_commit": "0123456789abcdef...",
   "head_commit": "abcdef0123456789...",
@@ -985,23 +995,49 @@ Worker, reviewer и integrator используют разные credentials с 
 
 ### GIT-006. Retention и подмена ref
 
-Result refs сохраняются до окончания review/integration и согласно retention. Если remote ref после review указывает на другой SHA, прежний approve не переносится на новый SHA; требуется новый Run/review. Integrator и reviewer SHOULD сохранять fetched commit локально до завершения операции.
+Result refs сохраняются до окончания review/integration и согласно retention. Если remote ref после review указывает на другой SHA, прежний approve не переносится на новый SHA. Integrator и reviewer SHOULD сохранять fetched commit локально до завершения операции.
+
+- До approve используется `changes_requested` для старого SHA и обычный новый Run.
+- После approve Task остаётся `done`, requeue из done запрещён. Integrator обязан заблокировать integration при ref/SHA mismatch; operator создаёт новую связанную Task для нового SHA и её отдельный review. Старая Task не переоткрывается.
 
 ### GIT-007. Одна кодовая зависимость
 
 Если Task B имеет ровно один Git input от `done` Task A, B MAY использовать `A.head_commit` как `base_commit`. Run B содержит `input_results` с Task/Run/head SHA источника и работает поверх результата A даже до merge A в target branch.
 
-### GIT-008. Несколько кодовых зависимостей
+### GIT-008. Несколько кодовых зависимостей и integration manifest
 
-Если у Task несколько независимых Git inputs, TaskMesh MUST NOT автоматически выбирать порядок merge. Требуется явный integration commit от integrator или отдельной integration-задачи.
+Git inputs — это **прямые dependencies**, имеющие accepted Git result в `done`. Non-Git dependencies влияют только на readiness и не входят в integration manifest. Transitive dependencies не добавляются, если уже представлены прямым Git input.
 
-Integration commit MUST содержать все input head commits и заявленный target base как ancestors, быть опубликованным и пройти integration checks. Только его SHA становится `base_commit` зависимой Task.
+При нуле/одном Git input применяется GIT-007. При нескольких Git inputs TaskMesh MUST NOT выбирать порядок merge и MUST вернуть `integration_commit_required`, пока в Task revision не зарегистрирован manifest.
+
+Integration выполняет внешний trusted integrator (человек или внешний automation), а не специальная integration Task. Он публикует commit и регистрирует manifest через revisioned PATCH до claim:
+
+```json
+{
+  "input_results": [
+    {"run_id": "RUN-A", "head_commit": "aaa..."},
+    {"run_id": "RUN-B", "head_commit": "bbb..."}
+  ],
+  "target_base_commit": "000...",
+  "integration_commit": "iii...",
+  "checks": ["integration-test"],
+  "verification": "self_reported"
+}
+```
+
+Server-side validation проверяет, что input Runs в точности соответствуют прямым accepted Git dependencies, SHA полные, target base совпадает с snapshot, а manifest принадлежит текущей Task revision. Из одного SHA сервер не может доказать ancestry или checks.
+
+Integrator обязан гарантировать, что integration commit содержит все input heads и target base как ancestors, опубликован и прошёл checks. Reviewer/CI MUST проверить фактические ancestry и checks до accept результата зависимой Task. До такой независимой проверки manifest остаётся self-reported. Только `integration_commit` становится `base_commit` зависимой Task.
 
 ### GIT-009. Нет общего remote
 
-Если worker не имеет push access или общий Git remote недоступен, он MAY создать Git bundle и передать его как immutable TaskMesh artifact с `format=git-bundle`, `base_commit`, `head_commit` и SHA-256.
+Если worker не имеет push access или общий Git remote недоступен, он MAY создать Git bundle и передать его как immutable TaskMesh artifact.
 
-Reviewer скачивает bundle, делает fetch из него и применяет те же SHA/ancestor checks. Patch MAY быть дополнительным review artifact, но не заменяет canonical Git handoff. Large bundles требуют `HTTP` artifact profile; MCP small-artifact limit не обходится.
+Bundle MUST быть self-contained для clean reviewer repository и MUST содержать server-issued `result_ref`, указывающий на заявленный `head_commit`, а также все objects, необходимые для проверки `base_commit` ancestry без source remote. Prerequisites кроме Git не допускаются.
+
+Complete manifest в этом случае содержит `delivery=bundle`, обязательные profile/base/head/result_ref и `bundle_artifact_id` finalized artifact того же Run. `run_git_results` связывается с этим artifact ID.
+
+Reviewer проверяет SHA-256 artifact, делает fetch именно server-issued `result_ref` из bundle в чистый repository и затем применяет SHA/ancestor checks. Patch MAY быть дополнительным review artifact, но patch-only result отклоняется. Large bundles требуют `HTTP` artifact profile; MCP small-artifact limit не обходится.
 
 ### GIT-010. Только committed results
 
@@ -1056,7 +1092,9 @@ Finding содержит stable `id`, severity, optional path/line, body и requ
 - `original_only` — только исходный agent;
 - `any` — любой совместимый agent.
 
-Preference относится к agent identity, а не к старому process или LLM session. Отсутствие push notification не мешает работе: universal agent использует `task_claim/task_claim_next/task_get`, managed runner получает доработку при следующем polling.
+Preference относится к agent identity, а не к старому process или LLM session. При **каждом** changes requested `preferred_agent_id` устанавливается в `reviewed_run.agent_id`, а `continuation_of` ссылается на тот же reviewed Run. Поэтому после доработки другим agent следующий цикл предпочитает уже его, а не исчезнувшего первого worker.
+
+Отсутствие push notification не мешает работе: universal agent использует `task_claim/task_claim_next/task_get/run_git_handoff_get`, managed runner получает доработку при следующем polling.
 
 ### REWORK-004. Другой или offline worker
 
@@ -1073,7 +1111,7 @@ Worker возвращает новый `head_commit` и MAY связать summa
 - полный diff против актуального target;
 - checks выполнены на новом SHA.
 
-Только reviewer закрывает findings. Старый Run не может отправить complete после возврата Task на доработку.
+Только reviewer закрывает findings. После возврата Task на доработку exact idempotent replay прежнего Complete возвращает сохранённый historical response без мутации; Complete старого Run с новым request key или другим fingerprint отклоняется и не может изменить Task.
 
 ## 27. Deployment и эксплуатация
 
@@ -1255,7 +1293,7 @@ REST multipart и MCP base64 small-artifact paths сохраняют content, п
 
 ### ACC-024. GitHub/SourceCraft remote handoff
 
-На тестовых репозиториях обоих хостов удалённый worker публикует уникальную result ref, а локальный reviewer забирает её своими read credentials без подключения к машине worker. Проверяются fetched `head_commit`, `base_commit` ancestry и отдельный review worktree. TaskMesh не требует собственных Git credentials для self-reported handoff.
+На тестовых репозиториях обоих хостов удалённый worker публикует уникальную result ref, а локальный reviewer получает handoff через публичный REST/MCP read model и забирает ref своими read credentials без подключения к машине worker. Проверяются fetched `head_commit`, `base_commit` ancestry и отдельный review worktree. Profiles настраиваются только через публичный admin CLI, без SQL. TaskMesh не требует собственных Git credentials для self-reported handoff.
 
 ### ACC-025. Возврат на доработку
 
@@ -1265,20 +1303,21 @@ REST multipart и MCP base64 small-artifact paths сохраняют content, п
 - при `prefer_original` после timeout другой worker скачивает прежний commit и продолжает без старой LLM session;
 - при `original_only` посторонний claim отклоняется;
 - новый head является потомком reviewed head;
-- старый Run не может отправить complete после changes requested;
+- exact replay прежнего complete возвращает historical response без мутации, а complete старого Run с новым key/payload отклоняется;
+- два цикла A → B → changes requested устанавливают preference и continuation для B;
 - review rework не расходует failure budget.
 
 ### ACC-026. Code dependency integration
 
-Один `done` Git input передаёт свой head как базу зависимой Task. При нескольких inputs claim без явного integration commit отклоняется; integration commit содержит все input heads/target base и проходит checks. Автоматический merge не выполняется.
+Один `done` Git input передаёт свой head как базу зависимой Task. При нескольких прямых Git inputs claim без registered integration manifest отклоняется; non-Git dependencies в manifest не попадают. Внешний integrator регистрирует manifest через revisioned PATCH. Server проверяет состав manifest, а reviewer/CI — фактические ancestors/checks integration commit. Специальная integration Task и автоматический merge не используются.
 
 ### ACC-027. Git bundle fallback
 
-Worker без push access передаёт bundle через artifact storage. Reviewer скачивает content, проверяет SHA-256, делает fetch и получает заявленные base/head. Large bundle использует HTTP profile; patch не принимается как единственный canonical handoff.
+Worker без push access передаёт self-contained bundle с server-issued result ref через finalized artifact того же Run. Reviewer скачивает content, проверяет SHA-256, делает fetch именно этой ref в чистый repository без source remote и получает заявленные base/head ancestry. Large bundle использует HTTP profile; patch-only result отклоняется.
 
 ### ACC-028. Git integrity и remote allowlist
 
-Произвольный remote вне project profile отклоняется. SHA mismatch, отсутствие base ancestry, duplicate result ref и handoff uncommitted changes отклоняются. Изменение ref после review требует нового review нового SHA; result refs доступны до окончания retention/review.
+Произвольный remote вне project profile отклоняется. SHA mismatch, отсутствие base ancestry, duplicate result ref и handoff uncommitted changes отклоняются. До approve mutation старого ref обрабатывается через changes requested/новый Run; после approve integrator блокирует mismatch, а operator создаёт новую связанную Task без requeue done. Result refs и bundle artifacts доступны до окончания retention/review/integration.
 
 ## 31. Последующие этапы
 

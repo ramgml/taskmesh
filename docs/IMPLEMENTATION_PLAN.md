@@ -198,6 +198,7 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 - все REST routes, request/response schemas и error codes из SPEC;
 - request key headers/fields, resource IDs, cursors, workspace bindings;
 - Git handoff manifest, project profile IDs, unique result refs, review findings, continuation/assignment fields и Git bundle metadata;
+- `GET /v1/runs/{id}/git-handoff` и эквивалентный `run_git_handoff_get` read model без credentials;
 - artifact multipart/download contract;
 - health endpoints;
 - generated bindings или другой выбранный contract-enforcement mechanism;
@@ -401,6 +402,7 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 
 - bootstrap project/agent на чистой БД;
 - создание дополнительных projects/agents;
+- регистрацию и чтение project Git remote profiles/host allowlist без credentials в arguments/logs;
 - scopes/capabilities setup;
 - token rotation/revocation;
 - одноразовый token output без logging;
@@ -474,22 +476,23 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 **Реализовать:**
 
 - validation project Git profiles, full base/head SHA и host allowlist;
-- `PrepareRunHandoff` для claim: immutable Git snapshot и уникальная result ref с task/run IDs;
-- `ValidateGitResult` для Complete: profile/ref/base/head/uniqueness и self-reported status без ложного fetchability claim;
-- reviewer handoff view с source/result profile, refs и input results;
-- `BuildContinuation` после changes requested: previous head как base, continuation_of/review_id, новый fence/ref, `prefer_original/original_only/any` и preference timeout;
-- dependency input resolution: один done Git input → его head как base; несколько inputs требуют explicit checked integration commit со всеми ancestors;
-- Git bundle metadata и HTTP-profile requirement для large bundles;
+- `PrepareRunHandoff` для claim: на вход получает уже allocated Run ID из IMP-204 и формирует immutable Git snapshot/unique result ref; Run ID, fencing и ref выделяются/сохраняются только claim transaction;
+- `ValidateGitResult` для Complete: server-known profile/ref/base snapshot/head format/uniqueness, delivery и same-Run bundle artifact; self-reported status без ложных ancestry/fetchability/checks claims;
+- reviewer handoff public read model с source/result profile, refs, continuation/findings, input results и integration manifest;
+- `BuildContinuation` после changes requested: только previous Run/review/base/findings и assignment preference; новый Run ID/fence/ref здесь не создаются;
+- каждый continuation устанавливает `preferred_agent_id = reviewed_run.agent_id` и `continuation_of = reviewed_run.id`;
+- dependency input resolution: один done Git input → его head как base; несколько прямых Git inputs требуют registered self-reported integration manifest с exact input Runs/target base; non-Git dependencies в manifest не входят;
+- server-side manifest composition validation без попытки доказать ancestry/checks по одному SHA;
+- Git bundle metadata: server-issued result ref, finalized same-Run artifact ID и self-contained requirement; фактический clean-repo fetch проверяется reviewer acceptance;
 - никаких GitHub/SourceCraft SDK в domain service и никакого automatic merge.
 
 **Критерии:**
 
-- GitHub и SourceCraft profiles проходят один и тот же validation/fetch-manifest path;
-- arbitrary remote, SHA mismatch, duplicate result ref и missing base ancestry отклоняются;
-- same/other/offline worker continuation не требует старой LLM session;
-- старый Run после changes requested не может Complete;
-- multi-input Task без integration commit не может быть claimed;
-- rework не увеличивает failure budget.
+- GitHub и SourceCraft profiles проходят один validation/read-model path на fixtures;
+- arbitrary remote, malformed SHA, duplicate result ref, base-snapshot mismatch и неверный manifest composition отклоняются без network access;
+- continuation fixtures содержат reviewed Run/review/base/findings/assignment и не выделяют Run ID/fence/ref;
+- resolver fixtures различают Git/non-Git/transitive inputs и возвращают `integration_commit_required` без manifest; это service-level result, не тест будущего claim;
+- claim assignment/rejection проверяются в IMP-204, старый Complete и failure budget — в IMP-207/701, реальные same/other/offline и ancestry/checks — в IMP-707.
 
 **Spec:** GIT-001–010, REWORK-001–005, ACC-024–028.
 
@@ -518,7 +521,9 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 - 50 concurrent claims дают один active Run;
 - takeover атомарно меняет current Run, fencing и lease; heartbeat/takeover race проверяется после появления heartbeat в IMP-205 и IMP-701;
 - expired last attempt завершает Task `failed` и не подменяет explicit Task;
-- retry claim не захватывает другую Task;
+- retry claim не захватывает другую Task и возвращает исходную result ref; только новый claim transaction выделяет новый Run ID/fence/ref;
+- original_only и active preference отклоняют другого agent, а после preferred_timeout другой agent может claim;
+- multi-input Task без manifest получает `integration_commit_required` без подмены/автоматического merge;
 - reaper не нужен для recovery.
 
 **Spec:** CLAIM-001–011, LEASE-001/004–006, §9.3, ACC-003–005/017/018/025.
@@ -603,7 +608,8 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 
 - cancel/complete и cancel/review races сериализованы;
 - старый/чужой Run или несовпадающий head SHA не может быть approved;
-- changes requested сохраняет findings и создаёт continuation только через следующий claim;
+- changes requested сохраняет findings и continuation metadata, но не выделяет Run/fence/ref до следующего claim;
+- exact replay прежнего Complete возвращает historical response без мутации, а новый key/payload для старого Run отклоняется; rework не меняет failed_attempts;
 - проходит running → blocked → resolve → claim → done;
 - dependency recovery проходит blocked → pending → ready;
 - requeue не сбрасывает Run history или failure budget.
@@ -687,20 +693,21 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 
 ### IMP-403 — Claim и Run REST endpoints
 
-**Зависимости:** IMP-401, IMP-206.
+**Зависимости:** IMP-401, IMP-206, IMP-208.
 
 **Scope:** claims/runs handlers и integration tests.
 
-**Реализовать:** claim, heartbeat, progress, complete, fail, block, release.
+**Реализовать:** claim, heartbeat, progress, complete, fail, block, release и `GET /v1/runs/{id}/git-handoff` с project authorization и полным public read model из IMP-208.
 
 **Критерии:**
 
 - no-task `204`;
 - replayed claim/complete возвращает stored responses;
 - run mutation races проходят против real PostgreSQL;
-- error codes соответствуют OpenAPI.
+- error codes соответствуют OpenAPI;
+- reviewer получает remotes/refs/base/head/continuation/findings/inputs через public endpoint без SQL/internal fixtures или credentials.
 
-**Spec:** §20, ACC-002–007/013/017/018/023.
+**Spec:** §20, MCP-008, ACC-002–007/013/017/018/023/024.
 
 ### IMP-404 — Cancel/review/resolve/requeue/events REST endpoints
 
@@ -782,20 +789,21 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 
 ### IMP-503 — MCP run, review, recovery и event tools
 
-**Зависимости:** IMP-501, IMP-207.
+**Зависимости:** IMP-501, IMP-207, IMP-208.
 
-**Scope:** heartbeat/progress/complete/fail/block/release/cancel/review/resolve/requeue/event_list.
+**Scope:** heartbeat/progress/complete/fail/block/release/cancel/review/resolve/requeue/event_list/run_git_handoff_get.
 
-**Реализовать:** полный run/task lifecycle и cursor parity с REST.
+**Реализовать:** полный run/task lifecycle, cursor parity с REST и тот же Git handoff read model, что и IMP-403.
 
 **Критерии:**
 
 - MCP blocked/review/dependency lifecycle совпадает с REST;
 - replay после terminal state работает;
 - administration scope обязателен для requeue;
-- cancel/race errors корректно представлены structured output.
+- cancel/race errors корректно представлены structured output;
+- MCP reviewer получает тот же Git handoff без SQL/internal service access.
 
-**Spec:** MCP-006, ACC-001/002 parity/008/013/016/019/023.
+**Spec:** MCP-006/008, ACC-001/002 parity/008/013/016/019/023/024.
 
 ### IMP-504 — MCP small-artifact tools
 
@@ -935,6 +943,7 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 - takeover против heartbeat, progress, complete, fail, block, release и artifact finalize;
 - cancel/complete, cancel/review и cancel/resolve/requeue races;
 - replay старого claim после takeover с последующим обязательным отказом старого heartbeat/mutation;
+- после changes requested exact Complete replay возвращает historical response без мутации, новый key/payload отклоняется, failure budget не меняется; повторный цикл предпочитает agent последнего reviewed Run;
 - workspace/resource races и release outcomes;
 - attempt budget и explicit-claim no-substitution;
 - dependency propagation после complete/done, review approve, permanent failure, last-attempt expiry и cancel, включая транзитивных потомков;
@@ -1013,13 +1022,17 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 
 **Реализовать:**
 
-- GitHub и SourceCraft test remotes с отдельными least-privilege credentials для simulated remote worker и локального reviewer;
+- GitHub и SourceCraft test remotes настраиваются через публичный `taskmesh-admin`; handoff получается только через REST/MCP public read model, без SQL/internal service fixtures;
+- отдельные least-privilege credentials для simulated remote worker и локального reviewer не передаются другой стороне;
 - remote worker push unique result ref → TaskMesh Complete → reviewer fetch своими read credentials → SHA/base ancestry/worktree checks;
 - changes requested с findings → доработка исходным worker → новый Run/result ref → approve нового SHA;
-- preference timeout с другим worker после исчезновения исходного и отдельный `original_only` rejection;
-- один dependency input через stacking и multi-input rejection до явного checked integration commit;
-- Git bundle fallback без push access, включая SHA-256/fetch/base/head verification и large bundle через HTTP;
-- negative cases: arbitrary remote, duplicate ref, SHA mismatch, missing ancestry, uncommitted-only result и ref mutation после review.
+- exact replay старого Complete возвращает historical response без мутации, а новый key/payload для старого Run отклоняется;
+- preference timeout с другим worker после исчезновения исходного, `original_only` rejection и двухцикловый сценарий A → B → повторный changes requested, где preference/continuation указывают на B;
+- один dependency input через stacking; mixed Git/non-Git dependencies и multi-input rejection до registered self-reported integration manifest от внешнего integrator с последующей reviewer/CI проверкой ancestors/checks;
+- self-contained Git bundle без push access с server-issued result ref и finalized same-Run artifact: SHA-256, fetch в чистый reviewer repository без source remote, base/head ancestry, large bundle через HTTP и patch-only rejection;
+- negative cases: arbitrary remote, duplicate ref, SHA mismatch, missing ancestry и uncommitted-only result;
+- ref mutation до approve обрабатывается через changes requested/новый Run; после approve integrator блокирует mismatch, а operator создаёт новую связанную Task без requeue done;
+- result refs и bundle artifacts сохраняются до окончания review/integration/retention.
 
 **Критерии:**
 
@@ -1075,11 +1088,11 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 | ACC-021 | IMP-104/201/601, IMP-702–705 |
 | ACC-022 | IMP-202, IMP-402/502, IMP-702/703 |
 | ACC-023 | IMP-105 и все command tasks, IMP-701–704 |
-| ACC-024 | IMP-104/106/208, IMP-707 |
+| ACC-024 | IMP-104/106/201/208/403/503, IMP-707 |
 | ACC-025 | IMP-106/204/206/207/208, IMP-701/702, IMP-707 |
 | ACC-026 | IMP-202/204/208, IMP-701/702, IMP-707 |
 | ACC-027 | IMP-208/301/405/504, IMP-707 |
-| ACC-028 | IMP-104/106/206/207/208, IMP-701/702, IMP-707 |
+| ACC-028 | IMP-104/106/202/206/207/208, IMP-701/702, IMP-707 |
 
 ## 14. Integration gates
 

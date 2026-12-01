@@ -94,7 +94,7 @@
 
 **Причина.** Полный SHA даёт воспроизводимость и работает одинаково на разных хостах. Credentials остаются у соответствующих workers/reviewers/integrator.
 
-**Ограничение.** Git handoff не устраняет semantic conflicts. Несколько inputs требуют явного integration commit; approve не означает автоматический merge.
+**Ограничение.** Git handoff не устраняет semantic conflicts. Несколько прямых Git inputs требуют integration commit от внешнего integrator и self-reported manifest в Task revision; специальная integration Task не используется. Server проверяет состав manifest, а ancestry/checks подтверждают reviewer/CI. Approve не означает автоматический merge.
 
 ## D15. Доработка создаёт новый Run
 
