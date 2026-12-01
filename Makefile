@@ -38,6 +38,7 @@ race:
 	$(GO) test -race ./...
 
 integration:
+	@test -n "$(TEST_DATABASE_URL)" || { echo "TEST_DATABASE_URL is required" >&2; exit 1; }
 	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" ./scripts/integration.sh
 
 build:
