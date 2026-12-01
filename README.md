@@ -2,12 +2,13 @@
 
 TaskMesh — harness-neutral сервер задач для параллельной работы ИИ-агентов.
 
-Сервер находится на VPS и предоставляет два стандартных способа подключения:
+Сервер находится на VPS и поддерживает три стандартных клиентских профиля:
 
-- **Remote MCP** для desktop-, IDE- и CLI-harness с поддержкой MCP;
+- **Remote MCP** через Streamable HTTP и bearer authentication;
+- **stdio MCP** через один универсальный `taskmesh-mcp` client, если harness не поддерживает подходящий remote profile;
 - **REST/OpenAPI** для агентов, которые умеют выполнять HTTP-запросы или shell-команды.
 
-Подключение нового harness не требует разработки отдельного адаптера или плагина. Дополнительные интеграции, локальные обёртки и managed runner могут улучшать контроль выполнения, но не являются условием работы с задачами.
+Подключение нового harness в рамках этих профилей не требует разработки отдельного адаптера или плагина. Универсальный MCP client не запускает harness и не содержит harness-specific логики. Дополнительные интеграции, обёртки и managed runner могут улучшать контроль выполнения, но не являются условием работы с задачами.
 
 ## Основные свойства
 
@@ -15,7 +16,7 @@ TaskMesh — harness-neutral сервер задач для параллельн
 - один активный run на задачу;
 - атомарный claim через PostgreSQL;
 - leases и fencing tokens для безопасного переназначения;
-- идемпотентные мутации;
+- идемпотентные create, claim и state-transition команды;
 - зависимости между задачами;
 - advisory workspace и resource locks;
 - поддержка интерактивных desktop/CLI-сессий без обязательной обёртки;
@@ -36,7 +37,7 @@ TaskMesh — harness-neutral сервер задач для параллельн
 
 - Python, FastAPI, SQLAlchemy и Alembic;
 - PostgreSQL;
-- Remote MCP через Streamable HTTP;
+- Remote MCP через Streamable HTTP и универсальный stdio MCP client;
 - Docker Compose на VPS;
 - Caddy для TLS termination.
 
@@ -44,4 +45,4 @@ TaskMesh — harness-neutral сервер задач для параллельн
 
 ## Ближайший результат
 
-MVP должен позволить стандартному MCP-клиенту подключиться только по URL и credentials, создать задачу, атомарно захватить её и отправить результат — без какого-либо harness-specific кода.
+MVP должен подтвердить Remote MCP на OpenCode `v2.4.3` и Qwen Code `0.24.6`, а также stdio MCP profile на Qwen через универсальный `taskmesh-mcp`. Во всех случаях агент создаёт задачу, атомарно захватывает её и отправляет результат без какого-либо harness-specific кода.
