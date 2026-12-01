@@ -112,6 +112,86 @@ func (s *Store) scanAgent(row pgx.Row) (domain.Agent, error) {
 	return agent, nil
 }
 
+// Projects returns every project.
+func (s *Store) Projects(ctx context.Context) ([]domain.Project, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, name, created_at FROM projects ORDER BY name`)
+	if err != nil {
+		return nil, fmt.Errorf("postgresauth: projects: %w", err)
+	}
+	defer rows.Close()
+
+	projects := make([]domain.Project, 0)
+	for rows.Next() {
+		var project domain.Project
+		if err := rows.Scan(&project.ID, &project.Name, &project.CreatedAt); err != nil {
+			return nil, fmt.Errorf("postgresauth: scan project: %w", err)
+		}
+		projects = append(projects, project)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("postgresauth: iterate projects: %w", err)
+	}
+	return projects, nil
+}
+
+// AgentByName returns the agent of a project with the given name.
+func (s *Store) AgentByName(ctx context.Context, projectID domain.ProjectID,
+	name string) (domain.Agent, error) {
+
+	agents, err := s.AgentsByProject(ctx, projectID)
+	if err != nil {
+		return domain.Agent{}, err
+	}
+	for _, agent := range agents {
+		if agent.Name == name {
+			return agent, nil
+		}
+	}
+	return domain.Agent{}, domain.ErrNotFound
+}
+
+// AgentsByProject returns the agents of a project.
+func (s *Store) AgentsByProject(ctx context.Context, projectID domain.ProjectID) ([]domain.Agent, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, project_id, name, scopes, capabilities, token_hash, revoked_at, created_at
+		 FROM agents WHERE project_id = $1 ORDER BY name`, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("postgresauth: agents by project: %w", err)
+	}
+	defer rows.Close()
+
+	agents := make([]domain.Agent, 0)
+	for rows.Next() {
+		var agent domain.Agent
+		if err := rows.Scan(&agent.ID, &agent.ProjectID, &agent.Name, &agent.Scopes,
+			&agent.Capabilities, &agent.TokenHash, &agent.RevokedAt, &agent.CreatedAt); err != nil {
+			return nil, fmt.Errorf("postgresauth: scan agent: %w", err)
+		}
+		agents = append(agents, agent)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("postgresauth: iterate agents: %w", err)
+	}
+	return agents, nil
+}
+
+// UpdateGrants replaces the scopes and the capabilities of an agent.
+func (s *Store) UpdateGrants(ctx context.Context, id domain.AgentID,
+	scopes []domain.Scope, capabilities []domain.Capability) (domain.Agent, error) {
+
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE agents SET scopes = COALESCE($2::text[], '{}'::text[]),
+		                  capabilities = COALESCE($3::text[], '{}'::text[])
+		 WHERE id = $1`, id, scopeStrings(scopes), capabilityStrings(capabilities))
+	if err != nil {
+		return domain.Agent{}, fmt.Errorf("postgresauth: update grants: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.Agent{}, domain.ErrNotFound
+	}
+	return s.AgentByID(ctx, id)
+}
+
 // RotateToken replaces the token hash of an agent and returns the new one.
 func (s *Store) RotateToken(ctx context.Context, id domain.AgentID, newHash string) error {
 	tag, err := s.pool.Exec(ctx,
@@ -142,6 +222,9 @@ func (s *Store) RevokeToken(ctx context.Context, id domain.AgentID, at time.Time
 //
 // Credentials are never part of the profile payload.
 func (s *Store) CreateGitProfile(ctx context.Context, profile domain.GitProfile) (domain.GitProfile, error) {
+	if profile.ID == "" {
+		profile.ID = domain.NewGitProfileID()
+	}
 	var created domain.GitProfile
 	err := s.pool.QueryRow(ctx,
 		`INSERT INTO project_git_profiles

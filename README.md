@@ -27,7 +27,7 @@ TaskMesh — harness-neutral сервер задач для параллельн
 
 ## Статус
 
-Сейчас зафиксированы baseline-спецификация `v0.1` и атомарный план реализации. Разработка ещё не начата.
+Спецификация `v0.1` зафиксирована, реализация идёт по атомарному плану. Готово: доменная модель и правила переходов (IMP-002), схема PostgreSQL (IMP-101), конфигурация и наблюдаемость (IMP-103), bearer authentication и авторизация (IMP-104), идемпотентный store запросов (IMP-105), persistence задач, runs, событий, Git-результатов, reviews и artifacts (IMP-106), административный CLI (IMP-201).
 
 ## Документы
 
@@ -46,6 +46,31 @@ TaskMesh — harness-neutral сервер задач для параллельн
 - Docker Compose на VPS и Caddy для TLS termination.
 
 Точные версии и API библиотек проверяются по актуальной документации перед реализацией.
+
+## Административный CLI
+
+Проекты, identities и credentials создаются через встроенный `taskmesh-admin`. Прямой SQL для этого не требуется.
+
+```text
+# Создать project и agent, вывести bearer token ровно один раз
+taskmesh-admin bootstrap --project alpha --agent worker \
+  --scope tasks:read,tasks:create,tasks:execute
+
+# Дополнительные identities
+taskmesh-admin project --name beta
+taskmesh-admin agent --project beta --name reviewer --scope tasks:read,review
+
+# Git remote profile без credentials
+taskmesh-admin git-profile --project alpha --name default \
+  --source git@example.com:src.git --result git@example.com:res.git \
+  --branch main --allowed-hosts example.com
+
+# Credential lifecycle
+taskmesh-admin rotate --project alpha --agent worker
+taskmesh-admin revoke --project alpha --agent worker
+```
+
+Подключение к базе задаётся флагом `--dsn` или переменной `TASKMESH_DATABASE_URL`. В базе хранятся только token hashes; сырой token восстановить нельзя.
 
 ## Ближайший результат
 

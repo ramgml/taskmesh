@@ -1,23 +1,326 @@
-// Command taskmesh-admin is the administrative CLI for TaskMesh.
+// Command taskmesh-admin is the administrative CLI of TaskMesh.
+//
+// The command creates projects, agents and Git remote profiles, and manages
+// the credential lifecycle. It never prints a stored token: a raw token is
+// shown exactly once, when it is issued (SPEC §23 SEC-005).
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"strings"
+	"time"
 
+	"github.com/taskmesh/taskmesh/internal/admin"
 	"github.com/taskmesh/taskmesh/internal/buildinfo"
+	"github.com/taskmesh/taskmesh/internal/domain"
+	"github.com/taskmesh/taskmesh/internal/store/postgres"
+	pgauth "github.com/taskmesh/taskmesh/internal/store/postgres/auth"
 )
 
-func main() {
-	showVersion := flag.Bool("version", false, "print build information and exit")
-	flag.Parse()
+const usage = `taskmesh-admin manages projects, agents and credentials of TaskMesh.
 
-	if *showVersion {
-		fmt.Println(buildinfo.Current())
-		return
+Usage:
+  taskmesh-admin bootstrap   --project NAME --agent NAME [flags]
+  taskmesh-admin project     --name NAME
+  taskmesh-admin agent       --project NAME --name NAME [flags]
+  taskmesh-admin git-profile --project NAME --name NAME --source URL --result URL --branch BRANCH
+  taskmesh-admin rotate      --agent NAME --project NAME
+  taskmesh-admin revoke      --agent NAME --project NAME
+  taskmesh-admin version
+
+Common flags:
+  --dsn URL            PostgreSQL connection string (default: $TASKMESH_DATABASE_URL)
+
+Bootstrap and agent flags:
+  --scope LIST         Comma separated scopes (tasks:read,tasks:create,tasks:execute,review,administration)
+  --capability LIST    Comma separated capabilities (managed_execution,http)
+  --rotate             Issue a new token for an existing agent
+`
+
+func main() {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "taskmesh-admin: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// run executes the command and writes its output to out.
+func run(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, usage)
+		return errors.New("a command is required")
 	}
 
-	fmt.Fprintln(os.Stderr, "taskmesh-admin: administrative commands are not implemented yet (see docs/IMPLEMENTATION_PLAN.md, IMP-201).")
-	os.Exit(1)
+	switch args[0] {
+	case "version":
+		fmt.Println(buildinfo.Current())
+		return nil
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+		return nil
+	}
+
+	flags := flag.NewFlagSet("taskmesh-admin "+args[0], flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	flags.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+
+	dsn := flags.String("dsn", os.Getenv("TASKMESH_DATABASE_URL"), "PostgreSQL connection string")
+	projectName := flags.String("project", "", "project name")
+	agentName := flags.String("agent", "", "agent name")
+	name := flags.String("name", "", "resource name")
+	scopes := flags.String("scope", "", "comma separated scopes")
+	capabilities := flags.String("capability", "", "comma separated capabilities")
+	sourceRemote := flags.String("source", "", "source git remote")
+	resultRemote := flags.String("result", "", "result git remote")
+	targetBranch := flags.String("branch", "", "target branch")
+	allowedHosts := flags.String("allowed-hosts", "", "comma separated allowed git hosts")
+	rotateFlag := flags.Bool("rotate", false, "issue a new token for an existing agent")
+
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *dsn == "" {
+		return errors.New("--dsn or TASKMESH_DATABASE_URL is required")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	pool, err := postgres.Connect(ctx, postgres.Config{
+		DSN:             *dsn,
+		ApplicationName: "taskmesh-admin",
+	})
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	service := admin.NewService(pgauth.NewStore(pool))
+
+	switch args[0] {
+	case "bootstrap":
+		return bootstrap(ctx, out, service, *projectName, *agentName, *scopes, *capabilities, *rotateFlag)
+	case "project":
+		if *name == "" {
+			return errors.New("--name is required")
+		}
+		project, err := service.CreateProject(ctx, *name)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "project %s created (%s)\n", project.Name, project.ID)
+		return nil
+	case "agent":
+		return createAgent(ctx, out, service, *projectName, *name, *scopes, *capabilities)
+	case "git-profile":
+		return createGitProfile(ctx, out, service, *projectName, *name, *sourceRemote,
+			*resultRemote, *targetBranch, *allowedHosts)
+	case "rotate":
+		return rotateToken(ctx, out, service, *projectName, *agentName)
+	case "revoke":
+		return revoke(ctx, out, service, *projectName, *agentName)
+	default:
+		fmt.Fprint(os.Stderr, usage)
+		return fmt.Errorf("unknown command %q", args[0])
+	}
+}
+
+func bootstrap(ctx context.Context, out io.Writer, service *admin.Service, project, agent,
+	scopes, capabilities string, rotate bool) error {
+
+	if project == "" || agent == "" {
+		return errors.New("--project and --agent are required")
+	}
+
+	result, err := service.Bootstrap(ctx, admin.BootstrapOptions{
+		ProjectName:  project,
+		AgentName:    agent,
+		Scopes:       parseScopes(scopes),
+		Capabilities: parseCapabilities(capabilities),
+		RotateToken:  rotate,
+	})
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case result.Created:
+		fmt.Fprintf(out, "project %s (%s) and agent %s (%s) created\n",
+			result.Project.Name, result.Project.ID, result.Agent.Name, result.Agent.ID)
+	case result.Token != "":
+		fmt.Fprintf(out, "project %s (%s) and agent %s (%s) exist, token rotated\n",
+			result.Project.Name, result.Project.ID, result.Agent.Name, result.Agent.ID)
+	default:
+		fmt.Fprintf(out, "project %s (%s) and agent %s (%s) already exist, no token issued\n",
+			result.Project.Name, result.Project.ID, result.Agent.Name, result.Agent.ID)
+	}
+
+	if result.Token != "" {
+		fmt.Fprintf(out, "token: %s\n", result.Token)
+		fmt.Fprintln(out, "store the token now, it is not recoverable")
+	}
+	return nil
+}
+
+func createAgent(ctx context.Context, out io.Writer, service *admin.Service, project, name,
+	scopes, capabilities string) error {
+
+	if project == "" || name == "" {
+		return errors.New("--project and --name are required")
+	}
+
+	projectID, err := projectIDByName(ctx, service, project)
+	if err != nil {
+		return err
+	}
+
+	agent, token, err := service.CreateAgent(ctx, projectID, name,
+		parseScopes(scopes), parseCapabilities(capabilities))
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "agent %s (%s) created in project %s\n", agent.Name, agent.ID, project)
+	fmt.Fprintf(out, "token: %s\n", token)
+	fmt.Fprintln(out, "store the token now, it is not recoverable")
+	return nil
+}
+
+func createGitProfile(ctx context.Context, out io.Writer, service *admin.Service, project, name,
+	source, result, branch, hosts string) error {
+
+	if project == "" || name == "" || source == "" || result == "" || branch == "" {
+		return errors.New("--project, --name, --source, --result and --branch are required")
+	}
+
+	projectID, err := projectIDByName(ctx, service, project)
+	if err != nil {
+		return err
+	}
+
+	profile, err := service.CreateGitProfile(ctx, domain.GitProfile{
+		ProjectID:    projectID,
+		Name:         name,
+		SourceRemote: source,
+		ResultRemote: result,
+		TargetBranch: branch,
+		AllowedHosts: splitList(hosts),
+	})
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "git profile %s (%s) created for project %s\n",
+		profile.Name, profile.ID, project)
+	return nil
+}
+
+func rotateToken(ctx context.Context, out io.Writer, service *admin.Service, project, agent string) error {
+	if project == "" || agent == "" {
+		return errors.New("--project and --agent are required")
+	}
+
+	projectID, err := projectIDByName(ctx, service, project)
+	if err != nil {
+		return err
+	}
+	agentID, err := agentIDByName(ctx, service, projectID, agent)
+	if err != nil {
+		return err
+	}
+
+	token, err := service.RotateToken(ctx, agentID)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "token: %s\n", token)
+	fmt.Fprintln(out, "store the token now, it is not recoverable")
+	return nil
+}
+
+func revoke(ctx context.Context, out io.Writer, service *admin.Service, project, agent string) error {
+	if project == "" || agent == "" {
+		return errors.New("--project and --agent are required")
+	}
+
+	projectID, err := projectIDByName(ctx, service, project)
+	if err != nil {
+		return err
+	}
+	agentID, err := agentIDByName(ctx, service, projectID, agent)
+	if err != nil {
+		return err
+	}
+	if err := service.RevokeToken(ctx, agentID); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "agent %s revoked\n", agent)
+	return nil
+}
+
+func projectIDByName(ctx context.Context, service *admin.Service, name string) (domain.ProjectID, error) {
+	projects, err := service.Projects(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, project := range projects {
+		if project.Name == name {
+			return project.ID, nil
+		}
+	}
+	return "", domain.NewError(domain.CodeNotFound, "project %q does not exist", name)
+}
+
+func agentIDByName(ctx context.Context, service *admin.Service,
+	projectID domain.ProjectID, name string) (domain.AgentID, error) {
+
+	agents, err := service.Agents(ctx, projectID)
+	if err != nil {
+		return "", err
+	}
+	for _, agent := range agents {
+		if agent.Name == name {
+			return agent.ID, nil
+		}
+	}
+	return "", domain.NewError(domain.CodeNotFound, "agent %q does not exist", name)
+}
+
+func parseScopes(value string) []domain.Scope {
+	parts := splitList(value)
+	scopes := make([]domain.Scope, 0, len(parts))
+	for _, part := range parts {
+		scopes = append(scopes, domain.Scope(part))
+	}
+	return scopes
+}
+
+func parseCapabilities(value string) []domain.Capability {
+	parts := splitList(value)
+	capabilities := make([]domain.Capability, 0, len(parts))
+	for _, part := range parts {
+		capabilities = append(capabilities, domain.Capability(part))
+	}
+	return capabilities
+}
+
+func splitList(value string) []string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil
+	}
+	parts := strings.Split(trimmed, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
