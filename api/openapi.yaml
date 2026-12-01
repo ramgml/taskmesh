@@ -930,6 +930,8 @@ components:
         preferred_until:
           type: string
           format: date-time
+        integration_manifest:
+          $ref: "#/components/schemas/IntegrationManifest"
         request_key:
           type: string
 
@@ -985,8 +987,41 @@ components:
         preferred_until:
           type: string
           format: date-time
+        integration_manifest:
+          $ref: "#/components/schemas/IntegrationManifest"
         request_key:
           type: string
+
+    IntegrationManifest:
+      type: object
+      description: |
+        The self reported manifest of a multi-input integration commit. The
+        server checks the composition of the manifest, the ancestry and the
+        checks stay the responsibility of the reviewer or the CI.
+      required: [input_results, target_base_commit, integration_commit]
+      properties:
+        input_results:
+          type: array
+          items:
+            type: object
+            required: [run_id, head_commit]
+            properties:
+              run_id:
+                type: string
+                format: uuid
+              head_commit:
+                type: string
+        target_base_commit:
+          type: string
+        integration_commit:
+          type: string
+        checks:
+          type: array
+          items:
+            type: string
+        verification:
+          type: string
+          enum: [self_reported, runner_attested]
 
     WorkspaceBinding:
       type: object

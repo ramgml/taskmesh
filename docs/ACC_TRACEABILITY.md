@@ -13,7 +13,7 @@ TaskMesh. Статусы:
 | ACC | Реализация | Проверка | Статус |
 |---|---|---|---|
 | ACC-001 | `internal/httpapi`, `internal/mcpserver`, `cmd/taskmesh-mcp` | `internal/httpapi/http_test.go`, `internal/mcpserver/server_test.go`, `cmd/taskmesh-mcp/main_test.go` | частично: transport-профили проверены, stock-клиенты OpenCode/Qwen требуют внешнего контура |
-| ACC-002 | `internal/httpapi` | `internal/httpapi/http_test.go` (полный lifecycle) | автоматизировано |
+| ACC-002 | `internal/httpapi` | `internal/httpapi/http_test.go` (полный lifecycle), `tests/contract/contract_test.go` (документ и маршруты совпадают) | автоматизировано |
 | ACC-003 | `internal/service/claim` | `internal/service/claim/service_test.go` (50 конкурентных claim) | автоматизировано |
 | ACC-004 | `internal/service/claim` | claim нескольких независимых задач | автоматизировано |
 | ACC-005 | `internal/service/claim` | `tests/acceptance/acceptance_test.go` (takeover) | автоматизировано |
@@ -31,10 +31,10 @@ TaskMesh. Статусы:
 | ACC-017 | `internal/service/claim` | `internal/service/claim/service_test.go`, `tests/acceptance` | автоматизировано |
 | ACC-018 | `internal/service/runs`, `internal/service/commands` | `tests/acceptance/acceptance_test.go` | автоматизировано |
 | ACC-019 | `internal/service/runs`, `internal/service/commands` | `tests/acceptance/acceptance_test.go`, `internal/mcpserver/server_test.go` | автоматизировано |
-| ACC-020 | `internal/artifacts` | `internal/artifacts/service_test.go`, `tests/acceptance` | автоматизировано для REST-профиля; MCP base64-путь требует внешнего контура |
+| ACC-020 | `internal/artifacts`, MCP `artifact_put`/`artifact_get` | `internal/artifacts/service_test.go`, `internal/mcpserver/server_test.go`, `tests/acceptance` | автоматизировано: REST multipart, MCP base64, checksum, лимиты и запрет mutation после finalize |
 | ACC-021 | `internal/admin`, `cmd/taskmesh-admin` | `internal/admin/clean_database_test.go`, `cmd/taskmesh-admin/main_test.go` | автоматизировано |
-| ACC-022 | `internal/service/tasks` (diagnostics) | `internal/service/tasks/service_test.go`, `internal/service/claim/service_test.go` | автоматизировано |
-| ACC-023 | все request-key операции | `tests/acceptance/request_key_test.go` | автоматизировано: replay, другой payload, другой target; параллельный replay и replay после рестарта проверяются на уровне store |
+| ACC-022 | `internal/service/tasks` (diagnostics), `internal/mcpserver` | `internal/service/tasks/service_test.go`, `internal/service/claim/service_test.go` | автоматизировано |
+| ACC-023 | все request-key операции, включая создание артефакта | `tests/acceptance/request_key_test.go`, `internal/artifacts/service_test.go` | автоматизировано: replay, другой payload, другой target; параллельный replay и replay после рестарта проверяются на уровне store |
 | ACC-024 | `internal/service/githandoff` | `internal/service/githandoff/service_test.go`, `tests/acceptance` | частично: валидация профилей, ref и SHA автоматизированы, реальные GitHub/SourceCraft требуют внешнего контура |
 | ACC-025 | `internal/service/githandoff`, `internal/service/commands` | `tests/acceptance/acceptance_test.go` (rework) | автоматизировано для серверной части; Git-продолжение требует внешнего контура |
 | ACC-026 | `internal/service/githandoff` | `internal/service/githandoff/service_test.go` | автоматизировано |

@@ -93,6 +93,13 @@ taskmesh-admin git-profile --project alpha --name default \
 # Credential lifecycle
 taskmesh-admin rotate --project alpha --agent worker
 taskmesh-admin revoke --project alpha --agent worker
+
+# Scopes и capabilities существующего агента
+taskmesh-admin grants --project alpha --agent worker \
+  --scope tasks:read,tasks:execute --capability http
+
+# Список проектов и агентов
+taskmesh-admin list --project alpha
 ```
 
 Подключение к базе задаётся флагом `--dsn` или переменной `TASKMESH_DATABASE_URL`. В базе хранятся только token hashes; сырой token восстановить нельзя.
