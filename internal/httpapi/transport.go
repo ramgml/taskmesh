@@ -230,6 +230,15 @@ func scopeSlice(values []string) []domain.Scope {
 	return out
 }
 
+// executionPolicySlice converts a list of execution policies.
+func executionPolicySlice(values []string) []domain.ExecutionPolicy {
+	out := make([]domain.ExecutionPolicy, 0, len(values))
+	for _, value := range values {
+		out = append(out, domain.ExecutionPolicy(value))
+	}
+	return out
+}
+
 // capabilitySlice converts a list of capabilities.
 func capabilitySlice(values []string) []domain.Capability {
 	out := make([]domain.Capability, 0, len(values))

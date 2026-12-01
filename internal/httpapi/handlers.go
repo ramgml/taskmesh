@@ -736,6 +736,7 @@ type claimBody struct {
 	Workspace            *workspaceBody `json:"workspace"`
 	ClientInstanceID     string         `json:"client_instance_id"`
 	RequiredCapabilities []string       `json:"required_capabilities"`
+	ExecutionPolicies    []string       `json:"execution_policies"`
 	RequestKey           string         `json:"request_key"`
 }
 
@@ -757,6 +758,7 @@ func (h *handler) claim(w http.ResponseWriter, r *http.Request, principal *auth.
 	request := claim.Request{
 		ClientInstanceID:     body.ClientInstanceID,
 		RequiredCapabilities: capabilitySlice(body.RequiredCapabilities),
+		ExecutionPolicies:    executionPolicySlice(body.ExecutionPolicies),
 		RequestKey:           requestKey(r, body.RequestKey),
 	}
 	if strings.TrimSpace(body.TaskID) != "" {

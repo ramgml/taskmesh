@@ -79,6 +79,10 @@ type Request struct {
 	ClientInstanceID string
 	// RequiredCapabilities narrows the capabilities of the claim.
 	RequiredCapabilities []domain.Capability
+	// ExecutionPolicies narrows the execution policies of the claim. A
+	// managed runner asks for the managed tasks only, so it never takes a
+	// task of a universal client.
+	ExecutionPolicies []domain.ExecutionPolicy
 	// RequestKey makes the command idempotent.
 	RequestKey domain.RequestKey
 }
@@ -377,6 +381,9 @@ func (s *Service) claimTask(ctx context.Context, tx pgx.Tx, principal *auth.Prin
 	// The execution policy is checked before the capabilities: a managed
 	// task reports managed_execution_required and not the missing
 	// capability of the same task (SPEC §13 CLAIM-010).
+	if err := s.checkExecutionPolicyFilter(task, req.ExecutionPolicies); err != nil {
+		return Result{}, err
+	}
 	if err := s.checkExecutionPolicy(principal, task); err != nil {
 		return Result{}, err
 	}
@@ -510,6 +517,25 @@ func (s *Service) checkCapabilities(principal *auth.Principal, task domain.Task,
 		}
 	}
 	return nil
+}
+
+// checkExecutionPolicyFilter verifies that the task belongs to the policies
+// the caller asked for.
+func (s *Service) checkExecutionPolicyFilter(task domain.Task,
+	policies []domain.ExecutionPolicy) error {
+
+	if len(policies) == 0 {
+		return nil
+	}
+	for _, policy := range policies {
+		if policy == task.ExecutionPolicy {
+			return nil
+		}
+	}
+	return domain.NewError(domain.CodeTaskNotClaimable,
+		"the task has another execution policy").
+		WithDetail("reason", "execution_policy_mismatch").
+		WithDetail("execution_policy", string(task.ExecutionPolicy))
 }
 
 // checkExecutionPolicy verifies that the identity may execute the task.

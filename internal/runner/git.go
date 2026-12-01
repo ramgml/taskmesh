@@ -1,0 +1,141 @@
+package runner
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+// buildResult builds the result of a finished task.
+//
+// A task with a Git profile gets a Git result: the runner commits the
+// workspace and publishes the commit under the result ref the server issued.
+// The server verifies the ref, the base commit and the format of the SHA,
+// but it cannot prove the ancestry: the result stays self reported
+// (SPEC §26 GIT-003).
+func (a *Agent) buildResult(workspace string, claim claimResult,
+	output executorOutput) (map[string]any, error) {
+
+	result := map[string]any{
+		"outcome": output.Outcome,
+		"summary": output.Summary,
+	}
+	if len(output.Checks) > 0 {
+		result["checks"] = output.Checks
+	}
+
+	if claim.Handoff == nil || claim.Handoff.ResultRef == "" {
+		return result, nil
+	}
+
+	head, err := a.commitWorkspace(workspace, claim)
+	if err != nil {
+		return nil, err
+	}
+	if head == "" {
+		return result, nil
+	}
+
+	if err := a.publish(workspace, claim, head); err != nil {
+		return nil, err
+	}
+
+	result["git"] = map[string]any{
+		"kind":           "git",
+		"delivery":       claim.Handoff.Delivery,
+		"git_profile_id": claim.Handoff.GitProfileID,
+		"base_commit":    claim.Handoff.BaseCommit,
+		"head_commit":    head,
+		"result_ref":     claim.Handoff.ResultRef,
+		"target_branch":  claim.Handoff.TargetBranch,
+		"verification":   "runner_attested",
+	}
+	return result, nil
+}
+
+// commitWorkspace commits the changes of the workspace.
+//
+// The commit is created in the workspace, so the source of the work stays
+// with the executor.
+func (a *Agent) commitWorkspace(workspace string, claim claimResult) (string, error) {
+	if _, err := os.Stat(filepath.Join(workspace, ".git")); err != nil {
+		// The executor works without a repository: the result is reported
+		// without a Git result.
+		return "", nil
+	}
+
+	commands := [][]string{
+		{"git", "add", "-A"},
+		{"git", "-c", "user.name=taskmesh-runner", "-c", "user.email=runner@taskmesh",
+			"commit", "--allow-empty", "-m", "taskmesh: " + claim.Task.Title},
+		{"git", "rev-parse", "HEAD"},
+	}
+	for _, arguments := range commands {
+		command := exec.Command(arguments[0], arguments[1:]...)
+		command.Dir = workspace
+		output, err := command.CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("runner: %s failed: %w: %s",
+				arguments[0], err, strings.TrimSpace(string(output)))
+		}
+		if arguments[0] == "git" && arguments[1] == "rev-parse" {
+			return strings.TrimSpace(string(output)), nil
+		}
+	}
+	return "", nil
+}
+
+// publish pushes the commit of the workspace to the result ref.
+func (a *Agent) publish(workspace string, claim claimResult, head string) error {
+	remote := a.cfg.PublishRemote
+	if remote == "" {
+		remote = claim.Handoff.ResultRemote
+	}
+	if remote == "" {
+		return nil
+	}
+
+	command := exec.Command("git", "push", remote, head+":"+claim.Handoff.ResultRef)
+	command.Dir = workspace
+	if output, err := command.CombinedOutput(); err != nil {
+		return fmt.Errorf("runner: the publication failed: %w: %s",
+			err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+// bytesReader returns a reader over the payload of the executor.
+func bytesReader(payload []byte) *strings.Reader {
+	return strings.NewReader(string(payload))
+}
+
+// trimJSON returns the JSON object of an output of the executor.
+//
+// The executor may print progress lines before its answer, so the last JSON
+// object of the output is used.
+func trimJSON(output []byte) []byte {
+	text := strings.TrimSpace(string(output))
+	start := strings.Index(text, "{")
+	end := strings.LastIndex(text, "}")
+	if start < 0 || end < start {
+		return output
+	}
+	return []byte(text[start : end+1])
+}
+
+// randomSuffix returns a short random suffix of a request key.
+func randomSuffix() string {
+	buffer := make([]byte, 4)
+	if _, err := rand.Read(buffer); err != nil {
+		return "0000"
+	}
+	return hex.EncodeToString(buffer)
+}
+
+// ensure the context import stays used by the helpers of the package.
+var _ = context.Background

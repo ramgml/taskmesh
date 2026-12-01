@@ -1,0 +1,108 @@
+# Managed runner
+
+Managed runner — это агент, который берёт задачи с политикой исполнения
+`managed` и выполняет их в изолированном рабочем каталоге. Сервер проверяет
+capability `managed_execution` перед передачей запуска, поэтому обычный
+универсальный клиент такую задачу взять не может (SPEC §17 EXEC-002).
+
+## Что гарантирует раннер
+
+| Требование | Как выполнено |
+|---|---|
+| Независимый heartbeat | Отдельная горутина продлевает lease, пока задача выполняется |
+| Отдельный процесс на задачу | Исполнитель запускается в своей группе процессов |
+| Изолированный рабочий каталог | Свой каталог на запуск, изоляция через `bwrap` |
+| Остановка дерева процессов | Группа процессов получает `SIGTERM`, затем `SIGKILL` |
+| Результат до подтверждения сервера | `complete` отправляется до удаления рабочего каталога |
+
+## Сборка
+
+```bash
+# Нативно
+make build
+
+# Для другого узла
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
+  go build -trimpath -ldflags "-s -w" -o taskmesh-runner ./cmd/taskmesh-runner
+```
+
+## Установка на узел
+
+```bash
+# 1. Бинарь и каталоги
+sudo mkdir -p /opt/taskmesh-runner/{workspaces,logs}
+sudo install -m 0755 taskmesh-runner /opt/taskmesh-runner/taskmesh-runner
+
+# 2. Конфигурация (см. deploy/runner/config.example.json)
+sudo install -m 0600 config.json /opt/taskmesh-runner/config.json
+
+# 3. Токен раннера: отдельная identity с capability managed_execution
+taskmesh-admin agent --dsn "$TASKMESH_DATABASE_DSN" \
+  --project alpha --name managed-runner \
+  --scope tasks:read,tasks:execute --capability managed_execution
+sudo install -m 0600 token /opt/taskmesh-runner/token
+
+# 4. Запуск
+/opt/taskmesh-runner/run.sh
+```
+
+Токен не попадает в конфигурацию: раннер читает его из `/opt/taskmesh-runner/token`
+или из переменной `TASKMESH_RUNNER_TOKEN`.
+
+## Конфигурация
+
+| Поле | Смысл |
+|---|---|
+| `server_url` | Базовый URL API TaskMesh |
+| `executor` | Команда-исполнитель задачи |
+| `isolation` | `bubblewrap` или `none` |
+| `heartbeat_interval` | Период heartbeat |
+| `lease_seconds` | Длительность lease |
+| `poll_interval` | Пауза между попытками claim |
+| `timeout` | Предел времени одной задачи |
+| `publish_remote` | Remote для публикации результата; без него коммит остаётся локальным |
+
+## Исполнитель задачи
+
+Исполнитель получает описание задачи в `task.json` рабочего каталога и в
+стандартном вводе. Он печатает JSON с результатом:
+
+```json
+{"outcome": "success", "summary": "что сделано", "checks": [{"name": "build", "status": "passed"}]}
+```
+
+Код возврата `0` означает успех, ненулевой — ошибку, которая уходит в сервер
+как retryable-сбой с backoff.
+
+В задачах с Git-профилем раннер дополнительно делает коммит рабочего
+каталога и публикует его под выданной сервером `result_ref`. Ancestry и
+checks остаются на стороне reviewer'а: результат по определению
+`self_reported` (SPEC §26 GIT-003).
+
+## Ограничения узла
+
+Раннер требует только `sh` и, для изоляции, `bwrap`. Если узел не даёт
+namespace-изоляцию (например, `proot` без user namespaces), `bwrap` работает
+как обёртка: рабочий каталог остаётся отдельным, а процессы — в своей
+группе.
+
+Раннер не переживает перезапуск узла: на узлах без systemd его нужно
+запускать снова. На хосте с `systemd` используется обычный unit:
+
+```ini
+[Service]
+ExecStart=/opt/taskmesh-runner/taskmesh-runner --config /opt/taskmesh-runner/config.json
+Environment=TASKMESH_RUNNER_TOKEN_FILE=/opt/taskmesh-runner/token
+Restart=always
+```
+
+## Проверка
+
+```bash
+# Раннер забирает задачи и докладывает о них
+tail -f /opt/taskmesh-runner/logs/runner.log
+
+# Жизненный цикл задачи на сервере
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "$TASKMESH_SERVER_URL/v1/tasks/$TASK_ID" | jq '.task.status'
+```

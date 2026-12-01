@@ -289,6 +289,7 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 					RequestKey:           domain.RequestKey(key),
 					ClientInstanceID:     textArg(args, "client_instance_id"),
 					RequiredCapabilities: capabilityArgs(args),
+					ExecutionPolicies:    executionPolicyArgs(args),
 				}
 				if binding, ok := args["workspace"].(map[string]any); ok {
 					request.Workspace = &domain.WorkspaceBinding{
@@ -879,6 +880,16 @@ func capabilityArgs(args map[string]any) []domain.Capability {
 	out := make([]domain.Capability, 0, len(values))
 	for _, value := range values {
 		out = append(out, domain.Capability(value))
+	}
+	return out
+}
+
+// executionPolicyArgs returns the execution policies of an argument list.
+func executionPolicyArgs(args map[string]any) []domain.ExecutionPolicy {
+	values := stringArg(args, "execution_policies")
+	out := make([]domain.ExecutionPolicy, 0, len(values))
+	for _, value := range values {
+		out = append(out, domain.ExecutionPolicy(value))
 	}
 	return out
 }

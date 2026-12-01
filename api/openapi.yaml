@@ -1051,6 +1051,13 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Capability"
+        execution_policies:
+          type: array
+          description: |
+            Narrows the claim to the tasks of the given execution policies. A
+            managed runner asks for the managed tasks only.
+          items:
+            $ref: "#/components/schemas/ExecutionPolicy"
         request_key:
           type: string
 

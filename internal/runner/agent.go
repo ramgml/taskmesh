@@ -1,0 +1,307 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Agent executes the managed tasks of the server.
+type Agent struct {
+	cfg    Config
+	logger *slog.Logger
+	client *client
+}
+
+// New creates a runner agent.
+func New(cfg Config, logger *slog.Logger) *Agent {
+	return &Agent{
+		cfg:    cfg,
+		logger: logger,
+		client: newClient(cfg),
+	}
+}
+
+// Run takes and executes tasks until the context is cancelled.
+func (a *Agent) Run(ctx context.Context) error {
+	a.logger.Info("taskmesh-runner started",
+		slog.String("server_url", a.cfg.ServerURL),
+		slog.String("workspace_root", a.cfg.WorkspaceRoot),
+		slog.String("isolation", a.cfg.Isolation))
+
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		executed, err := a.step(ctx)
+		if err != nil {
+			a.logger.Error("the task failed", slog.String("error", err.Error()))
+		}
+		if executed {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(a.cfg.PollInterval.Duration):
+		}
+	}
+}
+
+// RunOnce executes a single task and returns.
+func (a *Agent) RunOnce(ctx context.Context) error {
+	executed, err := a.step(ctx)
+	if err != nil {
+		return err
+	}
+	if !executed {
+		return fmt.Errorf("runner: no task was available")
+	}
+	return nil
+}
+
+// step takes one task and executes it.
+//
+// The report of the outcome tells the caller whether a task was executed: the
+// empty queue is not an error.
+func (a *Agent) step(ctx context.Context) (bool, error) {
+	requestKey := fmt.Sprintf("runner-%d-%s", time.Now().UnixNano(), randomSuffix())
+
+	claim, err := a.client.claimNext(ctx, requestKey, []string{"managed"})
+	if err != nil {
+		return false, err
+	}
+	if !claim.Claimed {
+		return false, nil
+	}
+
+	a.logger.Info("the task is claimed",
+		slog.String("task_id", claim.Task.ID),
+		slog.String("title", claim.Task.Title),
+		slog.String("run_id", claim.Run.ID))
+
+	if err := a.execute(ctx, claim); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// execute performs the work of a claimed task.
+func (a *Agent) execute(ctx context.Context, claim claimResult) error {
+	runCtx, cancel := context.WithTimeout(ctx, a.cfg.Timeout.Duration)
+	defer cancel()
+
+	workspace, err := a.prepareWorkspace(claim.Run.ID)
+	if err != nil {
+		return a.reportFailure(runCtx, claim, err)
+	}
+	// The workspace of a failed task is kept for the diagnostics; the
+	// workspace of a finished task is removed.
+	keepWorkspace := true
+	defer func() {
+		if keepWorkspace {
+			a.logger.Info("the workspace is kept",
+				slog.String("path", workspace))
+			return
+		}
+		_ = os.RemoveAll(workspace)
+	}()
+
+	// The heartbeat keeps the lease alive while the task runs.
+	var heartbeatDone chan struct{}
+	var heartbeatErr error
+	var heartbeatMutex sync.Mutex
+	heartbeatDone = make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		ticker := time.NewTicker(a.cfg.HeartbeatInterval.Duration)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				err := a.client.heartbeat(runCtx, claim.Run.ID, claim.Run.FencingToken,
+					a.cfg.LeaseSeconds)
+				if err != nil {
+					heartbeatMutex.Lock()
+					heartbeatErr = err
+					heartbeatMutex.Unlock()
+					a.logger.Error("the heartbeat failed",
+						slog.String("run_id", claim.Run.ID),
+						slog.String("error", err.Error()))
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		cancel()
+		<-heartbeatDone
+	}()
+
+	output, runErr := a.runExecutor(runCtx, workspace, claim)
+
+	heartbeatMutex.Lock()
+	heartbeatFailure := heartbeatErr
+	heartbeatMutex.Unlock()
+	if heartbeatFailure != nil {
+		return heartbeatFailure
+	}
+	if runErr != nil {
+		return a.reportFailure(runCtx, claim, runErr)
+	}
+
+	result, err := a.buildResult(workspace, claim, output)
+	if err != nil {
+		return a.reportFailure(runCtx, claim, err)
+	}
+
+	if err := a.client.complete(runCtx, claim.Run.ID, claim.Run.FencingToken, result); err != nil {
+		return err
+	}
+	keepWorkspace = false
+	a.logger.Info("the task is completed",
+		slog.String("task_id", claim.Task.ID),
+		slog.String("run_id", claim.Run.ID))
+	return nil
+}
+
+// reportFailure reports a failed run to the server.
+func (a *Agent) reportFailure(ctx context.Context, claim claimResult, cause error) error {
+	message := cause.Error()
+	if len(message) > 2000 {
+		message = message[:2000]
+	}
+	if err := a.client.fail(ctx, claim.Run.ID, claim.Run.FencingToken,
+		"runner_error", message, true); err != nil {
+		return err
+	}
+	return cause
+}
+
+// sandboxWorkspace is the mount point of the workspace inside the sandbox.
+const sandboxWorkspace = "/taskmesh-workspace"
+
+// executorOutput is the answer of the executor.
+type executorOutput struct {
+	// Outcome is the reported outcome of the work.
+	Outcome string `json:"outcome"`
+	// Summary explains the outcome.
+	Summary string `json:"summary"`
+	// Checks are the verification steps of the work.
+	Checks []map[string]any `json:"checks"`
+}
+
+// runExecutor runs the executor of the task in the workspace.
+//
+// The process runs in its own process group, so the whole tree is stopped
+// when the task is cancelled.
+func (a *Agent) runExecutor(ctx context.Context, workspace string,
+	claim claimResult) (executorOutput, error) {
+
+	// The task is handed to the executor as a file and on the standard
+	// input, so a simple shell script can read it.
+	payload := map[string]any{
+		"task_id":   claim.Task.ID,
+		"title":     claim.Task.Title,
+		"revision":  claim.Task.Revision,
+		"run_id":    claim.Run.ID,
+		"workspace": workspace,
+	}
+	encoded, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return executorOutput{}, fmt.Errorf("runner: encode the task: %w", err)
+	}
+	taskFile := filepath.Join(workspace, "task.json")
+	if err := os.WriteFile(taskFile, encoded, 0o600); err != nil {
+		return executorOutput{}, fmt.Errorf("runner: write the task file: %w", err)
+	}
+
+	command := a.command(ctx, workspace)
+	command.Stdin = bytesReader(encoded)
+	output, err := command.CombinedOutput()
+
+	parsed := executorOutput{}
+	if len(output) > 0 {
+		if err := json.Unmarshal(trimJSON(output), &parsed); err != nil {
+			parsed = executorOutput{
+				Outcome: "success",
+				Summary: strings.TrimSpace(string(output)),
+			}
+		}
+	}
+	if err != nil {
+		return parsed, fmt.Errorf("runner: the executor failed: %w: %s",
+			err, strings.TrimSpace(string(output)))
+	}
+	if parsed.Outcome == "" {
+		parsed.Outcome = "success"
+	}
+	return parsed, nil
+}
+
+// command builds the command of the executor with the sandbox.
+func (a *Agent) command(ctx context.Context, workspace string) *exec.Cmd {
+	args := append([]string{}, a.cfg.ExecutorArgs...)
+
+	var command *exec.Cmd
+	if a.cfg.Isolation == "bubblewrap" {
+		// The workspace is mounted at a fixed point of the sandbox: a
+		// directory cannot be mounted onto itself.
+		sandbox := []string{
+			"--unshare-all",
+			"--die-with-parent",
+			"--new-session",
+			"--ro-bind", "/", "/",
+			"--bind", workspace, sandboxWorkspace,
+			"--chdir", sandboxWorkspace,
+			"--setenv", "HOME", sandboxWorkspace,
+			"--setenv", "TASKMESH_WORKSPACE", sandboxWorkspace,
+			"--setenv", "TASKMESH_RUN_ID", filepath.Base(workspace),
+		}
+		if a.cfg.PublishRemote != "" {
+			// The publication needs the network, so the network stays
+			// shared. Every other namespace stays isolated.
+			sandbox = append(sandbox, "--share-net")
+		}
+		sandbox = append(sandbox, a.cfg.Executor)
+		sandbox = append(sandbox, args...)
+		command = exec.CommandContext(ctx, "bwrap", sandbox...)
+	} else {
+		command = exec.CommandContext(ctx, a.cfg.Executor, args...)
+		command.Dir = workspace
+	}
+
+	// The process group lets the runner stop the whole tree.
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	command.Cancel = func() error {
+		if command.Process == nil {
+			return nil
+		}
+		// The negative pid addresses the whole process group.
+		if err := syscall.Kill(-command.Process.Pid, syscall.SIGTERM); err != nil {
+			return command.Process.Kill()
+		}
+		return nil
+	}
+	command.WaitDelay = 10 * time.Second
+	return command
+}
+
+// prepareWorkspace creates the isolated workspace of a run.
+func (a *Agent) prepareWorkspace(runID string) (string, error) {
+	workspace := filepath.Join(a.cfg.WorkspaceRoot, runID)
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		return "", fmt.Errorf("runner: create the workspace: %w", err)
+	}
+	return workspace, nil
+}

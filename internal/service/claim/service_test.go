@@ -554,3 +554,41 @@ func TestClaimOfBusyResourceFails(t *testing.T) {
 		t.Fatalf("code = %q, want resource_busy", domain.CodeOf(err))
 	}
 }
+
+func TestClaimRespectsTheExecutionPolicyFilter(t *testing.T) {
+	s := newFixture(t)
+	ctx := context.Background()
+
+	// The managed runner holds the capability of a managed execution.
+	s.principal.Capabilities = append(s.principal.Capabilities,
+		domain.CapabilityManagedExecution)
+
+	managed := s.createTask(t, tasks.CreateRequest{
+		Title: "managed", ExecutionPolicy: domain.ExecutionPolicyManaged,
+		RequiredCapabilities: []domain.Capability{domain.CapabilityManagedExecution},
+	})
+	universal := s.createTask(t, tasks.CreateRequest{Title: "universal"})
+
+	// The managed runner asks for the managed tasks only.
+	result, err := s.service.ClaimNext(ctx, s.principal, claim.Request{
+		ExecutionPolicies: []domain.ExecutionPolicy{domain.ExecutionPolicyManaged},
+	})
+	if err != nil {
+		t.Fatalf("ClaimNext: %v", err)
+	}
+	if !result.Claimed {
+		t.Fatalf("the managed task must be claimed: %s", result.Reason)
+	}
+	if result.Task.ID != managed.ID {
+		t.Fatalf("claimed task = %s, want %s", result.Task.ID, managed.ID)
+	}
+
+	// The universal task stays in the queue.
+	refreshed, err := s.tasks.Get(ctx, s.principal, universal.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if refreshed.Status != domain.TaskStatusReady {
+		t.Fatalf("status = %q, want ready", refreshed.Status)
+	}
+}

@@ -1,0 +1,10 @@
+{
+  "server_url": "https://taskmesh.example.com",
+  "workspace_root": "/opt/taskmesh-runner/workspaces",
+  "executor": "/opt/taskmesh-runner/executor.sh",
+  "isolation": "bubblewrap",
+  "heartbeat_interval": "20s",
+  "lease_seconds": 300,
+  "poll_interval": "5s",
+  "timeout": "1800s"
+}
