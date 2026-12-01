@@ -86,7 +86,7 @@ func (s *Service) PrepareRunHandoff(ctx context.Context, tx pgx.Tx,
 		return Prepared{}, nil
 	}
 
-	profile, err := s.profile(ctx, req.Task.ProjectID, *req.Task.GitProfileID)
+	profile, err := s.profile(ctx, tx, req.Task.ProjectID, *req.Task.GitProfileID)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -335,7 +335,7 @@ func (s *Service) ValidateGitResult(ctx context.Context, tx pgx.Tx,
 	}
 
 	// A result ref belongs to exactly one run of the profile.
-	existing, err := s.git.ByResultRef(ctx, result.GitProfileID, result.ResultRef)
+	existing, err := s.git.ByResultRefTx(ctx, tx, result.GitProfileID, result.ResultRef)
 	if err == nil && existing.RunID != run.ID {
 		return domain.NewError(domain.CodeGitRefConflict,
 			"the result ref is already used by run %s", existing.RunID).
@@ -408,10 +408,18 @@ func (s *Service) SaveResult(ctx context.Context, tx pgx.Tx,
 }
 
 // profile returns the Git profile of a project.
-func (s *Service) profile(ctx context.Context, projectID domain.ProjectID,
+func (s *Service) profile(ctx context.Context, tx pgx.Tx, projectID domain.ProjectID,
 	profileID domain.GitProfileID) (domain.GitProfile, error) {
 
-	profiles, err := s.auth.GitProfilesByProject(ctx, projectID)
+	var (
+		profiles []domain.GitProfile
+		err      error
+	)
+	if tx == nil {
+		profiles, err = s.auth.GitProfilesByProject(ctx, projectID)
+	} else {
+		profiles, err = s.auth.GitProfilesByProjectTx(ctx, tx, projectID)
+	}
 	if err != nil {
 		return domain.GitProfile{}, err
 	}

@@ -151,7 +151,7 @@ func (s *Service) HandoffForRun(ctx context.Context, runID domain.RunID) (Review
 			"the run has no Git handoff")
 	}
 
-	profile, err := s.profile(ctx, task.ProjectID, run.GitHandoff.GitProfileID)
+	profile, err := s.profile(ctx, nil, task.ProjectID, run.GitHandoff.GitProfileID)
 	if err != nil {
 		return ReviewerHandoff{}, err
 	}

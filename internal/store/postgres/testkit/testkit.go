@@ -165,7 +165,9 @@ func New(t *testing.T, opts Options) *Harness {
 	poolCfg.ConnConfig.RuntimeParams["application_name"] = appName
 	poolCfg.MaxConns = opts.MaxConns
 	if poolCfg.MaxConns == 0 {
-		poolCfg.MaxConns = 8
+		// The concurrency tests open many transactions at once, so the
+		// pool must be larger than the default of a single CPU core.
+		poolCfg.MaxConns = 64
 	}
 	poolCfg.MinConns = 1
 

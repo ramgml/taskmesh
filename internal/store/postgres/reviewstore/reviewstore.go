@@ -108,6 +108,41 @@ func (r *Repository) ByRun(ctx context.Context, runID domain.RunID) (domain.Revi
 	return review, nil
 }
 
+// ByTaskTx returns the reviews of a task inside an open transaction.
+func (r *Repository) ByTaskTx(ctx context.Context, tx pgx.Tx,
+	taskID domain.TaskID) ([]domain.Review, error) {
+
+	rows, err := tx.Query(ctx,
+		`SELECT id, task_id, run_id, task_revision, head_commit, reviewer_id,
+		        decision, summary, created_at
+		 FROM task_reviews WHERE task_id = $1
+		 ORDER BY created_at DESC, id DESC`, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("reviewstore: reviews by task: %w", err)
+	}
+	defer rows.Close()
+
+	reviews := make([]domain.Review, 0)
+	for rows.Next() {
+		review, err := scanReview(rows)
+		if err != nil {
+			return nil, err
+		}
+		reviews = append(reviews, review)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reviewstore: iterate reviews: %w", err)
+	}
+	for i := range reviews {
+		findings, err := r.findingsTx(ctx, tx, reviews[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		reviews[i].Findings = findings
+	}
+	return reviews, nil
+}
+
 // ByTask returns the reviews of a task, newest first.
 func (r *Repository) ByTask(ctx context.Context, taskID domain.TaskID) ([]domain.Review, error) {
 	rows, err := r.pool.Query(ctx,
@@ -134,7 +169,19 @@ func (r *Repository) ByTask(ctx context.Context, taskID domain.TaskID) ([]domain
 }
 
 func (r *Repository) findings(ctx context.Context, reviewID domain.ReviewID) ([]domain.ReviewFinding, error) {
-	rows, err := r.pool.Query(ctx,
+	return r.findingsIn(ctx, r.pool, reviewID)
+}
+
+// findingsTx returns the findings of a review inside an open transaction.
+func (r *Repository) findingsTx(ctx context.Context, tx pgx.Tx,
+	reviewID domain.ReviewID) ([]domain.ReviewFinding, error) {
+	return r.findingsIn(ctx, tx, reviewID)
+}
+
+// findingsIn reads the findings of a review through the given querier.
+func (r *Repository) findingsIn(ctx context.Context, q querier,
+	reviewID domain.ReviewID) ([]domain.ReviewFinding, error) {
+	rows, err := q.Query(ctx,
 		`SELECT finding_id, severity, path, line, body, required
 		 FROM review_findings WHERE review_id = $1 ORDER BY finding_id`, reviewID)
 	if err != nil {
@@ -196,4 +243,9 @@ func scanReviewRow(row rowScanner) (domain.Review, error) {
 	review.Decision = domain.ReviewDecision(decision)
 	review.Findings = []domain.ReviewFinding{}
 	return review, nil
+}
+
+// querier is the common part of a pool and a transaction.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }

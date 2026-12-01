@@ -260,6 +260,35 @@ func (s *Store) GitProfileByID(ctx context.Context, id domain.GitProfileID) (dom
 	return profile, nil
 }
 
+// GitProfilesByProjectTx returns the Git remote profiles of a project inside
+// an open transaction.
+func (s *Store) GitProfilesByProjectTx(ctx context.Context, tx pgx.Tx,
+	projectID domain.ProjectID) ([]domain.GitProfile, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT id, project_id, name, source_remote, result_remote, target_branch,
+		        result_ref_prefix, allowed_hosts
+		 FROM project_git_profiles WHERE project_id = $1 ORDER BY name`, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("postgresauth: git profiles: %w", err)
+	}
+	defer rows.Close()
+
+	profiles := make([]domain.GitProfile, 0)
+	for rows.Next() {
+		var profile domain.GitProfile
+		if err := rows.Scan(&profile.ID, &profile.ProjectID, &profile.Name,
+			&profile.SourceRemote, &profile.ResultRemote, &profile.TargetBranch,
+			&profile.ResultRefPrefix, &profile.AllowedHosts); err != nil {
+			return nil, fmt.Errorf("postgresauth: scan git profile: %w", err)
+		}
+		profiles = append(profiles, profile)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("postgresauth: iterate git profiles: %w", err)
+	}
+	return profiles, nil
+}
+
 // GitProfilesByProject returns the Git remote profiles of a project.
 func (s *Store) GitProfilesByProject(ctx context.Context, projectID domain.ProjectID) ([]domain.GitProfile, error) {
 	rows, err := s.pool.Query(ctx,

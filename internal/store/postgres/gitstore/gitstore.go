@@ -101,6 +101,18 @@ func (r *Repository) ByResultRef(ctx context.Context, profileID domain.GitProfil
 		profileID, resultRef))
 }
 
+// ByResultRefTx returns the result manifest stored for the given result ref
+// inside an open transaction.
+func (r *Repository) ByResultRefTx(ctx context.Context, tx pgx.Tx,
+	profileID domain.GitProfileID, resultRef string) (Manifest, error) {
+	return scanManifest(tx.QueryRow(ctx,
+		`SELECT id, run_id, git_profile_id, delivery, base_commit, head_commit,
+		        result_ref, target_branch, bundle_artifact_id, input_results,
+		        integration, checks, verification, created_at
+		 FROM run_git_results WHERE git_profile_id = $1 AND result_ref = $2`,
+		profileID, resultRef))
+}
+
 // IsUniqueViolation reports whether the error is a unique constraint
 // violation.
 func IsUniqueViolation(err error) bool {

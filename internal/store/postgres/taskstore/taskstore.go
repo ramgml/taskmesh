@@ -73,7 +73,7 @@ func (r *Repository) create(ctx context.Context, q querier, task domain.Task) (d
 			assignment_policy, preferred_agent_id, preferred_until, created_by)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
 			COALESCE($16::timestamptz, now()), $17, $18, NULLIF($19, ''), $20, $21, $22, $23, $24)
-		 RETURNING `+taskColumns,
+		 RETURNING `+Columns,
 		task.ID, task.ProjectID, task.ParentTaskID, task.Title, task.Instructions, criteria,
 		string(task.Status), task.Priority, capabilityStrings(task.RequiredCapabilities),
 		string(task.ExecutionPolicy), string(task.ReviewPolicy), string(task.WorkspaceMode),
@@ -87,7 +87,18 @@ func (r *Repository) create(ctx context.Context, q querier, task domain.Task) (d
 // Get returns the task with the given identifier.
 func (r *Repository) Get(ctx context.Context, id domain.TaskID) (domain.Task, error) {
 	return scanTask(r.pool.QueryRow(ctx,
-		`SELECT `+taskColumns+` FROM tasks WHERE id = $1`, id))
+		`SELECT `+Columns+` FROM tasks WHERE id = $1`, id))
+}
+
+// GetTx returns the task with the given identifier inside an open
+// transaction.
+//
+// A service must never read through the pool while it holds a transaction:
+// the pool could be exhausted by the waiting transactions and the read
+// would deadlock with them.
+func (r *Repository) GetTx(ctx context.Context, tx pgx.Tx, id domain.TaskID) (domain.Task, error) {
+	return scanTask(tx.QueryRow(ctx,
+		`SELECT `+Columns+` FROM tasks WHERE id = $1`, id))
 }
 
 // Lock returns the task with the given identifier and locks its row until the
@@ -97,7 +108,7 @@ func (r *Repository) Get(ctx context.Context, id domain.TaskID) (domain.Task, er
 // takeover and every run mutation (SPEC §10, §14).
 func (r *Repository) Lock(ctx context.Context, tx pgx.Tx, id domain.TaskID) (domain.Task, error) {
 	return scanTask(tx.QueryRow(ctx,
-		`SELECT `+taskColumns+` FROM tasks WHERE id = $1 FOR UPDATE`, id))
+		`SELECT `+Columns+` FROM tasks WHERE id = $1 FOR UPDATE`, id))
 }
 
 // Update writes the mutable fields of a task under optimistic concurrency
@@ -149,7 +160,7 @@ func (r *Repository) Update(ctx context.Context, tx pgx.Tx, id domain.TaskID,
 			fencing_seq = $24,
 			updated_at = now()
 		 WHERE id = $1 AND revision = $2
-		 RETURNING `+taskColumns,
+		 RETURNING `+Columns,
 		id, expectedRevision, task.Title, task.Instructions, criteria, task.Priority,
 		capabilityStrings(task.RequiredCapabilities), string(task.ExecutionPolicy),
 		string(task.ReviewPolicy), string(task.WorkspaceMode),
@@ -260,7 +271,7 @@ func (r *Repository) List(ctx context.Context, filter ListFilter) ([]domain.Task
 			"(created_at, id) > ($%d::timestamptz, $%d::uuid)", len(args)-1, len(args)))
 	}
 
-	query := `SELECT ` + taskColumns + ` FROM tasks WHERE ` +
+	query := `SELECT ` + Columns + ` FROM tasks WHERE ` +
 		joinClauses(where, " AND ") +
 		` ORDER BY created_at ASC, id ASC LIMIT $` + fmt.Sprint(len(args)+1)
 	args = append(args, limit+1)
@@ -546,7 +557,8 @@ func (r *Repository) hasCycle(ctx context.Context, tx pgx.Tx,
 	return cycle, nil
 }
 
-const taskColumns = `id, revision, project_id, parent_task_id, title, instructions,
+// Columns is the column list of a task row.
+const Columns = `id, revision, project_id, parent_task_id, title, instructions,
 	acceptance_criteria, status, priority, required_capabilities, execution_policy,
 	review_policy, workspace_mode, exclusive_resources, max_attempts, failed_attempts,
 	lease_seconds, available_at, current_run_id, fencing_seq, context, git_profile_id,
@@ -559,6 +571,14 @@ func scanTask(row pgx.Row) (domain.Task, error) {
 		return domain.Task{}, domain.ErrNotFound
 	}
 	return task, err
+}
+
+// ScanTaskRow scans a task row.
+//
+// The function is exported so that a service can read a locked task row with
+// the very same mapping as the repository.
+func ScanTaskRow(row rowScanner) (domain.Task, error) {
+	return scanTaskRow(row)
 }
 
 type rowScanner interface {

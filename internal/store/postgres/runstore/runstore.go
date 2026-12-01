@@ -69,6 +69,17 @@ func (r *Repository) Get(ctx context.Context, id domain.RunID) (domain.Run, erro
 		`SELECT `+runColumns+` FROM task_runs WHERE id = $1`, id))
 }
 
+// GetTx returns the run with the given identifier inside an open
+// transaction.
+//
+// A service must never read through the pool while it holds a transaction:
+// the pool could be exhausted by the waiting transactions and the read
+// would deadlock with them.
+func (r *Repository) GetTx(ctx context.Context, tx pgx.Tx, id domain.RunID) (domain.Run, error) {
+	return scanRun(tx.QueryRow(ctx,
+		`SELECT `+runColumns+` FROM task_runs WHERE id = $1`, id))
+}
+
 // Lock returns the run with the given identifier and locks its row until the
 // end of the transaction.
 func (r *Repository) Lock(ctx context.Context, tx pgx.Tx, id domain.RunID) (domain.Run, error) {

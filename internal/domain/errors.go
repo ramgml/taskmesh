@@ -178,3 +178,16 @@ var (
 	// ErrProjectForbidden is returned when an identity may not access a project.
 	ErrProjectForbidden = NewError(CodeProjectForbidden, "project is not accessible")
 )
+
+// DetailOf returns a structured detail of an error.
+//
+// The helper lets a transport layer read the machine readable reason of a
+// failure without parsing the message.
+func DetailOf(err error, key string) (any, bool) {
+	domErr, ok := AsError(err)
+	if !ok || domErr.Details == nil {
+		return nil, false
+	}
+	value, ok := domErr.Details[key]
+	return value, ok
+}
