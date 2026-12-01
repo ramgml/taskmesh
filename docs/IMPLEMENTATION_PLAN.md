@@ -100,7 +100,7 @@ IMP-001 → IMP-002 → IMP-003 → IMP-506
                     ├── IMP-105
                     └── IMP-106
                          │
-                  IMP-202 + IMP-203
+              IMP-202 + IMP-203 + IMP-208
                          │
                   IMP-204 → IMP-205
                     ┌────────┴────────┐
@@ -114,7 +114,9 @@ MCP client:   IMP-501 → IMP-505               │
                                               ├→ IMP-601 → IMP-602
 Domain acceptance: IMP-701                    │
                                               └→ IMP-702
-Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
+Compatibility: IMP-703 + IMP-704 → IMP-705 ─┐
+Git handoff:  IMP-707 ────────────────────────┼→ IMP-706
+REST/domain acceptance: IMP-701 + IMP-702 ────┘
 ```
 
 ### Волны
@@ -125,7 +127,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 | W1 | IMP-002, IMP-102 | Параллельно после W0 |
 | W2 | IMP-003, IMP-101 | Параллельно: IMP-003 ждёт IMP-002; IMP-101 ждёт IMP-002 и IMP-102 |
 | W3 | IMP-103, IMP-104, IMP-105, IMP-106, IMP-506 | Параллельно после своих зависимостей W1/W2 |
-| W4 | IMP-201, IMP-202, IMP-203, IMP-401 | По зависимостям, частично параллельно |
+| W4 | IMP-201, IMP-202, IMP-203, IMP-208, IMP-401 | По зависимостям, частично параллельно; IMP-208 ждёт IMP-202 |
 | W5 | IMP-204 → IMP-205 | Строгий последовательный core path |
 | W6 | IMP-206, IMP-301, IMP-501 | Параллельно после IMP-205; IMP-501 ждёт также IMP-401/506 |
 | W7 | IMP-207, IMP-402, IMP-403, IMP-502, IMP-505 | По зависимостям |
@@ -133,8 +135,8 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 | W9 | IMP-507, IMP-701 | Финальная wiring и domain acceptance независимы |
 | W10 | IMP-601, IMP-702 | Deployment после wiring; REST acceptance после wiring и IMP-701 |
 | W11 | IMP-602, IMP-703, IMP-704 | Параллельно на независимых окружениях после IMP-601 |
-| W12 | IMP-705 | После IMP-702/703/704 и IMP-602; повторяет все profiles на clean bootstrap |
-| W13 | IMP-706 | Финальный release gate |
+| W12 | IMP-705, IMP-707 | Clean profiles и multi-host Git acceptance параллельно на независимых окружениях |
+| W13 | IMP-706 | Финальный release gate после IMP-701–705 и IMP-707 |
 
 Волны описывают максимально допустимую параллельность, а не обязательство запускать все задачи одновременно.
 
@@ -161,7 +163,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 - `go test ./...` и `go test -race ./...` проходят;
 - нет placeholder API responses или ложных health checks.
 
-**Spec:** §27.
+**Spec:** §28.
 
 ### IMP-002 — Domain primitives и стабильные ошибки
 
@@ -171,8 +173,8 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 
 **Реализовать:**
 
-- ID/type definitions для Project, Agent, Task, Run, Artifact;
-- enums statuses, execution/review/workspace policies, verification levels;
+- ID/type definitions для Project, Agent, Task, Run, Artifact, GitHandoff, Review и ReviewFinding;
+- enums statuses, execution/review/workspace policies, verification levels и assignment policies `any/prefer_original/original_only`;
 - stable domain error codes из SPEC;
 - чистые helpers для разрешённых status transitions без persistence;
 - request fingerprint value object с target resource IDs.
@@ -195,6 +197,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 
 - все REST routes, request/response schemas и error codes из SPEC;
 - request key headers/fields, resource IDs, cursors, workspace bindings;
+- Git handoff manifest, project profile IDs, unique result refs, review findings, continuation/assignment fields и Git bundle metadata;
 - artifact multipart/download contract;
 - health endpoints;
 - generated bindings или другой выбранный contract-enforcement mechanism;
@@ -222,6 +225,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 - workspace binding и advisory-lock ограничения;
 - поведение при `lease_lost`, cancel и потере ответа;
 - artifact limits и self-reported result semantics;
+- Git handoff: base/head SHA, уникальная result ref, reviewer/dependency/rework flow и bundle fallback без credentials в payload;
 - ни одной инструкции, специфичной для OpenCode/Qwen/Pi.
 
 **Критерии:**
@@ -244,8 +248,9 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 
 **Реализовать одну согласованную миграцию:**
 
-- projects, agents и token hashes;
-- tasks, dependencies, runs;
+- projects, project_git_profiles, agents и token hashes;
+- tasks, dependencies, runs, run_git_results, task_reviews и review_findings;
+- unique result refs, continuation/review links, assignment preference fields и integrity constraints;
 - workspace/resource locks;
 - events, artifacts, idempotency records;
 - indexes, foreign keys и partial unique active-run constraint;
@@ -281,7 +286,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 - failed test не оставляет процессы/БД;
 - release integration command падает, если PostgreSQL недоступен.
 
-**Spec:** AGENTS checks, §29.
+**Spec:** AGENTS checks, §30.
 
 ### IMP-103 — Configuration, structured logging, health/readiness
 
@@ -304,7 +309,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 - readiness реагирует на недоступную БД;
 - tests не выводят credentials.
 
-**Spec:** SEC-005/007, §26.
+**Spec:** SEC-005/007, §27.
 
 ### IMP-104 — Projects, agents, bearer auth и authorization
 
@@ -315,6 +320,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 **Реализовать:**
 
 - создание/чтение project и agent, настройку scopes/capabilities; update/delete semantics сверх SPEC не добавляются;
+- регистрацию project Git remote profiles и host allowlist без credentials в payload;
 - secure token generation, hashing, rotation и revocation;
 - project allowlists, scopes, capabilities и `managed_execution`;
 - единый principal для REST и MCP;
@@ -357,7 +363,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 
 **Зависимости:** IMP-101, IMP-102, IMP-002.
 
-**Scope:** отдельные PostgreSQL repositories для tasks/dependencies/runs/events и read-only artifact metadata.
+**Scope:** отдельные PostgreSQL repositories для tasks/dependencies/runs/events, Git results/reviews/findings и read-only artifact metadata.
 
 **Реализовать:**
 
@@ -368,6 +374,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 - atomic event cursors;
 - фильтры и scheduling diagnostics;
 - DB-time helpers;
+- persistence immutable Git result manifests, Review records/findings и continuation links;
 - read-only artifact metadata repository и transaction-scoped validator для Complete: artifact finalized и принадлежит тому же Run; file I/O и artifact creation остаются в IMP-301.
 
 **Критерии:**
@@ -458,9 +465,37 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 
 **Spec:** WS-001–006, RES-001–006, ACC-009/010.
 
+### IMP-208 — Git handoff, dependency inputs и continuation service
+
+**Зависимости:** IMP-104, IMP-106, IMP-202.
+
+**Scope:** `internal/service/git_handoff*`, domain validation и real PostgreSQL tests без provider-specific network code.
+
+**Реализовать:**
+
+- validation project Git profiles, full base/head SHA и host allowlist;
+- `PrepareRunHandoff` для claim: immutable Git snapshot и уникальная result ref с task/run IDs;
+- `ValidateGitResult` для Complete: profile/ref/base/head/uniqueness и self-reported status без ложного fetchability claim;
+- reviewer handoff view с source/result profile, refs и input results;
+- `BuildContinuation` после changes requested: previous head как base, continuation_of/review_id, новый fence/ref, `prefer_original/original_only/any` и preference timeout;
+- dependency input resolution: один done Git input → его head как base; несколько inputs требуют explicit checked integration commit со всеми ancestors;
+- Git bundle metadata и HTTP-profile requirement для large bundles;
+- никаких GitHub/SourceCraft SDK в domain service и никакого automatic merge.
+
+**Критерии:**
+
+- GitHub и SourceCraft profiles проходят один и тот же validation/fetch-manifest path;
+- arbitrary remote, SHA mismatch, duplicate result ref и missing base ancestry отклоняются;
+- same/other/offline worker continuation не требует старой LLM session;
+- старый Run после changes requested не может Complete;
+- multi-input Task без integration commit не может быть claimed;
+- rework не увеличивает failure budget.
+
+**Spec:** GIT-001–010, REWORK-001–005, ACC-024–028.
+
 ### IMP-204 — Атомарный claim, scheduling, takeover и fencing
 
-**Зависимости:** IMP-202, IMP-203, IMP-105.
+**Зависимости:** IMP-202, IMP-203, IMP-105, IMP-208.
 
 **Scope:** claim service, task-row transaction protocol, real PostgreSQL concurrency tests.
 
@@ -468,10 +503,12 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 
 - explicit claim и `claim_next`;
 - `FOR UPDATE SKIP LOCKED`, filters `available_at`, dependencies/capabilities/policy;
+- enforcement `any/prefer_original/original_only` по DB time с `assignment_restricted` для explicit claim и skip для generic claim;
 - no substitution для explicit Task;
 - expired-run takeover, `failed_attempts` и terminal budget behavior;
 - fencing sequence и immutable Run snapshot;
 - workspace/resource acquisition;
+- обязательный `PrepareRunHandoff` из IMP-208 для Git Tasks, включая unique result ref и continuation/dependency inputs;
 - request-key claim response replay;
 - сохранение response/event/Run/Task в одной транзакции;
 - обязательный вызов Dependency Propagation service из IMP-202 при terminal `failed` после expired takeover, с recursive dependent events в той же transaction.
@@ -484,7 +521,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 - retry claim не захватывает другую Task;
 - reaper не нужен для recovery.
 
-**Spec:** CLAIM-001–010, LEASE-001/004–006, §9.3, ACC-003–005/017/018.
+**Spec:** CLAIM-001–011, LEASE-001/004–006, §9.3, ACC-003–005/017/018/025.
 
 ### IMP-205 — Общий Run ownership protocol, heartbeat, progress и event list
 
@@ -515,7 +552,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 
 ### IMP-206 — Complete/fail/block/release и failure budget
 
-**Зависимости:** IMP-205, IMP-203.
+**Зависимости:** IMP-205, IMP-203, IMP-208.
 
 **Scope:** terminal Run commands, result model, retry/backoff, lock release.
 
@@ -528,6 +565,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 - failed_attempts/max_attempts behavior;
 - locks/events/idempotency в той же транзакции;
 - transaction-scoped artifact validator из IMP-106: Complete отклоняет unfinalized, чужие и other-Run references;
+- `ValidateGitResult` из IMP-208 для Git Tasks: allowed profile, unique result ref, full base/head SHA и continuation linkage;
 - Dependency Propagation service из IMP-202 вызывается при `complete → done`; при permanent/budget `failed` рекурсивно блокирует потомков в той же transaction;
 - replay complete после `done/review` до active check.
 
@@ -545,14 +583,15 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 
 ### IMP-207 — Cancel, review, resolve и administrative requeue
 
-**Зависимости:** IMP-206, IMP-202.
+**Зависимости:** IMP-206, IMP-202, IMP-208.
 
 **Scope:** Task command services, dependency propagation и recovery tests.
 
 **Реализовать:**
 
 - transactional cancel Task/Run;
-- approve и changes requested с `run_id + task_revision`;
+- approve и changes requested с `run_id + task_revision + head_commit` для Git results;
+- immutable Review/findings и `BuildContinuation` из IMP-208 при changes requested: Task ready, original assignment preference/timeout и следующий Run через claim;
 - changes requested только в `ready`;
 - blocked resolve с operator decision и pending/ready result;
 - admin requeue failed/cancelled/blocked, optional `additional_attempts`;
@@ -563,7 +602,8 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 **Критерии:**
 
 - cancel/complete и cancel/review races сериализованы;
-- старый/чужой Run не может быть approved;
+- старый/чужой Run или несовпадающий head SHA не может быть approved;
+- changes requested сохраняет findings и создаёт continuation только через следующий claim;
 - проходит running → blocked → resolve → claim → done;
 - dependency recovery проходит blocked → pending → ready;
 - requeue не сбрасывает Run history или failure budget.
@@ -584,6 +624,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 - Run ownership/fencing на finalize;
 - temporary-content cleanup и active-run retention;
 - internal API для REST multipart и MCP base64;
+- immutable Git bundle artifacts с format/base/head metadata; сервер не исполняет и не распаковывает content;
 - download authorization hooks.
 
 **Критерии:**
@@ -853,7 +894,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 - image не содержит secrets;
 - production VPS rollout отдельно запрашивается и не выполняется как side effect задачи.
 
-**Spec:** §26, ACC-013/021.
+**Spec:** §27, ACC-013/021.
 
 ### IMP-602 — Backup/restore PostgreSQL и artifact volume
 
@@ -876,7 +917,7 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 - artifact content samples совпадают по SHA-256;
 - backup не содержит raw bearer tokens, кроме невозможных к восстановлению hashes.
 
-**Spec:** ART-005, §26, ACC-015.
+**Spec:** ART-005, §27, ACC-015.
 
 ---
 
@@ -964,23 +1005,48 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 
 **Критерии:** ACC-001 для всех профилей на clean bootstrap, ACC-013/015/021, SEC acceptance.
 
+### IMP-707 — Multi-host Git handoff и rework acceptance
+
+**Зависимости:** IMP-601, IMP-208, IMP-301, IMP-702–704.
+
+**Scope:** `tests/git-handoff`, isolated test-repository fixtures, compatibility evidence; дефекты продукта возвращаются владельцам соответствующих IMP-задач, а не исправляются скрытно в acceptance task.
+
+**Реализовать:**
+
+- GitHub и SourceCraft test remotes с отдельными least-privilege credentials для simulated remote worker и локального reviewer;
+- remote worker push unique result ref → TaskMesh Complete → reviewer fetch своими read credentials → SHA/base ancestry/worktree checks;
+- changes requested с findings → доработка исходным worker → новый Run/result ref → approve нового SHA;
+- preference timeout с другим worker после исчезновения исходного и отдельный `original_only` rejection;
+- один dependency input через stacking и multi-input rejection до явного checked integration commit;
+- Git bundle fallback без push access, включая SHA-256/fetch/base/head verification и large bundle через HTTP;
+- negative cases: arbitrary remote, duplicate ref, SHA mismatch, missing ancestry, uncommitted-only result и ref mutation после review.
+
+**Критерии:**
+
+- ACC-024–028 полностью зелёные на обоих Git hosts без skip;
+- нет прямого подключения reviewer к machine worker или передачи его credentials;
+- test refs ограничены выделенными test repositories, production/main не затрагиваются;
+- report содержит exact versions и evidence без tokens/SSH keys.
+
+**Spec:** §26, ACC-024–028.
+
 ### IMP-706 — Финальная трассировка ACC и MVP release gate
 
-**Зависимости:** IMP-701–705.
+**Зависимости:** IMP-701–705, IMP-707.
 
 **Scope:** `docs/ACCEPTANCE.md`, test evidence index, release checklist.
 
 **Реализовать:**
 
-- таблицу всех ACC-001–023 → автоматический/ручной test и evidence;
+- таблицу всех ACC-001–028 → автоматический/ручной test и evidence;
 - подтверждение отсутствия hidden harness-specific dependencies;
-- полный `go test`, race, real PostgreSQL, REST/MCP compatibility и restore;
+- полный `go test`, race, real PostgreSQL, REST/MCP compatibility, multi-host Git handoff/rework и restore;
 - список сознательно отложенных post-MVP features;
 - известные limitations без незадекларированных skip.
 
 **Критерии:**
 
-- все 23 ACC имеют зелёное evidence;
+- все 28 ACC имеют зелёное evidence;
 - release не считается готовым при отсутствующем compatibility или restore test;
 - production deploy и remote publishing не выполняются автоматически.
 
@@ -1009,6 +1075,11 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 | ACC-021 | IMP-104/201/601, IMP-702–705 |
 | ACC-022 | IMP-202, IMP-402/502, IMP-702/703 |
 | ACC-023 | IMP-105 и все command tasks, IMP-701–704 |
+| ACC-024 | IMP-104/106/208, IMP-707 |
+| ACC-025 | IMP-106/204/206/207/208, IMP-701/702, IMP-707 |
+| ACC-026 | IMP-202/204/208, IMP-701/702, IMP-707 |
+| ACC-027 | IMP-208/301/405/504, IMP-707 |
+| ACC-028 | IMP-104/106/206/207/208, IMP-701/702, IMP-707 |
 
 ## 14. Integration gates
 
@@ -1047,9 +1118,9 @@ Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 
 ### Gate E — Release candidate
 
-После IMP-701–706:
+После IMP-701–707:
 
-- все ACC-001–023 покрыты evidence;
+- все ACC-001–028 покрыты evidence;
 - backup/restore выполнен фактически;
 - compatibility report содержит exact client versions;
 - working tree чистый, все задачи влиты, независимый review пройден.

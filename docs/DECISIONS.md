@@ -87,3 +87,19 @@
 **Причина.** Статические binaries упрощают VPS deployment и установку generic MCP client; язык подходит для concurrent network services и позволяет не смешивать несколько runtime.
 
 **Ограничение.** Go concurrency не заменяет PostgreSQL transactions. Ownership, fencing и locks остаются database-enforced. OpenAPI contract проверяется generated bindings и/или contract tests, поскольку Go HTTP API сам по себе не гарантирует синхронизацию схемы.
+
+## D14. Git commits — канонический code handoff
+
+**Решение.** Агенты обмениваются кодом через unique result refs на существующих GitHub/SourceCraft remotes. TaskMesh хранит profile ID, base/head SHA и refs, но не становится Git server и не требует прямого подключения reviewer к worker. Git bundle через artifacts является fallback при отсутствии push access.
+
+**Причина.** Полный SHA даёт воспроизводимость и работает одинаково на разных хостах. Credentials остаются у соответствующих workers/reviewers/integrator.
+
+**Ограничение.** Git handoff не устраняет semantic conflicts. Несколько inputs требуют явного integration commit; approve не означает автоматический merge.
+
+## D15. Доработка создаёт новый Run
+
+**Решение.** `changes_requested` создаёт immutable review с findings и возвращает Task в `ready`. Следующий Run получает `continuation_of`, прежний head как base, новый fence и новую result ref. Поддерживаются `prefer_original`, `original_only` и `any`.
+
+**Причина.** Результат и замечания остаются привязанными к конкретному SHA, а доработку может продолжить другой harness без восстановления прежней LLM-сессии.
+
+**Ограничение.** Universal MCP не гарантирует push-уведомление. Исходный или новый worker узнаёт о доработке через claim/polling; preference timeout для `prefer_original` должен быть явно ограничен.

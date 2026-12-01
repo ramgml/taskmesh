@@ -220,7 +220,12 @@ Runner MAY запускать headless harness и получать `managed`-з�
 | `available_at` | Не раньше какого времени задача доступна |
 | `current_run_id` | Текущий активный run, если существует |
 | `fencing_seq` | Последний выданный fencing token |
-| `context` | Repo URL, base revision и другие структурированные данные |
+| `context` | Дополнительные структурированные данные |
+| `git_profile_id` | Необязательная ссылка на зарегистрированный Git remote profile |
+| `base_commit` | Полный исходный commit SHA для Git-задачи |
+| `assignment_policy` | `any`, `prefer_original` или `original_only` |
+| `preferred_agent_id` | Предпочитаемый исполнитель доработки |
+| `preferred_until` | Срок exclusive preference перед fallback для `prefer_original` |
 | `created_by` | Agent или operator, создавший задачу |
 | `created_at`, `updated_at` | Server timestamps |
 
@@ -274,6 +279,9 @@ Operator `requeue` MAY увеличить `max_attempts` на явно пере�
 | `status` | Состояние попытки |
 | `lease_expires_at` | Время возможности takeover |
 | `workspace` | Заявленный workspace binding |
+| `continuation_of` | Предыдущий Run при доработке |
+| `review_id` | Review, вызвавший доработку |
+| `git_handoff` | Snapshot Git profile, base/head SHA и unique result ref |
 | `verification_level` | `self_reported` или `runner_attested` |
 | `result` | Summary, checks и structured outcome |
 | `error` | Классифицированная ошибка |
@@ -431,6 +439,10 @@ Claim MUST принимать request key. Повтор с тем же agent, ke
 ### CLAIM-010. Диагностика managed-only очереди
 
 `managed_execution_required` гарантирован при явном claim конкретной Task. Generic `claim_next`, не нашедший доступной задачи, сохраняет обычный no-claim response; причины видны через `task_get/list`, включая `execution_policy`.
+
+### CLAIM-011. Assignment preference
+
+Claim проверяет `assignment_policy` по DB time. `original_only` и неистёкший `prefer_original` запрещают другому agent claim с `assignment_restricted`; generic `claim_next` пропускает такую Task. После `preferred_until` `prefer_original` не ограничивает других agents.
 
 ## 14. Lease, heartbeat и fencing
 
@@ -591,7 +603,7 @@ Complete принимает как минимум:
 - `summary`;
 - список checks;
 - artifacts references;
-- optional Git branch/commit/base revision;
+- для Git-задачи — manifest с profile ID, base/head commit и unique result ref из §26;
 - idempotency key.
 
 ### RESULT-002
@@ -612,7 +624,7 @@ Workspace, commit и artifacts SHOULD сохраняться до окончан
 
 ### RESULT-006
 
-Review доступен через REST и MCP identity со scope `review`. Review использует request key, `expected_revision` и task-row transaction; повтор request возвращает сохранённый ответ.
+Review доступен через REST и MCP identity со scope `review`. Review использует request key, `expected_revision`, `run_id`, `task_revision` и `head_commit` для Git-результата, а также task-row transaction; повтор request возвращает сохранённый ответ. `changes_requested` дополнительно принимает findings и assignment policy из §26.
 
 ## 19. Идемпотентность и повторное выполнение
 
@@ -695,6 +707,13 @@ forbidden
 project_forbidden
 capability_mismatch
 managed_execution_required
+assignment_restricted
+integration_commit_required
+git_remote_forbidden
+git_result_required
+git_ref_conflict
+git_head_mismatch
+git_base_not_ancestor
 dependencies_unsatisfied
 dependency_cycle
 workspace_required
@@ -774,10 +793,14 @@ MCP instructions описывают безопасный lifecycle, но не з
 Минимальные сущности:
 
 - `projects`;
+- `project_git_profiles`;
 - `agents`;
 - `tasks`;
 - `task_dependencies`;
 - `task_runs`;
+- `run_git_results`;
+- `task_reviews`;
+- `review_findings`;
 - `workspace_locks`;
 - `resource_locks`;
 - `task_events`;
@@ -787,6 +810,9 @@ MCP instructions описывают безопасный lifecycle, но не з
 ### Обязательные ограничения и индексы
 
 - partial unique index для одного active Run на Task;
+- уникальность `run_git_results.run_id` и `(git_profile_id, result_ref)`;
+- immutable review/findings links к `run_id + task_revision + head_commit`;
+- индекс assignment по `preferred_agent_id/preferred_until/status`;
 - transactional serialization по `host_id + workspace_id` и constraints для read/write compatibility;
 - уникальность активного exclusive resource lock;
 - индексы очереди по status/available_at/priority/created_at;
@@ -828,7 +854,7 @@ Secrets не попадают в Task, Run, events, artifacts или diagnostics
 
 ### SEC-006
 
-Task instructions и внешний контент считаются untrusted input. TaskMesh не предоставляет production credentials универсальным клиентам.
+Task instructions, внешний контент и fetched code считаются untrusted input. TaskMesh не предоставляет production или Git credentials универсальным клиентам; workers/reviewers используют заранее настроенные собственные credentials. Remote URLs разрешены только через project Git profiles.
 
 ### SEC-007
 
@@ -891,7 +917,165 @@ Retention и garbage collection не должны удалять данные а
 
 В MVP artifacts находятся в persistent VPS volume; S3 MAY быть добавлен позже через storage interface.
 
-## 26. Deployment и эксплуатация
+## 26. Git handoff и возврат на доработку
+
+### 26.1. Принцип обмена
+
+Код между локальными и удалёнными агентами передаётся через **immutable Git commits**. TaskMesh хранит только remote profile references, refs и commit metadata; он не использует общий mutable checkout и не требует прямого сетевого подключения reviewer к worker.
+
+Основной транспорт — существующий GitHub/SourceCraft/другой стандартный Git remote. Git bundle через TaskMesh artifacts является fallback.
+
+### GIT-001. Project remote profile
+
+Git-capable Project имеет один или несколько заранее зарегистрированных profiles:
+
+| Поле | Назначение |
+|---|---|
+| `id` | Стабильный profile ID |
+| `source_remote` | Исходный репозиторий |
+| `result_remote` | Репозиторий для результатов; MAY совпадать с source |
+| `target_branch` | Целевая ветка |
+| `result_ref_prefix` | Разрешённый prefix, по умолчанию `refs/heads/taskmesh/` |
+| `allowed_hosts` | Явный host allowlist |
+
+Profiles настраивает operator. Git credentials и host secrets не хранятся в Task, Run или profile payload.
+
+### GIT-002. Уникальный результат Run
+
+Claim Git-задачи выделяет уникальный `result_ref`, включающий как минимум `task_id` и `run_id`, и snapshot `base_commit`.
+
+Worker публикует только выданную result ref. Retry и каждая доработка получают новую ref; перезапись результата другого Run запрещена policy и проверяется по returned `head_commit`.
+
+### GIT-003. Remote integrity и allowlist
+
+Complete Git-результата содержит:
+
+```json
+{
+  "kind": "git",
+  "git_profile_id": "project-a-github",
+  "base_commit": "0123456789abcdef...",
+  "head_commit": "abcdef0123456789...",
+  "result_ref": "refs/heads/taskmesh/TASK-123/RUN-456",
+  "target_branch": "main"
+}
+```
+
+TaskMesh проверяет полные SHA, соответствие profile/ref/base snapshot и uniqueness результата. Worker не может подменить remote на произвольный URL вне project allowlist.
+
+TaskMesh не заявляет fetchability или содержимое commit как независимо проверенные, если сам не выполнял fetch. Такой результат остаётся `self_reported` до reviewer/CI.
+
+### GIT-004. Reviewer fetch
+
+Reviewer использует собственные read credentials и выполняет fetch явной `result_ref`, а не подключается к машине worker. После fetch он MUST:
+
+- сравнить fetched HEAD с `head_commit`;
+- проверить `base_commit` как ancestor результата;
+- создать отдельный review worktree от `head_commit`;
+- не использовать имя ветки без SHA verification;
+- не менять основной checkout.
+
+GitHub и SourceCraft используют одинаковый Git handoff. Provider-specific code нужен только для необязательного PR/MR integration и не входит в fetch protocol.
+
+### GIT-005. Credentials и publication
+
+Worker, reviewer и integrator используют разные credentials с минимально необходимыми rights. Ревьювер не получает credentials worker. TaskMesh не выдаёт production/Git credentials универсальным клиентам.
+
+Прямой push в target branch запрещён. Approve не выполняет merge. После approve integrator публикует PR/MR или выполняет integration по project policy.
+
+### GIT-006. Retention и подмена ref
+
+Result refs сохраняются до окончания review/integration и согласно retention. Если remote ref после review указывает на другой SHA, прежний approve не переносится на новый SHA; требуется новый Run/review. Integrator и reviewer SHOULD сохранять fetched commit локально до завершения операции.
+
+### GIT-007. Одна кодовая зависимость
+
+Если Task B имеет ровно один Git input от `done` Task A, B MAY использовать `A.head_commit` как `base_commit`. Run B содержит `input_results` с Task/Run/head SHA источника и работает поверх результата A даже до merge A в target branch.
+
+### GIT-008. Несколько кодовых зависимостей
+
+Если у Task несколько независимых Git inputs, TaskMesh MUST NOT автоматически выбирать порядок merge. Требуется явный integration commit от integrator или отдельной integration-задачи.
+
+Integration commit MUST содержать все input head commits и заявленный target base как ancestors, быть опубликованным и пройти integration checks. Только его SHA становится `base_commit` зависимой Task.
+
+### GIT-009. Нет общего remote
+
+Если worker не имеет push access или общий Git remote недоступен, он MAY создать Git bundle и передать его как immutable TaskMesh artifact с `format=git-bundle`, `base_commit`, `head_commit` и SHA-256.
+
+Reviewer скачивает bundle, делает fetch из него и применяет те же SHA/ancestor checks. Patch MAY быть дополнительным review artifact, но не заменяет canonical Git handoff. Large bundles требуют `HTTP` artifact profile; MCP small-artifact limit не обходится.
+
+### GIT-010. Только committed results
+
+Uncommitted workspace changes не являются завершённым Git handoff. Source code не помещается в PostgreSQL events/logs. Reviewer и integrator обращаются к commits, а не к mutable workspace worker.
+
+### 26.2. Review record
+
+`changes_requested` создаёт immutable Review record:
+
+| Поле | Назначение |
+|---|---|
+| `id` | Review ID |
+| `task_id`, `run_id` | Проверенный результат |
+| `task_revision` | Проверенные требования |
+| `head_commit` | Проверенный Git result |
+| `reviewer_id` | Reviewer identity |
+| `decision` | `approved` или `changes_requested` |
+| `summary` | Итог review |
+| `findings` | Список структурированных замечаний |
+| `created_at` | Server timestamp |
+
+Finding содержит stable `id`, severity, optional path/line, body и required flag. Review использует request key и task-row transaction.
+
+### REWORK-001. Переход при changes requested
+
+После `changes_requested`:
+
+- проверенный Run остаётся `succeeded`, но результат не approved;
+- Task переходит из `review` в `ready`;
+- active Run отсутствует;
+- старый fencing token не позволяет сдать новый результат;
+- прежний Git ref и Review record сохраняются;
+- review rework не увеличивает `failed_attempts`.
+
+### REWORK-002. Новый Run и continuation
+
+Доработка создаёт новый Run только через обычный claim. Новый Run содержит:
+
+- `continuation_of = предыдущий run_id`;
+- `review_id = changes-requested review`;
+- `base_commit = предыдущий head_commit`;
+- новый fencing token;
+- новый уникальный result ref.
+
+Требования остаются той же revision, если reviewer только нашёл ошибки. Изменение acceptance criteria выполняется отдельным revisioned PATCH до claim.
+
+### REWORK-003. Assignment policy
+
+После review Task сохраняет исходного исполнителя и одну из policies. При создании Task default — `any`; после `changes_requested` default — `prefer_original`:
+
+- `prefer_original` — исходный agent имеет exclusive preference до обязательного конечного `preferred_until`, затем Task доступен другим совместимым agents;
+- `original_only` — только исходный agent;
+- `any` — любой совместимый agent.
+
+Preference относится к agent identity, а не к старому process или LLM session. Отсутствие push notification не мешает работе: universal agent использует `task_claim/task_claim_next/task_get`, managed runner получает доработку при следующем polling.
+
+### REWORK-004. Другой или offline worker
+
+При `prefer_original` после timeout другой worker получает прежний результат через тот же Git remote/bundle. Resume прежней LLM session не требуется и не влияет на корректность.
+
+При `original_only` Task остаётся готовой к claim исходным agent и явно отображается в scheduling diagnostics как ожидающая его.
+
+### REWORK-005. Повторный review
+
+Worker возвращает новый `head_commit` и MAY связать summary с resolved finding IDs. Reviewer независимо проверяет:
+
+- новый head является потомком прежнего reviewed head;
+- замечания исправлены;
+- полный diff против актуального target;
+- checks выполнены на новом SHA.
+
+Только reviewer закрывает findings. Старый Run не может отправить complete после возврата Task на доработку.
+
+## 27. Deployment и эксплуатация
 
 Baseline deployment:
 
@@ -908,7 +1092,7 @@ Baseline deployment:
 
 API service SHOULD быть stateless, чтобы допустить реплики в будущем. Миграции БД выполняются отдельным контролируемым шагом.
 
-## 27. Технологический baseline
+## 28. Технологический baseline
 
 Для первой реализации фиксируется:
 
@@ -927,7 +1111,7 @@ Go concurrency MUST NOT использоваться как замена Postgre
 
 Точные library versions, HTTP/OpenAPI code generation approach и MCP SDK setup выбираются по актуальной документации на момент реализации и не меняют предметный протокол.
 
-## 28. MVP scope
+## 29. MVP scope
 
 ### Входит
 
@@ -941,9 +1125,11 @@ Go concurrency MUST NOT использоваться как замена Postgre
 8. REST/OpenAPI.
 9. Remote MCP и универсальный `taskmesh-mcp` stdio client с полным task lifecycle.
 10. Events и checksummed immutable artifacts.
-11. Docker Compose deployment.
-12. Concurrency, compatibility, recovery и clean-bootstrap tests.
-13. Согласованный backup/restore PostgreSQL и artifact volume.
+11. Git remote profiles, unique result refs, reviewer handoff, dependency integration и structured review rework.
+12. Git bundle fallback через artifacts.
+13. Docker Compose deployment.
+14. Concurrency, compatibility, Git handoff/rework, recovery и clean-bootstrap tests.
+15. Согласованный backup/restore PostgreSQL и artifact volume.
 
 ### Не входит
 
@@ -958,7 +1144,7 @@ Go concurrency MUST NOT использоваться как замена Postgre
 
 `execution_policy=managed` резервируется в модели, но до появления runner такие задачи не могут быть claimed. Явный claim по `task_id` возвращает `managed_execution_required`; generic `claim_next` возвращает обычный no-claim result, а scheduling diagnostics доступны через `task_get/list`.
 
-## 29. Критерии приёмки MVP
+## 30. Критерии приёмки MVP
 
 ### ACC-001. Матрица подключения без разработки
 
@@ -1067,7 +1253,34 @@ REST multipart и MCP base64 small-artifact paths сохраняют content, п
 
 Отдельно проверяется progress event ID: retry не создаёт дубликат, а event replay после takeover не воскрешает старый Run. MCP `event_list` возвращает тот же cursor sequence, что и REST.
 
-## 30. Последующие этапы
+### ACC-024. GitHub/SourceCraft remote handoff
+
+На тестовых репозиториях обоих хостов удалённый worker публикует уникальную result ref, а локальный reviewer забирает её своими read credentials без подключения к машине worker. Проверяются fetched `head_commit`, `base_commit` ancestry и отдельный review worktree. TaskMesh не требует собственных Git credentials для self-reported handoff.
+
+### ACC-025. Возврат на доработку
+
+Проверяются `changes_requested → ready → новый Run → новый result ref → approve`:
+
+- тот же worker получает findings и continuation;
+- при `prefer_original` после timeout другой worker скачивает прежний commit и продолжает без старой LLM session;
+- при `original_only` посторонний claim отклоняется;
+- новый head является потомком reviewed head;
+- старый Run не может отправить complete после changes requested;
+- review rework не расходует failure budget.
+
+### ACC-026. Code dependency integration
+
+Один `done` Git input передаёт свой head как базу зависимой Task. При нескольких inputs claim без явного integration commit отклоняется; integration commit содержит все input heads/target base и проходит checks. Автоматический merge не выполняется.
+
+### ACC-027. Git bundle fallback
+
+Worker без push access передаёт bundle через artifact storage. Reviewer скачивает content, проверяет SHA-256, делает fetch и получает заявленные base/head. Large bundle использует HTTP profile; patch не принимается как единственный canonical handoff.
+
+### ACC-028. Git integrity и remote allowlist
+
+Произвольный remote вне project profile отклоняется. SHA mismatch, отсутствие base ancestry, duplicate result ref и handoff uncommitted changes отклоняются. Изменение ref после review требует нового review нового SHA; result refs доступны до окончания retention/review.
+
+## 31. Последующие этапы
 
 1. Generic `agentctl` как удобный OpenAPI client.
 2. Managed runner и reference headless execution.

@@ -19,6 +19,8 @@ TaskMesh — harness-neutral сервер задач для параллельн
 - идемпотентные create, claim и state-transition команды;
 - зависимости между задачами;
 - advisory workspace и resource locks;
+- Git handoff через GitHub/SourceCraft result refs, SHA verification и Git bundle fallback;
+- структурированный возврат на доработку с новым Run и continuation прежнего commit;
 - поддержка интерактивных desktop/CLI-сессий без обязательной обёртки;
 - необязательный managed mode для автономного и строго изолированного выполнения;
 - без web UI и без привязки к конкретному harness.
@@ -31,7 +33,7 @@ TaskMesh — harness-neutral сервер задач для параллельн
 
 - [Полная спецификация](docs/SPEC.md) — нормативный источник истины;
 - [Архитектурные решения](docs/DECISIONS.md) — выбранные варианты и их компромиссы;
-- [План реализации](docs/IMPLEMENTATION_PLAN.md) — 37 атомарных задач, зависимости и acceptance gates;
+- [План реализации](docs/IMPLEMENTATION_PLAN.md) — 39 атомарных задач, зависимости и acceptance gates;
 - [AGENTS.md](AGENTS.md) — правила для дальнейшей разработки.
 
 ## Технологический baseline
