@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -80,24 +81,29 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 	writer := bufio.NewWriter(opts.out)
 	defer func() { _ = writer.Flush() }()
 
+	// The output is written by the request loop and by the readers of the
+	// open event streams, so the writes are serialized.
+	var writeMutex sync.Mutex
+	write := func(message []byte) error {
+		writeMutex.Lock()
+		defer writeMutex.Unlock()
+		if _, err := writer.Write(append(message, '\n')); err != nil {
+			return fmt.Errorf("taskmesh-mcp: write answer: %w", err)
+		}
+		return writer.Flush()
+	}
+
 	session := ""
 	for {
 		line, err := reader.ReadString('\n')
 		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			body, sessionID, err := forward(ctx, client, opts, session, []byte(trimmed))
+			debugf("client -> %s", trimmed)
+			sessionID, err := forward(ctx, client, opts, session, []byte(trimmed), write)
 			if err != nil {
 				return err
 			}
 			if sessionID != "" {
 				session = sessionID
-			}
-			for _, message := range body {
-				if _, err := writer.Write(append(message, '\n')); err != nil {
-					return fmt.Errorf("taskmesh-mcp: write answer: %w", err)
-				}
-			}
-			if err := writer.Flush(); err != nil {
-				return fmt.Errorf("taskmesh-mcp: flush answer: %w", err)
 			}
 		}
 		if err != nil {
@@ -112,14 +118,17 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 	}
 }
 
-// forward sends a message to the server and returns the answers.
+// forward sends a message to the server and writes the answers.
+//
+// The answers are written as soon as they arrive: the server may answer with
+// an open event stream, and waiting for its end would hang the client.
 func forward(ctx context.Context, client *http.Client, opts proxyOptions,
-	session string, message []byte) ([][]byte, string, error) {
+	session string, message []byte, out func([]byte) error) (string, error) {
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, opts.endpoint,
 		bytes.NewReader(message))
 	if err != nil {
-		return nil, session, fmt.Errorf("taskmesh-mcp: build request: %w", err)
+		return session, fmt.Errorf("taskmesh-mcp: build request: %w", err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json, text/event-stream")
@@ -132,9 +141,8 @@ func forward(ctx context.Context, client *http.Client, opts proxyOptions,
 
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, session, fmt.Errorf("taskmesh-mcp: send message: %w", err)
+		return session, fmt.Errorf("taskmesh-mcp: send message: %w", err)
 	}
-	defer func() { _ = response.Body.Close() }()
 
 	sessionID := response.Header.Get("Mcp-Session-Id")
 	if sessionID == "" {
@@ -143,47 +151,75 @@ func forward(ctx context.Context, client *http.Client, opts proxyOptions,
 
 	contentType := response.Header.Get("Content-Type")
 	if strings.Contains(contentType, "text/event-stream") {
-		messages, err := readEventStream(response.Body)
-		return messages, sessionID, err
+		// The server answers with an open event stream. The messages are
+		// copied in the background, so the request loop stays free for the
+		// next message of the harness. The body belongs to the reader now:
+		// closing it here would cut the stream off.
+		go func(body io.ReadCloser) {
+			defer func() { _ = body.Close() }()
+			if err := forwardEventStream(body, out); err != nil {
+				fmt.Fprintf(os.Stderr, "taskmesh-mcp: %v\n", err)
+			}
+		}(response.Body)
+		return sessionID, nil
 	}
+	defer func() { _ = response.Body.Close() }()
 
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
-		return nil, sessionID, fmt.Errorf("taskmesh-mcp: read answer: %w", err)
+		return sessionID, fmt.Errorf("taskmesh-mcp: read answer: %w", err)
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
-		return nil, sessionID, nil
+		return sessionID, nil
 	}
-	return [][]byte{bytes.TrimSpace(body)}, sessionID, nil
+	if err := out(bytes.TrimSpace(body)); err != nil {
+		return sessionID, err
+	}
+	return sessionID, nil
 }
 
-// readEventStream extracts the JSON-RPC messages of a server sent event
-// stream.
-func readEventStream(body io.Reader) ([][]byte, error) {
-	messages := make([][]byte, 0)
+// forwardEventStream copies the JSON-RPC messages of a server sent event
+// stream to the output.
+//
+// The messages are written as soon as they arrive and the stream is closed
+// with a cancel, so an open stream never blocks the harness.
+func forwardEventStream(body io.Reader, out func([]byte) error) error {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 
 	var data []string
+	write := func() error {
+		if len(data) == 0 {
+			return nil
+		}
+		message := []byte(strings.Join(data, "\n"))
+		data = nil
+		return out(message)
+	}
+
 	for scanner.Scan() {
 		line := scanner.Text()
 		switch {
 		case strings.HasPrefix(line, "data:"):
 			data = append(data, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 		case line == "":
-			if len(data) > 0 {
-				messages = append(messages, []byte(strings.Join(data, "\n")))
-				data = nil
+			if err := write(); err != nil {
+				return err
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return messages, fmt.Errorf("taskmesh-mcp: read event stream: %w", err)
+		return fmt.Errorf("taskmesh-mcp: read event stream: %w", err)
 	}
-	if len(data) > 0 {
-		messages = append(messages, []byte(strings.Join(data, "\n")))
+	return write()
+}
+
+// debugf writes a diagnostic message when the debug mode is on.
+func debugf(format string, args ...any) {
+	if os.Getenv("TASKMESH_MCP_DEBUG") == "" {
+		return
 	}
-	return messages, nil
+	fmt.Fprintf(os.Stderr, "taskmesh-mcp: "+format+"\n", args...)
 }
 
 // ensure the json import stays used by the message validation.
