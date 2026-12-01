@@ -1,0 +1,610 @@
+package runs
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/taskmesh/taskmesh/internal/auth"
+	"github.com/taskmesh/taskmesh/internal/domain"
+	"github.com/taskmesh/taskmesh/internal/store/postgres"
+	"github.com/taskmesh/taskmesh/internal/store/postgres/eventstore"
+)
+
+// Backoff parameters of a retryable failure.
+const (
+	// BaseBackoff is the delay before the first retry.
+	BaseBackoff = 5 * time.Second
+	// MaxBackoff bounds the delay before a retry.
+	MaxBackoff = 5 * time.Minute
+	// BackoffJitter is the maximum share of the delay that the jitter adds.
+	BackoffJitter = 0.5
+)
+
+// CompleteRequest describes the completion of a run.
+type CompleteRequest struct {
+	// RunID is the completed run.
+	RunID domain.RunID
+	// FencingToken is the token of the run.
+	FencingToken domain.FencingToken
+	// Result is the reported outcome.
+	Result domain.RunResult
+	// RequestKey makes the command idempotent.
+	RequestKey domain.RequestKey
+}
+
+// TerminalResult is the outcome of a terminal command.
+type TerminalResult struct {
+	// Run is the terminal run.
+	Run domain.Run
+	// Task is the task after the transition.
+	Task domain.Task
+	// Status is the new status of the task.
+	Status domain.TaskStatus
+}
+
+// Complete finishes a run with a result.
+//
+// The command validates the artifacts and the Git result of the run, writes
+// the result, releases the locks of the run and moves the task to done or to
+// review. Everything happens in one transaction (SPEC §19 RESULT-001).
+func (s *Service) Complete(ctx context.Context, principal *auth.Principal,
+	req CompleteRequest) (TerminalResult, error) {
+
+	if err := principal.RequireScope(domain.ScopeTasksExecute); err != nil {
+		return TerminalResult{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return TerminalResult{}, fmt.Errorf("runs: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if req.RequestKey != "" {
+		fingerprint, err := domain.NewRequestFingerprint(postgres.OpTaskComplete,
+			"POST /v1/runs/{id}/complete",
+			domain.FingerprintTarget{RunID: req.RunID}, req)
+		if err != nil {
+			return TerminalResult{}, err
+		}
+		record, err := s.idem.Reserve(ctx, tx, principal.AgentID,
+			postgres.OpTaskComplete, req.RequestKey, fingerprint,
+			domain.FingerprintTarget{RunID: req.RunID})
+		if err != nil {
+			return TerminalResult{}, err
+		}
+		if record != nil {
+			if !record.Completed {
+				return TerminalResult{}, domain.NewError(domain.CodeIdempotencyConflict,
+					"request key %q is already in progress", req.RequestKey)
+			}
+			var replayed TerminalResult
+			if err := json.Unmarshal(record.Response, &replayed); err != nil {
+				return TerminalResult{}, fmt.Errorf("runs: decode replayed completion: %w", err)
+			}
+			return replayed, nil
+		}
+	}
+
+	ownership, err := s.lockOwned(ctx, tx, principal, req.RunID, req.FencingToken)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+
+	result := req.Result
+	if result.Outcome == "" {
+		result.Outcome = "success"
+	}
+
+	// The artifacts of the result must belong to this run and be finalized.
+	if err := s.artifacts.Validate(ctx, tx, ownership.Run.ID, result.Artifacts); err != nil {
+		return TerminalResult{}, err
+	}
+
+	// A task with a Git profile must report a Git result.
+	if ownership.Task.GitProfileID != nil {
+		if result.Git == nil {
+			return TerminalResult{}, domain.NewError(domain.CodeGitResultRequired,
+				"the task requires a Git result")
+		}
+		if err := s.git.ValidateGitResult(ctx, tx, ownership.Run, result.Git); err != nil {
+			return TerminalResult{}, err
+		}
+		if err := s.git.SaveResult(ctx, tx, ownership.Run, result.Git); err != nil {
+			return TerminalResult{}, err
+		}
+	}
+
+	run, err := s.runs.SetResult(ctx, tx, ownership.Run.ID,
+		[]domain.RunStatus{domain.RunStatusActive}, domain.RunStatusSucceeded, &result, nil)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+	if err := s.locks.ReleaseRun(ctx, tx, run.ID); err != nil {
+		return TerminalResult{}, err
+	}
+
+	status := domain.TaskStatusDone
+	eventType := eventstore.TypeTaskCompleted
+	if ownership.Task.ReviewPolicy == domain.ReviewPolicyRequired {
+		status = domain.TaskStatusReview
+		eventType = eventstore.TypeTaskReviewed
+	}
+
+	updated := ownership.Task
+	updated.Status = status
+	updated.CurrentRunID = nil
+	updated, err = s.tasks.Update(ctx, tx, updated.ID, ownership.Task.Revision, updated)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+
+	if _, err := s.events.Append(ctx, tx, eventstore.Event{
+		TaskID:  &updated.ID,
+		RunID:   &run.ID,
+		AgentID: &principal.AgentID,
+		Type:    eventType,
+		Data: map[string]any{
+			"outcome":  result.Outcome,
+			"summary":  result.Summary,
+			"revision": updated.Revision,
+			"status":   string(updated.Status),
+		},
+	}); err != nil {
+		return TerminalResult{}, err
+	}
+
+	// A completed task unblocks its dependents.
+	if status == domain.TaskStatusDone {
+		if err := s.propagator.Propagate(ctx, tx, updated.ID, domain.TaskStatusDone); err != nil {
+			return TerminalResult{}, err
+		}
+	}
+
+	outcome := TerminalResult{Run: run, Task: updated, Status: updated.Status}
+
+	if req.RequestKey != "" {
+		if err := s.idem.Complete(ctx, tx, principal.AgentID, postgres.OpTaskComplete,
+			req.RequestKey, 200, outcome); err != nil {
+			return TerminalResult{}, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return TerminalResult{}, fmt.Errorf("runs: commit: %w", err)
+	}
+	return outcome, nil
+}
+
+// FailRequest describes the failure of a run.
+type FailRequest struct {
+	// RunID is the failed run.
+	RunID domain.RunID
+	// FencingToken is the token of the run.
+	FencingToken domain.FencingToken
+	// Error classifies the failure.
+	Error domain.RunError
+	// RequestKey makes the command idempotent.
+	RequestKey domain.RequestKey
+}
+
+// Fail terminates a run with an error.
+//
+// A retryable failure increases the failure budget and makes the task
+// available again with a backoff. A permanent failure or an exhausted
+// budget fails the task and blocks its dependents (SPEC §9.3).
+func (s *Service) Fail(ctx context.Context, principal *auth.Principal,
+	req FailRequest) (TerminalResult, error) {
+
+	if err := principal.RequireScope(domain.ScopeTasksExecute); err != nil {
+		return TerminalResult{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return TerminalResult{}, fmt.Errorf("runs: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if req.RequestKey != "" {
+		fingerprint, err := domain.NewRequestFingerprint(postgres.OpTaskFail,
+			"POST /v1/runs/{id}/fail",
+			domain.FingerprintTarget{RunID: req.RunID}, req)
+		if err != nil {
+			return TerminalResult{}, err
+		}
+		record, err := s.idem.Reserve(ctx, tx, principal.AgentID,
+			postgres.OpTaskFail, req.RequestKey, fingerprint,
+			domain.FingerprintTarget{RunID: req.RunID})
+		if err != nil {
+			return TerminalResult{}, err
+		}
+		if record != nil {
+			if !record.Completed {
+				return TerminalResult{}, domain.NewError(domain.CodeIdempotencyConflict,
+					"request key %q is already in progress", req.RequestKey)
+			}
+			var replayed TerminalResult
+			if err := json.Unmarshal(record.Response, &replayed); err != nil {
+				return TerminalResult{}, fmt.Errorf("runs: decode replayed failure: %w", err)
+			}
+			return replayed, nil
+		}
+	}
+
+	ownership, err := s.lockOwned(ctx, tx, principal, req.RunID, req.FencingToken)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+
+	runError := req.Error
+	run, err := s.runs.SetResult(ctx, tx, ownership.Run.ID,
+		[]domain.RunStatus{domain.RunStatusActive}, domain.RunStatusFailed, nil, &runError)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+	if err := s.locks.ReleaseRun(ctx, tx, run.ID); err != nil {
+		return TerminalResult{}, err
+	}
+
+	updated := ownership.Task
+	updated.FailedAttempts = ownership.Task.FailedAttempts + 1
+
+	status := domain.TaskStatusReady
+	eventType := eventstore.TypeTaskFailed
+	reason := "retryable_failure"
+
+	if !runError.Retryable {
+		status = domain.TaskStatusFailed
+		reason = "permanent_failure"
+	} else if updated.FailedAttempts >= updated.MaxAttempts {
+		status = domain.TaskStatusFailed
+		reason = "attempts_exhausted"
+	}
+
+	updated.Status = status
+	updated.CurrentRunID = nil
+	updated, err = s.tasks.Update(ctx, tx, updated.ID, ownership.Task.Revision, updated)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+
+	// A retryable failure delays the next attempt with an exponential
+	// backoff.
+	if status == domain.TaskStatusReady {
+		delay := backoff(updated.FailedAttempts, run.ID)
+		if err := s.setAvailableAt(ctx, tx, updated.ID, delay); err != nil {
+			return TerminalResult{}, err
+		}
+	}
+
+	if _, err := s.events.Append(ctx, tx, eventstore.Event{
+		TaskID:  &updated.ID,
+		RunID:   &run.ID,
+		AgentID: &principal.AgentID,
+		Type:    eventType,
+		Data: map[string]any{
+			"reason":          reason,
+			"error":           runError.Code,
+			"retryable":       runError.Retryable,
+			"failed_attempts": updated.FailedAttempts,
+			"max_attempts":    updated.MaxAttempts,
+			"revision":        updated.Revision,
+			"status":          string(updated.Status),
+		},
+	}); err != nil {
+		return TerminalResult{}, err
+	}
+
+	if status == domain.TaskStatusFailed {
+		if err := s.propagator.Propagate(ctx, tx, updated.ID, domain.TaskStatusFailed); err != nil {
+			return TerminalResult{}, err
+		}
+	}
+
+	outcome := TerminalResult{Run: run, Task: updated, Status: updated.Status}
+
+	if req.RequestKey != "" {
+		if err := s.idem.Complete(ctx, tx, principal.AgentID, postgres.OpTaskFail,
+			req.RequestKey, 200, outcome); err != nil {
+			return TerminalResult{}, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return TerminalResult{}, fmt.Errorf("runs: commit: %w", err)
+	}
+	return outcome, nil
+}
+
+// BlockRequest describes the blocking of a run.
+type BlockRequest struct {
+	// RunID is the blocked run.
+	RunID domain.RunID
+	// FencingToken is the token of the run.
+	FencingToken domain.FencingToken
+	// Reason explains the block.
+	Reason string
+	// RequestKey makes the command idempotent.
+	RequestKey domain.RequestKey
+}
+
+// Block stops a run and blocks the task.
+//
+// A blocked task waits for an explicit operator decision. The block does not
+// consume the failure budget (SPEC §9.3).
+func (s *Service) Block(ctx context.Context, principal *auth.Principal,
+	req BlockRequest) (TerminalResult, error) {
+
+	if err := principal.RequireScope(domain.ScopeTasksExecute); err != nil {
+		return TerminalResult{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return TerminalResult{}, fmt.Errorf("runs: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if req.RequestKey != "" {
+		fingerprint, err := domain.NewRequestFingerprint(postgres.OpTaskBlock,
+			"POST /v1/runs/{id}/block",
+			domain.FingerprintTarget{RunID: req.RunID}, req)
+		if err != nil {
+			return TerminalResult{}, err
+		}
+		record, err := s.idem.Reserve(ctx, tx, principal.AgentID,
+			postgres.OpTaskBlock, req.RequestKey, fingerprint,
+			domain.FingerprintTarget{RunID: req.RunID})
+		if err != nil {
+			return TerminalResult{}, err
+		}
+		if record != nil {
+			if !record.Completed {
+				return TerminalResult{}, domain.NewError(domain.CodeIdempotencyConflict,
+					"request key %q is already in progress", req.RequestKey)
+			}
+			var replayed TerminalResult
+			if err := json.Unmarshal(record.Response, &replayed); err != nil {
+				return TerminalResult{}, fmt.Errorf("runs: decode replayed block: %w", err)
+			}
+			return replayed, nil
+		}
+	}
+
+	ownership, err := s.lockOwned(ctx, tx, principal, req.RunID, req.FencingToken)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+
+	run, err := s.runs.SetStatus(ctx, tx, ownership.Run.ID,
+		[]domain.RunStatus{domain.RunStatusActive}, domain.RunStatusBlocked, true)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+	if err := s.locks.ReleaseRun(ctx, tx, run.ID); err != nil {
+		return TerminalResult{}, err
+	}
+
+	updated := ownership.Task
+	updated.Status = domain.TaskStatusBlocked
+	updated.CurrentRunID = nil
+	updated, err = s.tasks.Update(ctx, tx, updated.ID, ownership.Task.Revision, updated)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+
+	if _, err := s.events.Append(ctx, tx, eventstore.Event{
+		TaskID:  &updated.ID,
+		RunID:   &run.ID,
+		AgentID: &principal.AgentID,
+		Type:    eventstore.TypeTaskBlocked,
+		Data: map[string]any{
+			"reason":   req.Reason,
+			"revision": updated.Revision,
+			"status":   string(updated.Status),
+		},
+	}); err != nil {
+		return TerminalResult{}, err
+	}
+
+	outcome := TerminalResult{Run: run, Task: updated, Status: updated.Status}
+
+	if req.RequestKey != "" {
+		if err := s.idem.Complete(ctx, tx, principal.AgentID, postgres.OpTaskBlock,
+			req.RequestKey, 200, outcome); err != nil {
+			return TerminalResult{}, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return TerminalResult{}, fmt.Errorf("runs: commit: %w", err)
+	}
+	return outcome, nil
+}
+
+// ReleaseRequest describes the release of a run.
+type ReleaseRequest struct {
+	// RunID is the released run.
+	RunID domain.RunID
+	// FencingToken is the token of the run.
+	FencingToken domain.FencingToken
+	// Reason explains the release.
+	Reason string
+	// RequestKey makes the command idempotent.
+	RequestKey domain.RequestKey
+}
+
+// Release gives a task back to the queue.
+//
+// The release does not consume the failure budget: the attempt is not a
+// failure (SPEC §9.3).
+func (s *Service) Release(ctx context.Context, principal *auth.Principal,
+	req ReleaseRequest) (TerminalResult, error) {
+
+	if err := principal.RequireScope(domain.ScopeTasksExecute); err != nil {
+		return TerminalResult{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return TerminalResult{}, fmt.Errorf("runs: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if req.RequestKey != "" {
+		fingerprint, err := domain.NewRequestFingerprint(postgres.OpTaskRelease,
+			"POST /v1/runs/{id}/release",
+			domain.FingerprintTarget{RunID: req.RunID}, req)
+		if err != nil {
+			return TerminalResult{}, err
+		}
+		record, err := s.idem.Reserve(ctx, tx, principal.AgentID,
+			postgres.OpTaskRelease, req.RequestKey, fingerprint,
+			domain.FingerprintTarget{RunID: req.RunID})
+		if err != nil {
+			return TerminalResult{}, err
+		}
+		if record != nil {
+			if !record.Completed {
+				return TerminalResult{}, domain.NewError(domain.CodeIdempotencyConflict,
+					"request key %q is already in progress", req.RequestKey)
+			}
+			var replayed TerminalResult
+			if err := json.Unmarshal(record.Response, &replayed); err != nil {
+				return TerminalResult{}, fmt.Errorf("runs: decode replayed release: %w", err)
+			}
+			return replayed, nil
+		}
+	}
+
+	ownership, err := s.lockOwned(ctx, tx, principal, req.RunID, req.FencingToken)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+
+	run, err := s.runs.SetStatus(ctx, tx, ownership.Run.ID,
+		[]domain.RunStatus{domain.RunStatusActive}, domain.RunStatusReleased, true)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+	if err := s.locks.ReleaseRun(ctx, tx, run.ID); err != nil {
+		return TerminalResult{}, err
+	}
+
+	// The task returns to the queue, or waits for its dependencies.
+	status := domain.TaskStatusReady
+	satisfied, err := s.dependenciesSatisfied(ctx, tx, ownership.Task.ID)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+	if !satisfied {
+		status = domain.TaskStatusPending
+	}
+
+	updated := ownership.Task
+	updated.Status = status
+	updated.CurrentRunID = nil
+	updated, err = s.tasks.Update(ctx, tx, updated.ID, ownership.Task.Revision, updated)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+
+	if _, err := s.events.Append(ctx, tx, eventstore.Event{
+		TaskID:  &updated.ID,
+		RunID:   &run.ID,
+		AgentID: &principal.AgentID,
+		Type:    eventstore.TypeTaskReleased,
+		Data: map[string]any{
+			"reason":   req.Reason,
+			"revision": updated.Revision,
+			"status":   string(updated.Status),
+		},
+	}); err != nil {
+		return TerminalResult{}, err
+	}
+
+	outcome := TerminalResult{Run: run, Task: updated, Status: updated.Status}
+
+	if req.RequestKey != "" {
+		if err := s.idem.Complete(ctx, tx, principal.AgentID, postgres.OpTaskRelease,
+			req.RequestKey, 200, outcome); err != nil {
+			return TerminalResult{}, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return TerminalResult{}, fmt.Errorf("runs: commit: %w", err)
+	}
+	return outcome, nil
+}
+
+// setAvailableAt delays the next claim of a task.
+func (s *Service) setAvailableAt(ctx context.Context, tx pgx.Tx,
+	taskID domain.TaskID, delay time.Duration) error {
+
+	if _, err := tx.Exec(ctx,
+		`UPDATE tasks SET available_at = now() + make_interval(secs => $2)
+		 WHERE id = $1`, taskID, delay.Seconds()); err != nil {
+		return fmt.Errorf("runs: set availability: %w", err)
+	}
+	return nil
+}
+
+// dependenciesSatisfied reports whether every dependency of the task is done.
+func (s *Service) dependenciesSatisfied(ctx context.Context, tx pgx.Tx,
+	taskID domain.TaskID) (bool, error) {
+
+	rows, err := tx.Query(ctx,
+		`SELECT t.status FROM task_dependencies d
+		 JOIN tasks t ON t.id = d.depends_on_id
+		 WHERE d.task_id = $1`, taskID)
+	if err != nil {
+		return false, fmt.Errorf("runs: read dependencies: %w", err)
+	}
+	defer rows.Close()
+
+	satisfied := true
+	for rows.Next() {
+		var status domain.TaskStatus
+		if err := rows.Scan(&status); err != nil {
+			return false, fmt.Errorf("runs: scan dependency status: %w", err)
+		}
+		if status != domain.TaskStatusDone {
+			satisfied = false
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("runs: iterate dependencies: %w", err)
+	}
+	return satisfied, nil
+}
+
+// backoff computes the delay before the next attempt of a task.
+//
+// The delay grows exponentially and receives a deterministic jitter, so the
+// retries of different runs do not collide.
+func backoff(attempts int, runID domain.RunID) time.Duration {
+	if attempts < 1 {
+		attempts = 1
+	}
+	delay := BaseBackoff
+	for i := 1; i < attempts; i++ {
+		delay *= 2
+		if delay >= MaxBackoff {
+			delay = MaxBackoff
+			break
+		}
+	}
+
+	sum := sha256.Sum256([]byte(runID))
+	value := binary.BigEndian.Uint32(sum[:4])
+	jitter := time.Duration(float64(delay) * BackoffJitter * float64(value) / float64(^uint32(0)))
+	return delay + jitter
+}

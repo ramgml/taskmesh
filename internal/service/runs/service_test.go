@@ -64,6 +64,32 @@ func newFixture(t *testing.T) *fixture {
 	}
 }
 
+// claimRequest builds an explicit claim request.
+func claimRequest(taskID domain.TaskID) claim.Request {
+	return claim.Request{TaskID: &taskID}
+}
+
+// countEvents returns the number of events of a task.
+func (f *fixture) countEvents(t *testing.T, taskID domain.TaskID) int {
+	t.Helper()
+	var count int
+	if err := f.harness.Pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM task_events WHERE task_id = $1`, taskID).Scan(&count); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	return count
+}
+
+// claimTaskFor claims an existing task.
+func (f *fixture) claimTaskFor(t *testing.T, taskID domain.TaskID) claim.Result {
+	t.Helper()
+	result, err := f.claims.Claim(context.Background(), f.principal, claimRequest(taskID))
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	return result
+}
+
 // claimTask creates a task and claims it.
 func (f *fixture) claimTask(t *testing.T) (domain.Task, domain.Run) {
 	t.Helper()

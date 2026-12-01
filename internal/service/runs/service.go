@@ -25,7 +25,11 @@ import (
 
 	"github.com/taskmesh/taskmesh/internal/auth"
 	"github.com/taskmesh/taskmesh/internal/domain"
+	"github.com/taskmesh/taskmesh/internal/service/githandoff"
+	"github.com/taskmesh/taskmesh/internal/service/locks"
+	"github.com/taskmesh/taskmesh/internal/service/tasks"
 	"github.com/taskmesh/taskmesh/internal/store/postgres"
+	"github.com/taskmesh/taskmesh/internal/store/postgres/artifactstore"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/eventstore"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/runstore"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/taskstore"
@@ -33,21 +37,29 @@ import (
 
 // Service is the run service.
 type Service struct {
-	pool   *pgxpool.Pool
-	tasks  *taskstore.Repository
-	runs   *runstore.Repository
-	events *eventstore.Repository
-	idem   *postgres.Store
+	pool       *pgxpool.Pool
+	tasks      *taskstore.Repository
+	runs       *runstore.Repository
+	events     *eventstore.Repository
+	artifacts  *artifactstore.Repository
+	idem       *postgres.Store
+	locks      *locks.Manager
+	git        *githandoff.Service
+	propagator *tasks.Propagator
 }
 
 // NewService creates a run service.
 func NewService(pool *pgxpool.Pool) *Service {
 	return &Service{
-		pool:   pool,
-		tasks:  taskstore.NewRepository(pool),
-		runs:   runstore.NewRepository(pool),
-		events: eventstore.NewRepository(pool),
-		idem:   postgres.NewStore(pool),
+		pool:       pool,
+		tasks:      taskstore.NewRepository(pool),
+		runs:       runstore.NewRepository(pool),
+		events:     eventstore.NewRepository(pool),
+		artifacts:  artifactstore.NewRepository(pool),
+		idem:       postgres.NewStore(pool),
+		locks:      locks.NewManager(pool),
+		git:        githandoff.NewService(pool),
+		propagator: tasks.NewPropagator(pool),
 	}
 }
 
