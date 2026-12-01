@@ -79,7 +79,6 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 	client := &http.Client{Timeout: opts.timeout}
 	reader := bufio.NewReader(opts.in)
 	writer := bufio.NewWriter(opts.out)
-	defer func() { _ = writer.Flush() }()
 
 	// The output is written by the request loop and by the readers of the
 	// open event streams, so the writes are serialized.
@@ -93,12 +92,20 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 		return writer.Flush()
 	}
 
+	// The context of the streams is cancelled when the harness closes the
+	// input, so the background readers finish before the proxy returns.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var readers sync.WaitGroup
+	defer readers.Wait()
+
 	session := ""
 	for {
 		line, err := reader.ReadString('\n')
 		if trimmed := strings.TrimSpace(line); trimmed != "" {
 			debugf("client -> %s", trimmed)
-			sessionID, err := forward(ctx, client, opts, session, []byte(trimmed), write)
+			sessionID, err := forward(ctx, client, opts, session, []byte(trimmed), write, &readers)
 			if err != nil {
 				return err
 			}
@@ -108,11 +115,13 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				cancel()
 				return nil
 			}
 			return fmt.Errorf("taskmesh-mcp: read message: %w", err)
 		}
 		if ctx.Err() != nil {
+			cancel()
 			return nil
 		}
 	}
@@ -123,7 +132,8 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 // The answers are written as soon as they arrive: the server may answer with
 // an open event stream, and waiting for its end would hang the client.
 func forward(ctx context.Context, client *http.Client, opts proxyOptions,
-	session string, message []byte, out func([]byte) error) (string, error) {
+	session string, message []byte, out func([]byte) error,
+	readers *sync.WaitGroup) (string, error) {
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, opts.endpoint,
 		bytes.NewReader(message))
@@ -155,7 +165,9 @@ func forward(ctx context.Context, client *http.Client, opts proxyOptions,
 		// copied in the background, so the request loop stays free for the
 		// next message of the harness. The body belongs to the reader now:
 		// closing it here would cut the stream off.
+		readers.Add(1)
 		go func(body io.ReadCloser) {
+			defer readers.Done()
 			defer func() { _ = body.Close() }()
 			if err := forwardEventStream(body, out); err != nil {
 				fmt.Fprintf(os.Stderr, "taskmesh-mcp: %v\n", err)
