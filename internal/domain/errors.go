@@ -24,6 +24,7 @@ const (
 	CodeGitRefConflict        ErrorCode = "git_ref_conflict"
 	CodeGitHeadMismatch       ErrorCode = "git_head_mismatch"
 	CodeGitBaseNotAncestor    ErrorCode = "git_base_not_ancestor"
+	CodeGitBaseMismatch       ErrorCode = "git_base_mismatch"
 	CodeDependenciesUnsat     ErrorCode = "dependencies_unsatisfied"
 	CodeDependencyCycle       ErrorCode = "dependency_cycle"
 	CodeWorkspaceRequired     ErrorCode = "workspace_required"
@@ -63,6 +64,7 @@ func AllErrorCodes() []ErrorCode {
 		CodeGitRefConflict,
 		CodeGitHeadMismatch,
 		CodeGitBaseNotAncestor,
+		CodeGitBaseMismatch,
 		CodeDependenciesUnsat,
 		CodeDependencyCycle,
 		CodeWorkspaceRequired,
