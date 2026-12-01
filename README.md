@@ -38,6 +38,8 @@ TaskMesh — harness-neutral сервер задач для параллельн
 - [Полная спецификация](docs/SPEC.md) — нормативный источник истины;
 - [Архитектурные решения](docs/DECISIONS.md) — выбранные варианты и их компромиссы;
 - [План реализации](docs/IMPLEMENTATION_PLAN.md) — 39 атомарных задач, зависимости и acceptance gates;
+- [Протокол агента](docs/AGENT_PROTOCOL.md) — harness-neutral инструкции для агентов;
+- [Трассировка acceptance criteria](docs/ACC_TRACEABILITY.md) — соответствие ACC-001…ACC-028 реализации и тестам;
 - [AGENTS.md](AGENTS.md) — правила для дальнейшей разработки.
 
 ## Технологический baseline

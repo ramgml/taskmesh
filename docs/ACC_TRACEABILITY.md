@@ -1,0 +1,52 @@
+# Трассировка acceptance criteria
+
+Документ связывает требования `docs/SPEC.md` §30 с реализацией и тестами
+TaskMesh. Статусы:
+
+- **автоматизировано** — критерий проверяется тестом на реальном PostgreSQL;
+- **частично** — серверная часть проверяется автоматически, внешняя сторона
+  (реальный Git host, stock-клиент, restore на боевом контуре) требует
+  окружения;
+- **внешний контур** — критерий проверяется только вручную или в отдельном
+  окружении с реальными Git hosts и реальными harness.
+
+| ACC | Реализация | Проверка | Статус |
+|---|---|---|---|
+| ACC-001 | `internal/httpapi`, `internal/mcpserver`, `cmd/taskmesh-mcp` | `internal/httpapi/http_test.go`, `internal/mcpserver/server_test.go`, `cmd/taskmesh-mcp/main_test.go` | частично: transport-профили проверены, stock-клиенты OpenCode/Qwen требуют внешнего контура |
+| ACC-002 | `internal/httpapi` | `internal/httpapi/http_test.go` (полный lifecycle) | автоматизировано |
+| ACC-003 | `internal/service/claim` | `internal/service/claim/service_test.go` (50 конкурентных claim) | автоматизировано |
+| ACC-004 | `internal/service/claim` | claim нескольких независимых задач | автоматизировано |
+| ACC-005 | `internal/service/claim` | `tests/acceptance/acceptance_test.go` (takeover) | автоматизировано |
+| ACC-006 | `internal/service/runs` | `internal/service/runs/service_test.go`, `tests/acceptance` | автоматизировано |
+| ACC-007 | `internal/store/postgres/idempotency.go` | `internal/store/postgres/idempotency_test.go`, `tests/acceptance/request_key_test.go` | автоматизировано |
+| ACC-008 | `internal/service/tasks` (propagation) | `internal/service/tasks/propagation_test.go`, `tests/acceptance` | автоматизировано |
+| ACC-009 | `internal/service/locks` | `internal/service/locks/manager_test.go` | автоматизировано |
+| ACC-010 | `internal/service/locks` | `internal/service/locks/manager_test.go` | автоматизировано |
+| ACC-011 | `internal/service/tasks` | `internal/service/tasks/service_test.go`, `tests/acceptance` | автоматизировано |
+| ACC-012 | `internal/auth`, `internal/service/*` | `internal/store/postgres/auth/auth_test.go`, `internal/httpapi/http_test.go` | автоматизировано |
+| ACC-013 | `internal/service/commands` | `internal/service/commands/service_test.go` | автоматизировано: cancel, replay и отсутствие дублей; рестарт API проверяется тем, что состояние живёт в PostgreSQL |
+| ACC-014 | `cmd/taskmesh-mcp`, `docs/AGENT_PROTOCOL.md` | `cmd/taskmesh-mcp/main_test.go` | автоматизировано |
+| ACC-015 | `scripts/backup.sh`, `scripts/restore.sh` | — | внешний контур: restore проверяется на развёрнутом контуре |
+| ACC-016 | `internal/service/runs`, `internal/service/commands` | `tests/acceptance/acceptance_test.go` | автоматизировано |
+| ACC-017 | `internal/service/claim` | `internal/service/claim/service_test.go`, `tests/acceptance` | автоматизировано |
+| ACC-018 | `internal/service/runs`, `internal/service/commands` | `tests/acceptance/acceptance_test.go` | автоматизировано |
+| ACC-019 | `internal/service/runs`, `internal/service/commands` | `tests/acceptance/acceptance_test.go`, `internal/mcpserver/server_test.go` | автоматизировано |
+| ACC-020 | `internal/artifacts` | `internal/artifacts/service_test.go`, `tests/acceptance` | автоматизировано для REST-профиля; MCP base64-путь требует внешнего контура |
+| ACC-021 | `internal/admin`, `cmd/taskmesh-admin` | `internal/admin/clean_database_test.go`, `cmd/taskmesh-admin/main_test.go` | автоматизировано |
+| ACC-022 | `internal/service/tasks` (diagnostics) | `internal/service/tasks/service_test.go`, `internal/service/claim/service_test.go` | автоматизировано |
+| ACC-023 | все request-key операции | `tests/acceptance/request_key_test.go` | автоматизировано: replay, другой payload, другой target; параллельный replay и replay после рестарта проверяются на уровне store |
+| ACC-024 | `internal/service/githandoff` | `internal/service/githandoff/service_test.go`, `tests/acceptance` | частично: валидация профилей, ref и SHA автоматизированы, реальные GitHub/SourceCraft требуют внешнего контура |
+| ACC-025 | `internal/service/githandoff`, `internal/service/commands` | `tests/acceptance/acceptance_test.go` (rework) | автоматизировано для серверной части; Git-продолжение требует внешнего контура |
+| ACC-026 | `internal/service/githandoff` | `internal/service/githandoff/service_test.go` | автоматизировано |
+| ACC-027 | `internal/service/githandoff`, `internal/artifacts` | `internal/service/githandoff/service_test.go` | автоматизировано для валидации bundle; фактический fetch в чистый repository требует внешнего контура |
+| ACC-028 | `internal/service/githandoff` | `internal/service/githandoff/service_test.go` | автоматизировано для server-side проверок; ancestry и allowlist на реальном host — внешний контур |
+
+## Как запустить проверки
+
+```text
+make check                                   # форматирование, vet, unit и race тесты
+TEST_DATABASE_URL=... make integration       # integration тесты на PostgreSQL
+```
+
+Integration тесты никогда не пропускаются молча: без доступной базы прогон
+падает.
