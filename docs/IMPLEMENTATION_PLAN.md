@@ -40,7 +40,7 @@
 | `migrations/` | IMP-101 | Вся MVP-схема создаётся одной согласованной миграцией; параллельные миграции запрещены |
 | Claim/takeover state machine | IMP-204 | Другие workers не переписывают алгоритм |
 | Run transition helpers | IMP-205, IMP-206 | Сначала общий ownership/transaction protocol, затем terminal transitions |
-| Composition root | IMP-401, IMP-501 | Транспортные workers не меняют composition root параллельно; wiring добавляется через integration gate |
+| Composition root | IMP-401, IMP-501; финальная сборка — IMP-507 | Каждый transport module предоставляет отдельную `Register...` функцию/файл; финальная регистрация выполняется только в IMP-507 |
 | Deployment baseline | IMP-601 | Другие задачи не редактируют те же Compose/Caddy files |
 
 ## 3. Целевая структура репозитория
@@ -88,35 +88,33 @@ docs/
 
 ## 5. Dependency graph и волны
 
+Ниже — **упрощённая схема основных путей**, а не полный источник зависимостей. Нормативны только поля `Зависимости` в карточках задач.
+
 ```text
-IMP-001
-├── IMP-002 ────────────────┐
-├── IMP-003                 │
-├── IMP-506                 │
-├── IMP-102 ──┐             │
-├── IMP-103   │             │
-└── IMP-101 ──┴── IMP-104 ──┼── IMP-201
-                  ├── IMP-105
-                  └── IMP-106
+IMP-001 → IMP-002 → IMP-003 → IMP-506
+    │                   │
+    │                   └── OpenAPI contract
+    └── IMP-102 → IMP-101 → IMP-103
+                    │
+                    ├── IMP-104 → IMP-201
+                    ├── IMP-105
+                    └── IMP-106
                          │
                   IMP-202 + IMP-203
                          │
-                      IMP-204
-                         │
-                      IMP-205
-                    ┌────┴─────┐
-                 IMP-206     IMP-301
-                    │            │
-                 IMP-207         │
-                    │            │
-          HTTP: IMP-401 → IMP-402/403/404/405
-          MCP:  IMP-501 → IMP-502/503/504
-                           │
-                        IMP-505
-                           │
-Deployment:           IMP-601 → IMP-602
-                           │
-Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
+                  IMP-204 → IMP-205
+                    ┌────────┴────────┐
+                 IMP-206           IMP-301
+                    │
+                 IMP-207
+
+REST modules: IMP-401 → IMP-402/403/404/405 ─┐
+MCP modules:  IMP-501 → IMP-502/503/504 ──────┼→ IMP-507
+MCP client:   IMP-501 → IMP-505               │
+                                              ├→ IMP-601 → IMP-602
+Domain acceptance: IMP-701                    │
+                                              └→ IMP-702
+Compatibility: IMP-703 + IMP-704 → IMP-705 → IMP-706
 ```
 
 ### Волны
@@ -124,18 +122,19 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 | Волна | Задачи | Параллельность |
 |---|---|---|
 | W0 | IMP-001 | Последовательно |
-| W1 | IMP-002, IMP-003, IMP-506 | Можно параллельно после W0 |
-| W2 | IMP-101, IMP-102, IMP-103 | Можно параллельно после W0; IMP-101 дополнительно зависит от IMP-002 |
-| W3 | IMP-104, IMP-105, IMP-106 | Параллельно после IMP-101/102 |
+| W1 | IMP-002, IMP-102 | Параллельно после W0 |
+| W2 | IMP-003, IMP-101 | Параллельно: IMP-003 ждёт IMP-002; IMP-101 ждёт IMP-002 и IMP-102 |
+| W3 | IMP-103, IMP-104, IMP-105, IMP-106, IMP-506 | Параллельно после своих зависимостей W1/W2 |
 | W4 | IMP-201, IMP-202, IMP-203, IMP-401 | По зависимостям, частично параллельно |
 | W5 | IMP-204 → IMP-205 | Строгий последовательный core path |
-| W6 | IMP-206, IMP-301, IMP-501 | Параллельно после IMP-205; IMP-501 зависит также от IMP-401 |
+| W6 | IMP-206, IMP-301, IMP-501 | Параллельно после IMP-205; IMP-501 ждёт также IMP-401/506 |
 | W7 | IMP-207, IMP-402, IMP-403, IMP-502, IMP-505 | По зависимостям |
-| W8 | IMP-404, IMP-405, IMP-503, IMP-504, IMP-601 | Транспорты параллельно через integration owner |
-| W9 | IMP-602, IMP-701 | После соответствующих зависимостей |
-| W10 | IMP-702 | После полного REST surface |
-| W11 | IMP-703, IMP-704, IMP-705 | Параллельно на независимых окружениях |
-| W12 | IMP-706 | Финальный release gate |
+| W8 | IMP-404, IMP-405, IMP-503, IMP-504 | Независимые module files; composition root не редактируется |
+| W9 | IMP-507, IMP-701 | Финальная wiring и domain acceptance независимы |
+| W10 | IMP-601, IMP-702 | Deployment после wiring; REST acceptance после wiring и IMP-701 |
+| W11 | IMP-602, IMP-703, IMP-704 | Параллельно на независимых окружениях после IMP-601 |
+| W12 | IMP-705 | После IMP-702/703/704 и IMP-602; повторяет все profiles на clean bootstrap |
+| W13 | IMP-706 | Финальный release gate |
 
 Волны описывают максимально допустимую параллельность, а не обязательство запускать все задачи одновременно.
 
@@ -239,7 +238,7 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 ### IMP-101 — Полная PostgreSQL MVP-схема
 
-**Зависимости:** IMP-001, IMP-002.
+**Зависимости:** IMP-102, IMP-002.
 
 **Scope:** `migrations/`, schema validation tests.
 
@@ -255,7 +254,7 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 **Критерии:**
 
-- migrate up/down или documented forward-only recovery работает на пустой БД;
+- migrate up/down или documented forward-only recovery работает на пустой БД через общий harness IMP-102;
 - constraints напрямую запрещают два active Runs;
 - schema покрывает все поля, необходимые §22, без декоративных неиспользуемых таблиц;
 - повторный migration check идемпотентен согласно выбранному goose workflow.
@@ -272,8 +271,8 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 - изолированную temporary PostgreSQL database/schema на test;
 - deterministic cleanup и parallel-test safety;
-- применение migrations;
-- helpers для frozen DB time и создания projects/agents/tasks;
+- применение caller-supplied migration directory; self-test использует собственную минимальную test fixture migration и не зависит от будущей production-схемы;
+- helpers для frozen DB time и generic database fixtures; domain-specific projects/agents/tasks fixtures добавляются владеющими ими задачами после IMP-101;
 - пропуск integration tests только при явно заданном short/unit-only режиме, не молча в release gate.
 
 **Критерии:**
@@ -286,13 +285,13 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 ### IMP-103 — Configuration, structured logging, health/readiness
 
-**Зависимости:** IMP-001.
+**Зависимости:** IMP-101, IMP-102.
 
 **Scope:** `internal/config`, logging, basic server lifecycle, `/healthz`, `/readyz`.
 
 **Реализовать:**
 
-- validated server/database/artifact/auth limits configuration;
+- validated server/database/artifact/auth limits configuration, включая event size/rate/per-Run quotas;
 - graceful shutdown;
 - structured logging с correlation fields;
 - liveness без зависимости от БД и readiness с реальной DB ping/migration check;
@@ -315,7 +314,7 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 **Реализовать:**
 
-- project/agent CRUD на service level;
+- создание/чтение project и agent, настройку scopes/capabilities; update/delete semantics сверх SPEC не добавляются;
 - secure token generation, hashing, rotation и revocation;
 - project allowlists, scopes, capabilities и `managed_execution`;
 - единый principal для REST и MCP;
@@ -358,7 +357,7 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 **Зависимости:** IMP-101, IMP-102, IMP-002.
 
-**Scope:** отдельные PostgreSQL repositories для tasks/dependencies/runs/events.
+**Scope:** отдельные PostgreSQL repositories для tasks/dependencies/runs/events и read-only artifact metadata.
 
 **Реализовать:**
 
@@ -368,13 +367,15 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 - optimistic `expected_revision`;
 - atomic event cursors;
 - фильтры и scheduling diagnostics;
-- DB-time helpers.
+- DB-time helpers;
+- read-only artifact metadata repository и transaction-scoped validator для Complete: artifact finalized и принадлежит тому же Run; file I/O и artifact creation остаются в IMP-301.
 
 **Критерии:**
 
 - cursor pagination стабилен при параллельных inserts;
 - stale revision отклоняется;
 - Run snapshot не меняется после Task update;
+- validator на fixture records отклоняет unfinalized, чужой и other-Run artifacts без зависимости от IMP-301;
 - repository tests работают на реальном PostgreSQL.
 
 **Spec:** §9–12, §20, §22, ACC-011.
@@ -420,14 +421,16 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 - dependency cycle detection;
 - revision rules и запрет substantive PATCH в running/review;
 - scheduling diagnostics, включая managed-only reason;
-- parent/dependency semantics без implicit readiness.
+- parent/dependency semantics без implicit readiness;
+- transaction-scoped Dependency Propagation service для последующих transitions: `done` переводит eligible потомков `pending → ready`, `failed/cancelled` рекурсивно блокирует потомков, explicit operator `blocked` сохраняется до resolve; service принимает текущую DB transaction и записывает audit events, но не создаёт Runs.
 
 **Критерии:**
 
 - create/update replay матрица проходит;
 - running/review PATCH возвращает `invalid_state`;
 - dependency cycle невозможен при concurrent updates;
-- managed explicit reason отличается от generic no-claim.
+- propagation service на прямых и транзитивных fixtures проверяет done/failed/cancelled outcomes и сохранение operator hold без обращения к IMP-204+;
+- `task_get/list` показывают managed scheduling diagnostics без вызова ещё не реализованного claim; explicit/generic claim проверяются в IMP-204/403/502.
 
 **Spec:** §9, DEP-001–005, CLAIM-010, RESULT-006, ACC-002/011/022/023.
 
@@ -450,7 +453,7 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 - write/write, write/read и read/write races не нарушают compatibility;
 - compatible reads параллельны;
-- locks освобождаются при success/fail/block/release/cancel/takeover/recovery;
+- непосредственный release primitive освобождает locks идемпотентно; реальные outcomes проверяются после появления соответствующих transitions: success/fail/block/release в IMP-206, cancel/recovery в IMP-207, полная матрица включая takeover — в IMP-701;
 - constraint/protocol нельзя обойти разными Task rows.
 
 **Spec:** WS-001–006, RES-001–006, ACC-009/010.
@@ -470,12 +473,13 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 - fencing sequence и immutable Run snapshot;
 - workspace/resource acquisition;
 - request-key claim response replay;
-- сохранение response/event/Run/Task в одной транзакции.
+- сохранение response/event/Run/Task в одной транзакции;
+- обязательный вызов Dependency Propagation service из IMP-202 при terminal `failed` после expired takeover, с recursive dependent events в той же transaction.
 
 **Критерии:**
 
 - 50 concurrent claims дают один active Run;
-- heartbeat/takeover semantics соответствуют §14;
+- takeover атомарно меняет current Run, fencing и lease; heartbeat/takeover race проверяется после появления heartbeat в IMP-205 и IMP-701;
 - expired last attempt завершает Task `failed` и не подменяет explicit Task;
 - retry claim не захватывает другую Task;
 - reaper не нужен для recovery.
@@ -494,6 +498,7 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 - agent/run/current_run/fence/active validation;
 - heartbeat текущего expired Run до takeover;
 - progress с client event ID и optional lease renewal;
+- enforcement configured event size/rate/per-Run quotas на service layer, включая replay без повторного списания quota;
 - cursor-compatible event list;
 - явные `lease_lost/stale_fencing_token/no_active_run` errors;
 - структуру, используемую всеми последующими mutations.
@@ -502,7 +507,8 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 - heartbeat/takeover и progress/takeover races сериализованы;
 - progress после takeover не создаёт event;
-- duplicate progress event ID не создаёт дубликат;
+- duplicate progress event ID не создаёт дубликат и не даёт bypass quotas;
+- PostgreSQL-backed tests покрывают size/rate/per-Run limits;
 - REST/MCP event cursor будет использовать один service.
 
 **Spec:** LEASE-001–009, IDEM-005, MCP event parity, ACC-006/013/023.
@@ -521,6 +527,8 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 - block/release;
 - failed_attempts/max_attempts behavior;
 - locks/events/idempotency в той же транзакции;
+- transaction-scoped artifact validator из IMP-106: Complete отклоняет unfinalized, чужие и other-Run references;
+- Dependency Propagation service из IMP-202 вызывается при `complete → done`; при permanent/budget `failed` рекурсивно блокирует потомков в той же transaction;
 - replay complete после `done/review` до active check.
 
 **Критерии:**
@@ -529,7 +537,9 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 - complete replay после restart не создаёт новых событий;
 - последняя failure/expiry даёт `failed`;
 - block/release не расходуют failure budget;
-- locks освобождаются при всех outcomes.
+- unfinalized/чужой/other-Run artifact отклоняется в domain service до transports;
+- complete/done и failure propagation проверены на прямых и транзитивных потомках;
+- locks освобождаются при success/fail/block/release; cancel/recovery/takeover покрываются IMP-207/701.
 
 **Spec:** §9.3, RESULT-001–005, IDEM-002–007, ACC-005–007/009/010/016/018/023.
 
@@ -546,7 +556,7 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 - changes requested только в `ready`;
 - blocked resolve с operator decision и pending/ready result;
 - admin requeue failed/cancelled/blocked, optional `additional_attempts`;
-- recursive failed/cancelled dependency blocking;
+- обязательный вызов Dependency Propagation service из IMP-202 при `review approve → done` и `cancel`; service, а не отдельная transport logic, выполняет recursive failed/cancelled blocking;
 - сохранение operator hold после requeue dependency до resolve;
 - request-key replay и race safety.
 
@@ -570,7 +580,7 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 - storage interface и local VPS-volume implementation;
 - one-shot staged content, SHA-256 verification и transactional finalize;
-- immutable references и limits;
+- immutable references и отдельные per-request/per-artifact/per-Run/per-project limits;
 - Run ownership/fencing на finalize;
 - temporary-content cleanup и active-run retention;
 - internal API для REST multipart и MCP base64;
@@ -582,6 +592,7 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 - file I/O не держит task-row lock;
 - takeover до finalize запрещает artifact attach;
 - post-finalize mutation невозможна;
+- каждый per-request/per-artifact/per-Run/per-project limit имеет отдельный test;
 - failed uploads не оставляют неограниченный мусор.
 
 **Spec:** ART-001–005, MCP-007, ACC-020.
@@ -604,11 +615,12 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 - request IDs и structured logs;
 - body/timeout/rate limits;
 - health/readiness wiring;
-- extension points для отдельных route modules без последующих parallel composition edits.
+- extension points для отдельных route modules: каждый IMP-402–405 создаёт собственный `Register...Routes` файл без редактирования composition root; финальные вызовы регистрации принадлежат IMP-507;
+- никаких placeholder handlers/responses для будущих endpoints.
 
 **Критерии:**
 
-- OpenAPI contract smoke проходит;
+- infrastructure smoke проверяет server startup, auth и error mapping без претензии на полный API contract; полный contract проверяется после registration в IMP-507/702;
 - unauthorized/forbidden/domain errors имеют единый schema;
 - server graceful shutdown и DB readiness работают;
 - MCP может использовать тот же principal/domain services без HTTP handler calls.
@@ -697,7 +709,8 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 - bearer auth через тот же principal service;
 - tool error mapping и structured results;
 - MCP instructions из IMP-506;
-- SDK lifecycle/shutdown и request limits;
+- SDK lifecycle/shutdown, общие request/event quotas и rate limiting, действующие на Remote MCP так же, как на REST;
+- extension points с отдельными `Register...Tools` files от IMP-502–504; финальная tool registration принадлежит IMP-507;
 - никакого harness detection.
 
 **Критерии:**
@@ -787,29 +800,55 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 **Spec:** CONN-003/008/009, ACC-001/014.
 
+### IMP-507 — Финальная регистрация REST routes и MCP tools
+
+**Зависимости:** IMP-402–405, IMP-502–504.
+
+**Scope:** только composition roots, вызовы module-owned `Register...Routes/Tools`, wiring tests.
+
+**Реализовать:**
+
+- последовательную регистрацию всех уже реализованных route/tool modules;
+- dependency injection без бизнес-логики и без изменения handlers/services;
+- запуск полного server без placeholder endpoints;
+- полный route/tool inventory smoke против OpenAPI/MCP contract;
+- module registration tests, включая auth middleware и error mapping на каждой группе.
+
+**Критерии:**
+
+- все routes/tools из SPEC доступны после одной интеграции;
+- отсутствующий module делает wiring test красным;
+- transport workers не редактируют composition root;
+- полный API smoke не использует fake success responses.
+
+**Spec:** CONN-004/009, §20–21, ACC-001/002/014.
+
 ---
 
 ## 11. Deployment и восстановление
 
-### IMP-601 — Docker Compose, server image и Caddy
+### IMP-601 — Docker Compose, server/admin image и Caddy
 
-**Зависимости:** IMP-401, IMP-501, IMP-103.
+**Зависимости:** IMP-507, IMP-201.
 
 **Scope:** Dockerfiles, Compose, Caddy, deployment configuration docs.
 
 **Реализовать:**
 
-- reproducible Go build;
+- reproducible Go build; API image содержит `taskmesh-server` и `taskmesh-admin`, включая доступный внутри container bootstrap command;
 - non-root runtime;
 - PostgreSQL и artifact persistent volumes;
 - no public PostgreSQL port;
 - TLS через Caddy;
 - health/readiness и controlled migration step;
-- secrets только через approved environment/secret mechanism.
+- secrets только через approved environment/secret mechanism;
+- NTP preflight/documented host requirement;
+- lightweight operational report для disk usage, active Runs и expired leases без обязательной external metrics system.
 
 **Критерии:**
 
-- clean local deployment проходит health/ready;
+- clean local deployment проходит health/ready и `taskmesh-admin bootstrap` выполняется внутри API container;
+- operational report показывает disk/active/expired indicators и NTP check задокументирован;
 - restart сохраняет Tasks/Runs/idempotency/artifacts;
 - image не содержит secrets;
 - production VPS rollout отдельно запрашивается и не выполняется как side effect задачи.
@@ -824,7 +863,7 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 **Реализовать:**
 
-- consistent DB/artifact backup procedure;
+- consistent DB/artifact backup procedure и documented daily schedule через host timer/cron без отдельного scheduler service;
 - retention без удаления active/review artifacts;
 - clean-environment restore;
 - DB-reference/content existence/SHA-256 checks;
@@ -851,11 +890,14 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 **Реализовать:**
 
-- 50-way claim;
-- takeover и все mutation races;
-- progress/takeover, cancel/complete/review;
+- 50-way claim одной Task и отдельный N Tasks/M clients test с фактически параллельным захватом разных Tasks;
+- takeover против heartbeat, progress, complete, fail, block, release и artifact finalize;
+- cancel/complete, cancel/review и cancel/resolve/requeue races;
+- replay старого claim после takeover с последующим обязательным отказом старого heartbeat/mutation;
 - workspace/resource races и release outcomes;
-- attempt budget;
+- attempt budget и explicit-claim no-substitution;
+- dependency propagation после complete/done, review approve, permanent failure, last-attempt expiry и cancel, включая транзитивных потомков;
+- Complete rejection для unfinalized/чужого/other-Run artifact;
 - request-key matrix для всех команд;
 - same key/body на разных resource IDs;
 - restart persistence для records.
@@ -864,13 +906,13 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 ### IMP-702 — REST/OpenAPI end-to-end acceptance
 
-**Зависимости:** IMP-402–405, IMP-701.
+**Зависимости:** IMP-507, IMP-701.
 
 **Scope:** black-box HTTP suite.
 
-**Реализовать:** full HTTP lifecycle, OpenAPI validation, auth, events, review/recovery, artifacts и managed diagnostics.
+**Реализовать:** full HTTP lifecycle, OpenAPI validation, auth, events, review/recovery, artifacts и managed diagnostics. Отдельный `HTTP` profile test использует shell + stock HTTP client без MCP и без custom integration code; claim выполняется с request key и повторяется после потерянного response.
 
-**Критерии:** ACC-002–023 в REST-applicable части проходят; любой non-applicable пункт явно ссылается на MCP/deployment test, а не помечается молча skipped.
+**Критерии:** ACC-001 `HTTP`, ACC-002–023 в REST-applicable части проходят; любой non-applicable пункт явно ссылается на MCP/deployment test, а не помечается молча skipped.
 
 ### IMP-703 — Remote MCP stock-client compatibility
 
@@ -882,7 +924,8 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 - OpenCode `v2.4.3` через URL + bearer header;
 - Qwen Code `0.24.6` через URL + bearer header;
-- create → claim → progress → event_list → small artifact → complete;
+- create → idempotent claim с повтором того же request key → progress → event_list → small artifact → complete;
+- отдельный lost-claim-response test после takeover: replay возвращает исходный Run, а старый heartbeat/mutation отклоняется;
 - required review/resolve lifecycle;
 - без local TaskMesh component и harness plugin;
 - release report с фактическими versions/configuration без secrets.
@@ -907,19 +950,19 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 ### IMP-705 — Clean bootstrap и restore acceptance
 
-**Зависимости:** IMP-201, IMP-602, IMP-702.
+**Зависимости:** IMP-201, IMP-602, IMP-702, IMP-703, IMP-704.
 
 **Scope:** clean deployment test.
 
 **Реализовать:**
 
-- bootstrap project/agent/scopes/capabilities без SQL/agentctl;
-- первый authenticated MCP/HTTP workflow;
+- bootstrap project/agent/scopes/capabilities без SQL/agentctl внутри API container;
+- повтор полного ACC-001 profile suites (`R-MCP`, `S-MCP`, `HTTP`) против чистого deployment сразу после bootstrap; используются те же tests, а не сокращённый smoke;
 - restart без duplicate ownership;
 - backup/restore с artifact content;
 - token rotation/revocation.
 
-**Критерии:** ACC-013/015/021, SEC acceptance.
+**Критерии:** ACC-001 для всех профилей на clean bootstrap, ACC-013/015/021, SEC acceptance.
 
 ### IMP-706 — Финальная трассировка ACC и MVP release gate
 
@@ -947,11 +990,11 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 | Spec acceptance | Основные задачи |
 |---|---|
-| ACC-001 | IMP-501–505, IMP-703, IMP-704 |
-| ACC-002 | IMP-003, IMP-401–405, IMP-702 |
-| ACC-003–006 | IMP-204–207, IMP-701 |
+| ACC-001 | IMP-501–505, IMP-507, IMP-702–705 |
+| ACC-002 | IMP-003, IMP-401–405, IMP-507, IMP-702 |
+| ACC-003–006 | IMP-204–207, IMP-301, IMP-701 |
 | ACC-007 | IMP-105, IMP-204–206, IMP-701/702 |
-| ACC-008 | IMP-202, IMP-207, IMP-701/702 |
+| ACC-008 | IMP-202, IMP-204, IMP-206, IMP-207, IMP-701/702 |
 | ACC-009–010 | IMP-203, IMP-204–207, IMP-701 |
 | ACC-011 | IMP-106, IMP-202, IMP-207, IMP-701/702 |
 | ACC-012 | IMP-104, IMP-401/501, IMP-702–704 |
@@ -962,8 +1005,8 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 | ACC-017 | IMP-105/204, IMP-403/502, IMP-701–704 |
 | ACC-018 | IMP-204/206/207, IMP-701/702 |
 | ACC-019 | IMP-207, IMP-404/503, IMP-702/703 |
-| ACC-020 | IMP-301, IMP-405/504, IMP-702–704 |
-| ACC-021 | IMP-104/201/601, IMP-705 |
+| ACC-020 | IMP-106, IMP-206, IMP-301, IMP-405/504, IMP-701–704 |
+| ACC-021 | IMP-104/201/601, IMP-702–705 |
 | ACC-022 | IMP-202, IMP-402/502, IMP-702/703 |
 | ACC-023 | IMP-105 и все command tasks, IMP-701–704 |
 
@@ -995,9 +1038,10 @@ Acceptance: IMP-701 → IMP-702 → IMP-703 + IMP-704 + IMP-705 → IMP-706
 
 ### Gate D — Transports
 
-После IMP-401–505:
+После IMP-401–505 и финальной регистрации IMP-507:
 
 - REST/OpenAPI contract и MCP tools используют один service layer;
+- полный route/tool inventory smoke зелёный без placeholders;
 - нет harness-specific logic;
 - stdio client необязателен для R-MCP.
 
