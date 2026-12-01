@@ -1,0 +1,25 @@
+# Caddy terminates TLS and proxies the API to the container.
+{
+	email {$ACME_EMAIL}
+}
+
+{$TASKMESH_DOMAIN} {
+	encode zstd gzip
+
+	handle /healthz {
+		reverse_proxy api:8080
+	}
+
+	handle /readyz {
+		reverse_proxy api:8080
+	}
+
+	handle {
+		reverse_proxy api:8080
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+	}
+}
