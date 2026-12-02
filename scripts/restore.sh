@@ -5,7 +5,9 @@
 # confirmation, so a restore never destroys data silently.
 set -euo pipefail
 
-: "${TASKMESH_DATABASE_URL:?TASKMESH_DATABASE_URL is required}"
+# The DSN is the main variable, the URL stays as a fallback.
+: "${TASKMESH_DATABASE_DSN:=${TASKMESH_DATABASE_URL:-}}"
+: "${TASKMESH_DATABASE_DSN:?TASKMESH_DATABASE_DSN is required}"
 : "${TASKMESH_ARTIFACTS_ROOT:?TASKMESH_ARTIFACTS_ROOT is required}"
 
 if [[ $# -lt 1 ]]; then
@@ -26,8 +28,15 @@ if [[ "${TASKMESH_RESTORE_CONFIRM:-}" != "yes" ]]; then
 fi
 
 echo "restoring the database"
-pg_restore --clean --if-exists --no-owner --dbname="${TASKMESH_DATABASE_URL}" \
-  "${SOURCE}/database.dump"
+if [[ -n "${TASKMESH_POSTGRES_CONTAINER:-}" ]]; then
+  docker exec -i "${TASKMESH_POSTGRES_CONTAINER}" \
+    pg_restore --clean --if-exists --no-owner \
+    --username="${TASKMESH_POSTGRES_USER:-taskmesh}" \
+    --dbname="${TASKMESH_POSTGRES_DB:-taskmesh}" < "${SOURCE}/database.dump"
+else
+  pg_restore --clean --if-exists --no-owner --dbname="${TASKMESH_DATABASE_DSN}" \
+    "${SOURCE}/database.dump"
+fi
 
 if [[ -f "${SOURCE}/artifacts.tar.gz" ]]; then
   echo "restoring the artifacts"

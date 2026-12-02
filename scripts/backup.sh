@@ -5,7 +5,9 @@
 # artifact directory. The two parts belong together: a restore needs both.
 set -euo pipefail
 
-: "${TASKMESH_DATABASE_URL:?TASKMESH_DATABASE_URL is required}"
+# The DSN is the main variable, the URL stays as a fallback.
+: "${TASKMESH_DATABASE_DSN:=${TASKMESH_DATABASE_URL:-}}"
+: "${TASKMESH_DATABASE_DSN:?TASKMESH_DATABASE_DSN is required}"
 : "${TASKMESH_ARTIFACTS_ROOT:?TASKMESH_ARTIFACTS_ROOT is required}"
 
 BACKUP_DIR="${TASKMESH_BACKUP_DIR:-./backups}"
@@ -15,7 +17,15 @@ TARGET="${BACKUP_DIR}/${STAMP}"
 mkdir -p "${TARGET}"
 
 echo "dumping the database"
-pg_dump --format=custom --file="${TARGET}/database.dump" "${TASKMESH_DATABASE_URL}"
+if [[ -n "${TASKMESH_POSTGRES_CONTAINER:-}" ]]; then
+  # The client of the host may be older than the server: the container
+  # always holds the matching version of the client.
+  docker exec "${TASKMESH_POSTGRES_CONTAINER}" \
+    pg_dump --format=custom --username="${TASKMESH_POSTGRES_USER:-taskmesh}" \
+    --dbname="${TASKMESH_POSTGRES_DB:-taskmesh}" > "${TARGET}/database.dump"
+else
+  pg_dump --format=custom --file="${TARGET}/database.dump" "${TASKMESH_DATABASE_DSN}"
+fi
 
 echo "archiving the artifacts"
 tar --create --gzip --file="${TARGET}/artifacts.tar.gz" -C "${TASKMESH_ARTIFACTS_ROOT}" .

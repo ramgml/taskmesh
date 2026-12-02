@@ -127,8 +127,27 @@ taskmesh-mcp --url https://taskmesh.example.com/mcp --token <токен>
 ## 7. Резервное копирование
 
 ```bash
-./scripts/backup.sh --dsn "$DSN" --out /var/backups/taskmesh
-./scripts/restore.sh --dsn "$DSN" --from /var/backups/taskmesh/backup-....tar.gz
+export TASKMESH_DATABASE_DSN="$DSN"
+export TASKMESH_ARTIFACTS_ROOT=/var/lib/taskmesh/artifacts
+export TASKMESH_BACKUP_DIR=/var/backups/taskmesh
+export TASKMESH_POSTGRES_CONTAINER=taskmesh-postgres
+
+./scripts/backup.sh
+```
+
+Клиент `pg_dump` на хосте должен быть не старше сервера: `pg_dump` 16 отказывается
+работать с сервером 17. Если на хосте установлен только клиент 16, переменная
+`TASKMESH_POSTGRES_CONTAINER` переключает сценарий на клиент внутри контейнера
+PostgreSQL — его версия всегда совпадает с сервером.
+
+Восстановление проверяют на отдельной базе, чтобы не затронуть рабочую:
+
+```bash
+export TASKMESH_POSTGRES_DB=taskmesh_restore_test
+export TASKMESH_ARTIFACTS_ROOT=/tmp/taskmesh-restore-artifacts
+export TASKMESH_RESTORE_CONFIRM=yes
+
+./scripts/restore.sh /var/backups/taskmesh/<метка>
 ```
 
 Артефакты копируются отдельно: каталог `TASKMESH_ARTIFACTS_ROOT_DIR` и
