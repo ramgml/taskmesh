@@ -40,6 +40,18 @@ func (a *Agent) Run(ctx context.Context) error {
 		slog.String("workspace_root", a.cfg.WorkspaceRoot),
 		slog.String("isolation", a.cfg.Isolation))
 
+	// The pause between two claims grows while the queue stays empty: an
+	// idle worker must not spend the server with requests that bring
+	// nothing. The first claim after the pause is still fast enough.
+	pause := a.cfg.PollInterval.Duration
+	if pause <= 0 {
+		pause = 5 * time.Second
+	}
+	maximum := a.cfg.IdleBackoffMax.Duration
+	if maximum < pause {
+		maximum = pause
+	}
+
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -49,12 +61,24 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.logger.Error("the task failed", slog.String("error", err.Error()))
 		}
 		if executed {
+			pause = a.cfg.PollInterval.Duration
+			if pause <= 0 {
+				pause = 5 * time.Second
+			}
 			continue
 		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(a.cfg.PollInterval.Duration):
+		case <-time.After(pause):
+		}
+		if pause < maximum {
+			pause *= 2
+			if pause > maximum {
+				pause = maximum
+			}
+			a.logger.Info("the queue is empty, the pause grows",
+				slog.Duration("pause", pause))
 		}
 	}
 }

@@ -44,6 +44,11 @@ type Config struct {
 	PollInterval Duration `json:"poll_interval"`
 	// Timeout bounds the execution of a single task.
 	Timeout Duration `json:"timeout"`
+	// IdleBackoffMax is the largest pause between two claims of an empty
+	// queue. The runner starts with the poll interval and doubles the pause
+	// while the queue stays empty: an idle worker does not spend the
+	// server with requests that cannot bring a task.
+	IdleBackoffMax Duration `json:"idle_backoff_max"`
 	// PublishRemote is the remote the result is published to. When it is
 	// empty the runner only commits locally.
 	PublishRemote string `json:"publish_remote"`
@@ -83,6 +88,7 @@ func DefaultConfig() Config {
 		LeaseSeconds:      300,
 		PollInterval:      Duration{5 * time.Second},
 		Timeout:           Duration{30 * time.Minute},
+		IdleBackoffMax:    Duration{60 * time.Second},
 	}
 }
 
