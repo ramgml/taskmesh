@@ -82,6 +82,12 @@ func run(args []string, out io.Writer) error {
 	targetBranch := flags.String("branch", "", "target branch")
 	allowedHosts := flags.String("allowed-hosts", "", "comma separated allowed git hosts")
 	rotateFlag := flags.Bool("rotate", false, "issue a new token for an existing agent")
+	statusFilter := flags.String("status", "", "comma separated task statuses")
+	limit := flags.Int("limit", 50, "the largest number of the returned rows")
+	asJSON := flags.Bool("json", false, "print the answer as JSON")
+	reason := flags.String("reason", "", "the reason of the requeue")
+	requestKey := flags.String("request-key", "", "the idempotency key of the command")
+	additionalAttempts := flags.Int("additional-attempts", 0, "the additional attempts of the task")
 
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
@@ -147,6 +153,27 @@ func run(args []string, out io.Writer) error {
 		return grants(ctx, out, service, *projectName, *agentName, *scopes, *capabilities)
 	case "list":
 		return list(ctx, out, service, *projectName)
+	case "tasks":
+		return listTasks(ctx, out, pool, service, *projectName, *statusFilter, *limit, *asJSON)
+	case "stale":
+		return listStale(ctx, out, pool, *limit, *asJSON)
+	case "requeue":
+		if len(flags.Args()) < 1 {
+			return errors.New("the identifier of the task is required")
+		}
+		return requeueTask(ctx, out, pool, service, *projectName, *agentName,
+			flags.Args()[0], *reason, *requestKey, *additionalAttempts, *asJSON)
+	case "cancel":
+		if len(flags.Args()) < 1 {
+			return errors.New("the identifier of the task is required")
+		}
+		return cancelTask(ctx, out, pool, service, *projectName, *agentName,
+			flags.Args()[0], *reason, *requestKey, *asJSON)
+	case "events":
+		if len(flags.Args()) < 1 {
+			return errors.New("the identifier of the task is required")
+		}
+		return listEvents(ctx, out, pool, flags.Args()[0], *limit, *asJSON)
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return fmt.Errorf("unknown command %q", args[0])
