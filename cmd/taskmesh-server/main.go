@@ -124,7 +124,8 @@ func run() error {
 			RateBurst:          cfg.Limits.RateBurst,
 			MaxArtifactBytes:   artifacts.MaxSmallArtifactBytes,
 		},
-		RateLimiter: ratelimit.New(cfg.Limits.RateLimitPerMinute, cfg.Limits.RateBurst),
+		RateLimiter:                ratelimit.New(cfg.Limits.RateLimitPerMinute, cfg.Limits.RateBurst),
+		DisableLocalhostProtection: cfg.HTTP.MCPDisableLocalhostProtection,
 	})
 
 	mux := http.NewServeMux()

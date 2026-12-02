@@ -44,6 +44,13 @@ type HTTPConfig struct {
 	CORSAllowedOrigins []string
 	// TrustedProxies lists proxies whose forwarded headers are trusted.
 	TrustedProxies []string
+	// MCPDisableLocalhostProtection turns off the DNS rebinding protection
+	// of the MCP transport. The protection rejects a request whose Host is
+	// not a loopback address while the server listens on the loopback: it
+	// is meant for a local server only. A published server behind a reverse
+	// proxy has to turn it off, otherwise the MCP profile rejects every
+	// request with a public host name.
+	MCPDisableLocalhostProtection bool
 }
 
 // DatabaseConfig configures the PostgreSQL connection.
@@ -227,6 +234,18 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 		}
 		*target = parsed
 	}
+	flag := func(name string, target *bool) {
+		value, ok := lookup("TASKMESH_" + name)
+		if !ok {
+			return
+		}
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("TASKMESH_%s: %w", name, err))
+			return
+		}
+		*target = parsed
+	}
 	list := func(name string, target *[]string) {
 		value, ok := lookup("TASKMESH_" + name)
 		if !ok {
@@ -242,6 +261,7 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 	dur("HTTP_SHUTDOWN_TIMEOUT", &cfg.HTTP.ShutdownTimeout)
 	list("HTTP_CORS_ALLOWED_ORIGINS", &cfg.HTTP.CORSAllowedOrigins)
 	list("HTTP_TRUSTED_PROXIES", &cfg.HTTP.TrustedProxies)
+	flag("HTTP_MCP_DISABLE_LOCALHOST_PROTECTION", &cfg.HTTP.MCPDisableLocalhostProtection)
 
 	str("DATABASE_DSN", &cfg.Database.DSN)
 	num32("DATABASE_MAX_CONNS", &cfg.Database.MaxConns)

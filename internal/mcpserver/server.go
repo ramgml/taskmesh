@@ -44,6 +44,11 @@ type Dependencies struct {
 	Artifacts *artifacts.Service
 	// Auth authenticates the requests.
 	Auth *auth.Authenticator
+	// DisableLocalhostProtection turns off the DNS rebinding protection of
+	// the transport. A published server behind a reverse proxy needs it:
+	// the connection of the proxy is a loopback one, while the host name
+	// of the client is a public one.
+	DisableLocalhostProtection bool
 	// Instructions are the harness-neutral agent instructions.
 	Instructions string
 	// Limits are the limits of the MCP transport.
@@ -85,7 +90,9 @@ func Handler(deps Dependencies) http.Handler {
 			return newServer(deps, nil)
 		}
 		return newServer(deps, principal)
-	}, nil)
+	}, &mcp.StreamableHTTPOptions{
+		DisableLocalhostProtection: deps.DisableLocalhostProtection,
+	})
 }
 
 // newServer builds an MCP server for a single identity.

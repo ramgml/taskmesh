@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -28,6 +30,7 @@ import (
 type fixture struct {
 	session *mcp.ClientSession
 	token   string
+	deps    mcpserver.Dependencies
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -66,14 +69,15 @@ func newFixture(t *testing.T) *fixture {
 	}
 
 	authenticator := &auth.Authenticator{Store: store}
-	handler := mcpserver.Handler(mcpserver.Dependencies{
+	deps := mcpserver.Dependencies{
 		Tasks:     tasks.NewService(h.Pool),
 		Claims:    claim.NewService(h.Pool),
 		Runs:      runs.NewService(h.Pool, runs.DefaultLimits()),
 		Commands:  commands.NewService(h.Pool),
 		Artifacts: artifacts.NewService(h.Pool, storage),
 		Auth:      authenticator,
-	})
+	}
+	handler := mcpserver.Handler(deps)
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 
@@ -90,7 +94,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	t.Cleanup(func() { _ = session.Close() })
 
-	return &fixture{session: session, token: raw}
+	return &fixture{session: session, token: raw, deps: deps}
 }
 
 // authTransport adds the bearer token to every request.
@@ -419,5 +423,51 @@ func TestEventListReturnsTheSameCursorSequence(t *testing.T) {
 		if page.Events[i].Cursor <= page.Events[i-1].Cursor {
 			t.Fatal("the cursors must increase")
 		}
+	}
+}
+
+// A published server behind a reverse proxy accepts a request with a public
+// host name: the DNS rebinding protection of the transport has to be off.
+func TestHandlerAcceptsAPublicHostWhenTheProtectionIsOff(t *testing.T) {
+	f := newFixture(t)
+	deps := f.deps
+	deps.DisableLocalhostProtection = true
+	handler := mcpserver.Handler(deps)
+
+	request := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader("{}"))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json, text/event-stream")
+	request.Host = "taskmesh.example.com"
+	// The server listens on the loopback: the protection of the transport
+	// rejects a request with a foreign host name.
+	request = request.WithContext(context.WithValue(request.Context(),
+		http.LocalAddrContextKey, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8090}))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if response.Code == http.StatusForbidden {
+		t.Fatalf("the request was rejected: %s", response.Body.String())
+	}
+}
+
+// The protection stays on by default: a local server rejects a request with
+// a foreign host name.
+func TestHandlerRejectsAForeignHostByDefault(t *testing.T) {
+	f := newFixture(t)
+	handler := mcpserver.Handler(f.deps)
+
+	request := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader("{}"))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json, text/event-stream")
+	request.Host = "taskmesh.example.com"
+	// The server listens on the loopback: the protection of the transport
+	// rejects a request with a foreign host name.
+	request = request.WithContext(context.WithValue(request.Context(),
+		http.LocalAddrContextKey, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8090}))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", response.Code)
 	}
 }
