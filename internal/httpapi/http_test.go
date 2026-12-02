@@ -5,9 +5,11 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -379,5 +381,90 @@ func TestOversizedRequestIsRejected(t *testing.T) {
 	})
 	if status != http.StatusBadRequest && status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, want 400 or 413: %s", status, data)
+	}
+}
+
+// The multipart profile of an artifact keeps the content of the file: the
+// part of a multipart body cannot be read after the reader moved on.
+func TestArtifactUploadKeepsTheContent(t *testing.T) {
+	f := newFixture(t)
+
+	status, data := f.do(t, http.MethodPost, "/v1/tasks", map[string]any{
+		"title": "upload an artifact", "instructions": "write it",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create status = %d: %s", status, data)
+	}
+
+	status, data = f.do(t, http.MethodPost, "/v1/claims", map[string]any{
+		"request_key": "claim-artifact",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("claim status = %d: %s", status, data)
+	}
+	var claimResult struct {
+		Run domain.Run `json:"run"`
+	}
+	decode(t, data, &claimResult)
+
+	content := []byte("the content of the artifact")
+	checksum := fmt.Sprintf("%x", sha256.Sum256(content))
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "result.txt")
+	if err != nil {
+		t.Fatalf("create the form file: %v", err)
+	}
+	if _, err := part.Write(content); err != nil {
+		t.Fatalf("write the content: %v", err)
+	}
+	for field, value := range map[string]string{
+		"name":          "result.txt",
+		"media_type":    "text/plain",
+		"sha256":        checksum,
+		"fencing_token": fmt.Sprintf("%d", claimResult.Run.FencingToken),
+	} {
+		if err := writer.WriteField(field, value); err != nil {
+			t.Fatalf("write the field: %v", err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close the writer: %v", err)
+	}
+
+	request, err := http.NewRequest(http.MethodPost,
+		f.server.URL+"/v1/runs/"+string(claimResult.Run.ID)+"/artifacts", &body)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	request.Header.Set("Authorization", "Bearer "+f.token)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("send request: %v", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	raw, _ := io.ReadAll(response.Body)
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("upload status = %d: %s", response.StatusCode, raw)
+	}
+
+	var artifact domain.Artifact
+	decode(t, raw, &artifact)
+	if artifact.Size != int64(len(content)) {
+		t.Fatalf("size = %d, want %d", artifact.Size, len(content))
+	}
+	if artifact.SHA256 != checksum {
+		t.Fatalf("checksum = %q, want %q", artifact.SHA256, checksum)
+	}
+
+	status, data = f.do(t, http.MethodGet, "/v1/artifacts/"+string(artifact.ID)+"/content", nil)
+	if status != http.StatusOK {
+		t.Fatalf("download status = %d: %s", status, data)
+	}
+	if !bytes.Equal(data, content) {
+		t.Fatalf("the content = %q, want %q", data, content)
 	}
 }

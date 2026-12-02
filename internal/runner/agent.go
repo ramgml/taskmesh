@@ -160,6 +160,11 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 		return a.reportFailure(runCtx, claim, runErr)
 	}
 
+	// The files of the task are uploaded before the report: the workspace is
+	// removed right after the completion, so the result of the work has to
+	// be stored in the server first.
+	a.uploadWorkspace(runCtx, claim, workspace)
+
 	result, err := a.buildResult(workspace, claim, output)
 	if err != nil {
 		return a.reportFailure(runCtx, claim, err)
@@ -173,6 +178,42 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 		slog.String("task_id", claim.Task.ID),
 		slog.String("run_id", claim.Run.ID))
 	return nil
+}
+
+// uploadWorkspace stores the files of the task as artifacts of the run. A
+// rejected upload does not fail the task: the answer of the executor stays
+// the result of the run.
+func (a *Agent) uploadWorkspace(ctx context.Context, claim claimResult, workspace string) {
+	archive, err := workspaceArchive(workspace)
+	if err != nil {
+		a.logger.Error("the workspace is not packed",
+			slog.String("run_id", claim.Run.ID),
+			slog.String("error", err.Error()))
+		return
+	}
+	artifact, err := a.client.uploadArtifact(ctx, claim.Run.ID,
+		"workspace.tar.gz", "application/gzip", archive, claim.Run.FencingToken)
+	if err != nil {
+		a.logger.Error("the workspace is not uploaded",
+			slog.String("run_id", claim.Run.ID),
+			slog.String("error", err.Error()))
+		return
+	}
+	a.logger.Info("the workspace is uploaded",
+		slog.String("run_id", claim.Run.ID),
+		slog.String("artifact_id", artifact.ID),
+		slog.Int64("size", artifact.Size))
+
+	report, err := os.ReadFile(filepath.Join(workspace, "report.md"))
+	if err != nil {
+		return
+	}
+	if _, err := a.client.uploadArtifact(ctx, claim.Run.ID,
+		"report.md", "text/markdown", report, claim.Run.FencingToken); err != nil {
+		a.logger.Error("the report is not uploaded",
+			slog.String("run_id", claim.Run.ID),
+			slog.String("error", err.Error()))
+	}
 }
 
 // reportFailure reports a failed run to the server.
@@ -211,11 +252,13 @@ func (a *Agent) runExecutor(ctx context.Context, workspace string,
 	// The task is handed to the executor as a file and on the standard
 	// input, so a simple shell script can read it.
 	payload := map[string]any{
-		"task_id":   claim.Task.ID,
-		"title":     claim.Task.Title,
-		"revision":  claim.Task.Revision,
-		"run_id":    claim.Run.ID,
-		"workspace": workspace,
+		"task_id":             claim.Task.ID,
+		"title":               claim.Task.Title,
+		"instructions":        claim.Task.Instructions,
+		"acceptance_criteria": claim.Task.AcceptanceCriteria,
+		"revision":            claim.Task.Revision,
+		"run_id":              claim.Run.ID,
+		"workspace":           workspace,
 	}
 	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -268,6 +311,15 @@ func (a *Agent) command(ctx context.Context, workspace string) *exec.Cmd {
 			"--setenv", "TASKMESH_WORKSPACE", sandboxWorkspace,
 			"--setenv", "TASKMESH_RUN_ID", filepath.Base(workspace),
 		}
+		if a.cfg.SandboxHome != "" {
+			sandbox = append(sandbox, "--setenv", "HOME", a.cfg.SandboxHome)
+		}
+		for _, path := range a.cfg.SandboxWritableMounts {
+			if _, err := os.Stat(path); err != nil {
+				continue
+			}
+			sandbox = append(sandbox, "--bind", path, path)
+		}
 		if a.cfg.PublishRemote != "" {
 			// The publication needs the network, so the network stays
 			// shared. Every other namespace stays isolated.
@@ -277,8 +329,13 @@ func (a *Agent) command(ctx context.Context, workspace string) *exec.Cmd {
 		sandbox = append(sandbox, args...)
 		command = exec.CommandContext(ctx, "bwrap", sandbox...)
 	} else {
+		// Without a sandbox the executor works in the workspace itself, so
+		// the variable of the workspace points to a real directory.
 		command = exec.CommandContext(ctx, a.cfg.Executor, args...)
 		command.Dir = workspace
+		command.Env = append(os.Environ(),
+			"TASKMESH_WORKSPACE="+workspace,
+			"TASKMESH_RUN_ID="+filepath.Base(workspace))
 	}
 
 	// The process group lets the runner stop the whole tree.

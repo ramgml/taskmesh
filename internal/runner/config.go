@@ -47,6 +47,15 @@ type Config struct {
 	// PublishRemote is the remote the result is published to. When it is
 	// empty the runner only commits locally.
 	PublishRemote string `json:"publish_remote"`
+	// SandboxHome is the home directory inside the sandbox. It is empty by
+	// default: the sandbox uses the workspace as the home. An executor that
+	// needs its own configuration, for example a coding agent with a
+	// credential file, needs the real home of the user.
+	SandboxHome string `json:"sandbox_home"`
+	// SandboxWritableMounts are the paths that the sandbox mounts with write
+	// access. The root of the sandbox is read only, so an executor cannot
+	// write outside of the workspace without an explicit mount.
+	SandboxWritableMounts []string `json:"sandbox_writable_mounts"`
 	// Debug enables the verbose log.
 	Debug bool `json:"debug"`
 }
@@ -242,6 +251,10 @@ type taskPayload struct {
 	ID       string `json:"id"`
 	Title    string `json:"title"`
 	Revision int64  `json:"revision"`
+	// Instructions describe the work of the task.
+	Instructions string `json:"instructions,omitempty"`
+	// AcceptanceCriteria are the criteria of the accepted result.
+	AcceptanceCriteria []string `json:"acceptance_criteria,omitempty"`
 }
 
 // runPayload is the run of a claim.

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -44,6 +45,11 @@ type Limits struct {
 	// MaxArtifactBytes bounds the body of an artifact upload.
 	MaxArtifactBytes int64
 }
+
+// maxArtifactUploadBytes bounds the size of the file part of an upload. The
+// limit of the artifacts service is checked as well, this one only keeps a
+// single request in memory.
+const maxArtifactUploadBytes = 64 << 20
 
 // Dependencies are the services of the HTTP transport.
 type Dependencies struct {
@@ -1147,7 +1153,7 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 	}
 
 	var (
-		file       io.Reader
+		content    []byte
 		fileName   string
 		fileType   string
 		sha256     string
@@ -1164,7 +1170,18 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 		}
 		switch part.FormName() {
 		case "file":
-			file = part
+			// The content is read here: a part of a multipart body cannot
+			// be read after the reader moved to the next part.
+			read, err := io.ReadAll(io.LimitReader(part, maxArtifactUploadBytes+1))
+			if err != nil {
+				writeError(w, errorf(domain.CodeInvalidRequest, "the file part is invalid"))
+				return
+			}
+			if int64(len(read)) > maxArtifactUploadBytes {
+				writeError(w, errorf(domain.CodeInvalidRequest, "the file part is too large"))
+				return
+			}
+			content = read
 			fileName = part.FileName()
 			fileType = part.Header.Get("Content-Type")
 		case "name":
@@ -1182,7 +1199,7 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 			fenceToken = parsed
 		}
 	}
-	if file == nil {
+	if content == nil {
 		writeError(w, errorf(domain.CodeInvalidRequest, "the file part is required"))
 		return
 	}
@@ -1192,7 +1209,7 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 		FencingToken: domain.FencingToken(fenceToken),
 		Name:         fileName,
 		MediaType:    fileType,
-		Content:      file,
+		Content:      bytes.NewReader(content),
 	})
 	if err != nil {
 		writeError(w, err)
