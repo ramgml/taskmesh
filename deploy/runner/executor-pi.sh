@@ -2,17 +2,24 @@
 # Executor of a managed task: the coding agent pi does the work.
 #
 # The agent reads the description of the task from the standard input and
-# writes the answer of the task as JSON on the standard output. The whole
-# log of the agent goes to report.md, so the standard output stays a valid
-# JSON document.
+# writes the answer of the task as JSON on the standard output. The answer
+# of the agent goes to report.md, its diagnostics go to agent.log, so the
+# standard output stays a valid JSON document.
+#
+# The model service of the agent does not always close the stream of the
+# answer: the agent then waits for the end of the connection forever. The
+# timeout of the executor is the protection against it. A task that runs out
+# of time fails with a retryable error and comes back to the queue.
 set -euo pipefail
 
 WORKSPACE="${TASKMESH_WORKSPACE:-$(pwd)}"
 cd "${WORKSPACE}"
 
-# The agent of the node is installed with mise: its shims are not always on
-# the path of a non interactive shell.
-export PATH="/root/.local/share/mise/shims:${PATH}"
+# The agent of the node is installed with mise on some nodes: its shims are
+# not always on the path of a non interactive shell.
+if [[ -d /root/.local/share/mise/shims ]]; then
+  export PATH="/root/.local/share/mise/shims:${PATH}"
+fi
 
 PAYLOAD="$(cat)"
 read_task() {
@@ -46,17 +53,38 @@ PROMPT="${PROMPT}
 
 echo "task ${TASK_ID} is handed to the agent" >&2
 
+# The provider and the model of the agent are given by the configuration of
+# the runner, so the same executor serves different agents.
+MODEL_ARGS=()
+if [[ -n "${TASKMESH_PI_PROVIDER:-}" ]]; then
+  MODEL_ARGS+=(--provider "${TASKMESH_PI_PROVIDER}")
+fi
+if [[ -n "${TASKMESH_PI_MODEL:-}" ]]; then
+  MODEL_ARGS+=(--model "${TASKMESH_PI_MODEL}")
+fi
+
+TIMEOUT="${TASKMESH_EXECUTOR_TIMEOUT:-600}"
 REPORT="${WORKSPACE}/report.md"
+LOG="${WORKSPACE}/agent.log"
+
 set +e
-printf '%s\n' "${PROMPT}" | timeout "${TASKMESH_EXECUTOR_TIMEOUT:-1800}" \
-  pi --print --no-session --mode text > "${REPORT}" 2>&1
+printf '%s\n' "${PROMPT}" | timeout "${TIMEOUT}" \
+  pi --print --no-session --mode text "${MODEL_ARGS[@]}" > "${REPORT}" 2> "${LOG}"
 STATUS=$?
 set -e
 
+if [[ ${STATUS} -eq 124 ]]; then
+  echo "the agent did not finish in ${TIMEOUT} seconds" >&2
+  jq -n --arg summary "the agent did not finish in ${TIMEOUT} seconds" \
+    '{outcome: "failure", summary: $summary, checks: []}'
+  exit 124
+fi
+
 if [[ ${STATUS} -ne 0 ]]; then
   echo "the agent failed with the status ${STATUS}" >&2
-  tail -20 "${REPORT}" >&2 || true
-  jq -n --arg summary "the agent failed with the status ${STATUS}" \
+  tail -20 "${LOG}" >&2 || true
+  SUMMARY="$(tail -5 "${LOG}" 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-600)"
+  jq -n --arg summary "the agent failed with the status ${STATUS}: ${SUMMARY}" \
     '{outcome: "failure", summary: $summary, checks: []}'
   exit "${STATUS}"
 fi

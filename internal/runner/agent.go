@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -107,6 +108,9 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 	// workspace of a finished task is removed.
 	keepWorkspace := true
 	defer func() {
+		// The mount point of the sandbox belongs to the host: it is removed
+		// with the workspace.
+		_ = os.RemoveAll(a.mountPoint(claim.Run.ID))
 		if keepWorkspace {
 			a.logger.Info("the workspace is kept",
 				slog.String("path", workspace))
@@ -269,7 +273,10 @@ func (a *Agent) runExecutor(ctx context.Context, workspace string,
 		return executorOutput{}, fmt.Errorf("runner: write the task file: %w", err)
 	}
 
-	command := a.command(ctx, workspace)
+	command, err := a.command(ctx, workspace, claim)
+	if err != nil {
+		return executorOutput{}, fmt.Errorf("runner: build the command: %w", err)
+	}
 	command.Stdin = bytesReader(encoded)
 	output, err := command.CombinedOutput()
 
@@ -292,23 +299,40 @@ func (a *Agent) runExecutor(ctx context.Context, workspace string,
 	return parsed, nil
 }
 
+// mountPoint is the point of the host where the workspace of a run is
+// mounted inside the sandbox.
+func (a *Agent) mountPoint(runID string) string {
+	root := a.cfg.SandboxMountRoot
+	if root == "" {
+		root = "/taskmesh-workspace"
+	}
+	return filepath.Join(root, runID)
+}
+
 // command builds the command of the executor with the sandbox.
-func (a *Agent) command(ctx context.Context, workspace string) *exec.Cmd {
+func (a *Agent) command(ctx context.Context, workspace string,
+	claim claimResult) (*exec.Cmd, error) {
 	args := append([]string{}, a.cfg.ExecutorArgs...)
 
 	var command *exec.Cmd
 	if a.cfg.Isolation == "bubblewrap" {
-		// The workspace is mounted at a fixed point of the sandbox: a
-		// directory cannot be mounted onto itself.
+		// The workspace is mounted at a point of the sandbox: a directory
+		// cannot be mounted onto itself. The root of the sandbox is read
+		// only, so the mount point has to exist before the sandbox starts.
+		mountPoint := a.mountPoint(claim.Run.ID)
+		if err := os.MkdirAll(mountPoint, 0o755); err != nil {
+			return nil, fmt.Errorf("runner: create the mount point: %w", err)
+		}
 		sandbox := []string{
 			"--unshare-all",
 			"--die-with-parent",
 			"--new-session",
+			"--dev", "/dev",
 			"--ro-bind", "/", "/",
-			"--bind", workspace, sandboxWorkspace,
-			"--chdir", sandboxWorkspace,
-			"--setenv", "HOME", sandboxWorkspace,
-			"--setenv", "TASKMESH_WORKSPACE", sandboxWorkspace,
+			"--bind", workspace, mountPoint,
+			"--chdir", mountPoint,
+			"--setenv", "HOME", mountPoint,
+			"--setenv", "TASKMESH_WORKSPACE", mountPoint,
 			"--setenv", "TASKMESH_RUN_ID", filepath.Base(workspace),
 		}
 		if a.cfg.SandboxHome != "" {
@@ -320,22 +344,21 @@ func (a *Agent) command(ctx context.Context, workspace string) *exec.Cmd {
 			}
 			sandbox = append(sandbox, "--bind", path, path)
 		}
-		if a.cfg.PublishRemote != "" {
-			// The publication needs the network, so the network stays
-			// shared. Every other namespace stays isolated.
+		if a.cfg.PublishRemote != "" || a.cfg.SandboxShareNetwork {
+			// The publication and the model API need the network, so the
+			// network stays shared. Every other namespace stays isolated.
 			sandbox = append(sandbox, "--share-net")
 		}
 		sandbox = append(sandbox, a.cfg.Executor)
 		sandbox = append(sandbox, args...)
 		command = exec.CommandContext(ctx, "bwrap", sandbox...)
+		command.Env = a.executorEnv(workspace)
 	} else {
 		// Without a sandbox the executor works in the workspace itself, so
 		// the variable of the workspace points to a real directory.
 		command = exec.CommandContext(ctx, a.cfg.Executor, args...)
 		command.Dir = workspace
-		command.Env = append(os.Environ(),
-			"TASKMESH_WORKSPACE="+workspace,
-			"TASKMESH_RUN_ID="+filepath.Base(workspace))
+		command.Env = a.executorEnv(workspace)
 	}
 
 	// The process group lets the runner stop the whole tree.
@@ -351,7 +374,25 @@ func (a *Agent) command(ctx context.Context, workspace string) *exec.Cmd {
 		return nil
 	}
 	command.WaitDelay = 10 * time.Second
-	return command
+	return command, nil
+}
+
+// executorEnv builds the environment of the executor: the variables of the
+// configuration, the workspace and the settings of the agent.
+func (a *Agent) executorEnv(workspace string) []string {
+	env := os.Environ()
+	env = append(env,
+		"TASKMESH_WORKSPACE="+workspace,
+		"TASKMESH_RUN_ID="+filepath.Base(workspace))
+	names := make([]string, 0, len(a.cfg.ExecutorEnv))
+	for name := range a.cfg.ExecutorEnv {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		env = append(env, name+"="+a.cfg.ExecutorEnv[name])
+	}
+	return env
 }
 
 // prepareWorkspace creates the isolated workspace of a run.

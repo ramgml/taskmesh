@@ -47,15 +47,26 @@ type Config struct {
 	// PublishRemote is the remote the result is published to. When it is
 	// empty the runner only commits locally.
 	PublishRemote string `json:"publish_remote"`
+	// SandboxMountRoot is the directory of the host that holds the mount
+	// points of the sandbox. The root of the sandbox is read only, so the
+	// mount point has to exist before the sandbox starts: the runner
+	// creates it and removes it after the run.
+	SandboxMountRoot string `json:"sandbox_mount_root"`
 	// SandboxHome is the home directory inside the sandbox. It is empty by
 	// default: the sandbox uses the workspace as the home. An executor that
 	// needs its own configuration, for example a coding agent with a
 	// credential file, needs the real home of the user.
 	SandboxHome string `json:"sandbox_home"`
+	// SandboxShareNetwork keeps the network namespace of the host. An
+	// executor that talks to a service, for example a model API, needs it.
+	SandboxShareNetwork bool `json:"sandbox_share_network"`
 	// SandboxWritableMounts are the paths that the sandbox mounts with write
 	// access. The root of the sandbox is read only, so an executor cannot
 	// write outside of the workspace without an explicit mount.
 	SandboxWritableMounts []string `json:"sandbox_writable_mounts"`
+	// ExecutorEnv holds the environment of the executor. It is the way to
+	// pass the settings of an agent, for example the provider and the model.
+	ExecutorEnv map[string]string `json:"executor_env"`
 	// Debug enables the verbose log.
 	Debug bool `json:"debug"`
 }
@@ -67,6 +78,7 @@ func DefaultConfig() Config {
 		WorkspaceRoot:     "/var/lib/taskmesh/workspaces",
 		Executor:          "",
 		Isolation:         "bubblewrap",
+		SandboxMountRoot:  "/taskmesh-workspace",
 		HeartbeatInterval: Duration{30 * time.Second},
 		LeaseSeconds:      300,
 		PollInterval:      Duration{5 * time.Second},

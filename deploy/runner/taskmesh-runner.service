@@ -1,0 +1,22 @@
+# Systemd unit of the TaskMesh managed runner.
+#
+# The unit needs the network and the user of the runner: the token of the
+# identity stays in the environment file, which is not readable by everyone.
+[Unit]
+Description=TaskMesh managed runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/taskmesh-runner
+EnvironmentFile=/opt/taskmesh-runner/env
+ExecStart=/opt/taskmesh-runner/taskmesh-runner --config /opt/taskmesh-runner/config.json
+Restart=always
+RestartSec=10
+NoNewPrivileges=false
+ProtectSystem=full
+ReadWritePaths=/opt/taskmesh-runner
+
+[Install]
+WantedBy=multi-user.target
