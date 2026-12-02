@@ -3,8 +3,10 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -139,9 +141,17 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 					heartbeatMutex.Lock()
 					heartbeatErr = err
 					heartbeatMutex.Unlock()
-					a.logger.Error("the heartbeat failed",
-						slog.String("run_id", claim.Run.ID),
-						slog.String("error", err.Error()))
+					// A closed run rejects the heartbeat: the agent may
+					// finish the run itself with the tools of the server.
+					var failure *httpError
+					if errors.As(err, &failure) && failure.Status() == http.StatusConflict {
+						a.logger.Info("the run is closed",
+							slog.String("run_id", claim.Run.ID))
+					} else {
+						a.logger.Error("the heartbeat failed",
+							slog.String("run_id", claim.Run.ID),
+							slog.String("error", err.Error()))
+					}
 					return
 				}
 			}

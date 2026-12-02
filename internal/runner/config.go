@@ -208,6 +208,21 @@ func (c *client) taskStatus(ctx context.Context, taskID string) (string, error) 
 	return answer.Task.Status, nil
 }
 
+// httpError is an answer of the server with a status code. The status tells
+// the caller what kind of failure it is: a closed run answers with 409.
+type httpError struct {
+	// status is the code of the answer.
+	status int
+	// message is the description of the failure.
+	message string
+}
+
+// Error returns the description of the failure.
+func (e *httpError) Error() string { return e.message }
+
+// Status returns the code of the answer.
+func (e *httpError) Status() int { return e.status }
+
 // do performs a request and decodes the answer.
 func (c *client) do(ctx context.Context, method, path string, body any,
 	out any) (int, error) {
@@ -334,7 +349,8 @@ func (c *client) heartbeat(ctx context.Context, runID string, fencingToken int64
 		return err
 	}
 	if status >= 400 {
-		return fmt.Errorf("runner: the heartbeat failed with status %d", status)
+		return &httpError{status: status, message: fmt.Sprintf(
+			"runner: the heartbeat failed with status %d", status)}
 	}
 	return nil
 }
