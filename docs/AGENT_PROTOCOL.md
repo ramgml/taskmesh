@@ -11,8 +11,18 @@ REST/OpenAPI. Никакой plugin, адаптер или wrapper не треб
 | Профиль | Адрес | Авторизация |
 |---|---|---|
 | Remote MCP | `https://<домен>/mcp` | `Authorization: Bearer <токен>` |
-| stdio MCP | `taskmesh-mcp --url https://<домен>/mcp --token <токен>` | токен в аргументах |
+| stdio MCP | `taskmesh-mcp --url https://<домен>/mcp --token <токен>` | токен в аргументах или в `TASKMESH_MCP_TOKEN` |
 | REST | `https://<домен>/v1/...` | `Authorization: Bearer <токен>` |
+
+Универсальный клиент ставится в системный путь один раз на узел:
+
+```bash
+go build -o /usr/local/bin/taskmesh-mcp ./cmd/taskmesh-mcp
+```
+
+Агент с поддержкой MCP подключается к серверу через переменные окружения
+`TASKMESH_MCP_URL` и `TASKMESH_MCP_TOKEN` — так токен не попадает ни в
+командную строку, ни в файл конфигурации.
 
 Контракт REST — `api/openapi.yaml`. Ошибки возвращаются с постоянным кодом из
 `docs/SPEC.md`; текст сообщения может меняться, код — нет.

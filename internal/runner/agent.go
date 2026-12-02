@@ -175,6 +175,15 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 	}
 
 	if err := a.client.complete(runCtx, claim.Run.ID, claim.Run.FencingToken, result); err != nil {
+		// The agent may complete the run itself with the MCP tools of the
+		// server. The run is closed then, and the completion of the runner
+		// has nothing left to do.
+		if a.runIsFinished(runCtx, claim) {
+			a.logger.Info("the run was completed by the agent",
+				slog.String("task_id", claim.Task.ID),
+				slog.String("run_id", claim.Run.ID))
+			return nil
+		}
 		return err
 	}
 	keepWorkspace = false
@@ -198,6 +207,11 @@ func (a *Agent) uploadWorkspace(ctx context.Context, claim claimResult, workspac
 	artifact, err := a.client.uploadArtifact(ctx, claim.Run.ID,
 		"workspace.tar.gz", "application/gzip", archive, claim.Run.FencingToken)
 	if err != nil {
+		if a.runIsFinished(ctx, claim) {
+			a.logger.Info("the run is closed, the files are not uploaded",
+				slog.String("run_id", claim.Run.ID))
+			return
+		}
 		a.logger.Error("the workspace is not uploaded",
 			slog.String("run_id", claim.Run.ID),
 			slog.String("error", err.Error()))
@@ -218,6 +232,20 @@ func (a *Agent) uploadWorkspace(ctx context.Context, claim claimResult, workspac
 			slog.String("run_id", claim.Run.ID),
 			slog.String("error", err.Error()))
 	}
+}
+
+// runIsFinished reports whether the run of the task is closed already: the
+// agent completed it with the tools of the server.
+func (a *Agent) runIsFinished(ctx context.Context, claim claimResult) bool {
+	status, err := a.client.taskStatus(ctx, claim.Task.ID)
+	if err != nil {
+		return false
+	}
+	switch status {
+	case "done", "review", "cancelled", "failed", "blocked":
+		return true
+	}
+	return false
 }
 
 // reportFailure reports a failed run to the server.
@@ -384,6 +412,12 @@ func (a *Agent) executorEnv(workspace string) []string {
 	env = append(env,
 		"TASKMESH_WORKSPACE="+workspace,
 		"TASKMESH_RUN_ID="+filepath.Base(workspace))
+	// An agent that works inside the sandbox can reach the server of the
+	// runner: the token of the runner identity is the token of the agent.
+	// The configuration of the runner overrides the values.
+	env = append(env,
+		"TASKMESH_MCP_URL="+strings.TrimRight(a.cfg.ServerURL, "/")+"/mcp",
+		"TASKMESH_MCP_TOKEN="+a.cfg.Token)
 	names := make([]string, 0, len(a.cfg.ExecutorEnv))
 	for name := range a.cfg.ExecutorEnv {
 		names = append(names, name)

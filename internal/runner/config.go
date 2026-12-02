@@ -195,6 +195,19 @@ func newClient(cfg Config) *client {
 	}
 }
 
+// taskStatus reads the status of a task.
+func (c *client) taskStatus(ctx context.Context, taskID string) (string, error) {
+	var answer struct {
+		Task struct {
+			Status string `json:"status"`
+		} `json:"task"`
+	}
+	if _, err := c.do(ctx, "GET", "/v1/tasks/"+taskID, nil, &answer); err != nil {
+		return "", err
+	}
+	return answer.Task.Status, nil
+}
+
 // do performs a request and decodes the answer.
 func (c *client) do(ctx context.Context, method, path string, body any,
 	out any) (int, error) {
