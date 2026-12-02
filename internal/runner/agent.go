@@ -158,6 +158,15 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 	heartbeatFailure := heartbeatErr
 	heartbeatMutex.Unlock()
 	if heartbeatFailure != nil {
+		// The agent may close the run itself with the tools of the server.
+		// The heartbeat of a closed run is rejected, and that is not a
+		// failure of the task.
+		if a.runIsFinished(runCtx, claim) {
+			a.logger.Info("the run was completed by the agent",
+				slog.String("task_id", claim.Task.ID),
+				slog.String("run_id", claim.Run.ID))
+			return nil
+		}
 		return heartbeatFailure
 	}
 	if runErr != nil {
