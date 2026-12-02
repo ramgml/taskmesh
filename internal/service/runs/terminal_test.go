@@ -408,3 +408,54 @@ func TestPermanentFailureBlocksTheDependents(t *testing.T) {
 		t.Fatalf("status = %q, want blocked", refreshed.Status)
 	}
 }
+
+// A repeated completion returns the stored result: the answer of the first
+// completion may have been lost on the way (SPEC IDEM-004).
+func TestCompleteIsIdempotentWithoutARequestKey(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	_, run := f.claimTask(t)
+	result := domain.RunResult{Outcome: "success", Summary: "the work is done"}
+	if _, err := f.runs.Complete(ctx, f.principal, runs.CompleteRequest{
+		RunID: run.ID, FencingToken: run.FencingToken, Result: result,
+	}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+
+	replayed, err := f.runs.Complete(ctx, f.principal, runs.CompleteRequest{
+		RunID: run.ID, FencingToken: run.FencingToken, Result: result,
+	})
+	if err != nil {
+		t.Fatalf("the repeated completion failed: %v", err)
+	}
+	if replayed.Run.Result == nil || replayed.Run.Result.Summary != result.Summary {
+		t.Fatalf("the stored result is not returned: %+v", replayed.Run.Result)
+	}
+	if replayed.Run.Status != domain.RunStatusSucceeded {
+		t.Fatalf("run status = %q", replayed.Run.Status)
+	}
+}
+
+// A repeated completion with another result is rejected: the stored result
+// of the run stays untouched.
+func TestCompleteWithAnotherResultIsRejected(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	_, run := f.claimTask(t)
+	if _, err := f.runs.Complete(ctx, f.principal, runs.CompleteRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Result: domain.RunResult{Outcome: "success", Summary: "the work is done"},
+	}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+
+	_, err := f.runs.Complete(ctx, f.principal, runs.CompleteRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Result: domain.RunResult{Outcome: "success", Summary: "another summary"},
+	})
+	if err == nil {
+		t.Fatal("the completion with another result must be rejected")
+	}
+}

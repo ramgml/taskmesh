@@ -26,7 +26,7 @@ TaskMesh. Статусы:
 | ACC-012 | `internal/auth`, `internal/service/*` | `internal/store/postgres/auth/auth_test.go`, `internal/httpapi/http_test.go` | автоматизировано |
 | ACC-013 | `internal/service/commands` | `internal/service/commands/service_test.go` | автоматизировано: cancel, replay и отсутствие дублей; рестарт API проверяется тем, что состояние живёт в PostgreSQL |
 | ACC-014 | `cmd/taskmesh-mcp`, `docs/AGENT_PROTOCOL.md` | `cmd/taskmesh-mcp/main_test.go` | автоматизировано |
-| ACC-015 | `scripts/backup.sh`, `scripts/restore.sh` | — | внешний контур: restore проверяется на развёрнутом контуре |
+| ACC-015 | `scripts/backup.sh`, `scripts/restore.sh` | `scripts/live-check.sh`, ручной прогон на развёрнутом VPS | автоматизировано: backup и restore проверены на боевом PostgreSQL 17, восстановленная база совпадает с боевой по числу задач; скрипты работают через клиент внутри контейнера, потому что `pg_dump` 16 хоста отказывается работать с сервером 17 |
 | ACC-016 | `internal/service/runs`, `internal/service/commands` | `tests/acceptance/acceptance_test.go` | автоматизировано |
 | ACC-017 | `internal/service/claim` | `internal/service/claim/service_test.go`, `tests/acceptance` | автоматизировано |
 | ACC-018 | `internal/service/runs`, `internal/service/commands` | `tests/acceptance/acceptance_test.go` | автоматизировано |

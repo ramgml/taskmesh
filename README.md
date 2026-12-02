@@ -42,6 +42,7 @@ TaskMesh — harness-neutral сервер задач для параллельн
 - [Managed runner](docs/MANAGED_RUNNER.md) — исполнение managed-задач в изолированном рабочем каталоге;
 - [Развёртывание на VPS](docs/DEPLOYMENT.md) — PostgreSQL, systemd-служба, Caddy и TLS;
 - [Наблюдение за задачами](docs/OBSERVING.md) — что происходит, что сделано, что зависло;
+- [Живая проверка развёртывания](scripts/live-check.sh) — 25 проверок поведения API против боевого сервера;
 - [Трассировка acceptance criteria](docs/ACC_TRACEABILITY.md) — соответствие ACC-001…ACC-028 реализации и тестам;
 - [AGENTS.md](AGENTS.md) — правила для дальнейшей разработки.
 

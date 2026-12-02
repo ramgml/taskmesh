@@ -94,6 +94,12 @@ func (s *Service) Complete(ctx context.Context, principal *auth.Principal,
 
 	ownership, err := s.lockOwned(ctx, tx, principal, req.RunID, req.FencingToken)
 	if err != nil {
+		// A repeated completion returns the stored result: the answer of
+		// the first one may have been lost on the way (SPEC IDEM-004).
+		replayed, replayErr := s.replayedCompletion(ctx, tx, principal, req, err)
+		if replayErr == nil {
+			return replayed, nil
+		}
 		return TerminalResult{}, err
 	}
 
@@ -180,6 +186,43 @@ func (s *Service) Complete(ctx context.Context, principal *auth.Principal,
 		return TerminalResult{}, fmt.Errorf("runs: commit: %w", err)
 	}
 	return outcome, nil
+}
+
+// replayedCompletion returns the stored result of a run that is already
+// finished. The repeated request has to describe the same result: a request
+// with another result is a conflict and not a replay.
+func (s *Service) replayedCompletion(ctx context.Context, tx pgx.Tx,
+	principal *auth.Principal, req CompleteRequest, cause error) (TerminalResult, error) {
+
+	if domain.CodeOf(cause) != domain.CodeLeaseLost {
+		return TerminalResult{}, cause
+	}
+	run, err := s.runs.GetTx(ctx, tx, req.RunID)
+	if err != nil {
+		return TerminalResult{}, cause
+	}
+	if run.Result == nil {
+		return TerminalResult{}, cause
+	}
+	switch run.Status {
+	case domain.RunStatusSucceeded, domain.RunStatusFailed, domain.RunStatusBlocked:
+	default:
+		return TerminalResult{}, cause
+	}
+	if req.Result.Outcome != "" && run.Result.Outcome != req.Result.Outcome {
+		return TerminalResult{}, cause
+	}
+	if run.Result.Summary != req.Result.Summary {
+		return TerminalResult{}, cause
+	}
+	task, err := s.tasks.GetTx(ctx, tx, run.TaskID)
+	if err != nil {
+		return TerminalResult{}, cause
+	}
+	if err := principal.RequireProject(task.ProjectID); err != nil {
+		return TerminalResult{}, cause
+	}
+	return TerminalResult{Run: run, Task: task, Status: task.Status}, nil
 }
 
 // FailRequest describes the failure of a run.
