@@ -15,6 +15,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/auth"
 	"github.com/taskmesh/taskmesh/internal/domain"
 	"github.com/taskmesh/taskmesh/internal/service/commands"
+	"github.com/taskmesh/taskmesh/internal/service/tasks"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/eventstore"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/runstore"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/taskstore"
@@ -311,10 +312,55 @@ func cancelTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 	return nil
 }
 
+// createTask puts a task into the queue of a project.
+func createTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
+	service *admin.Service, project, agentName, title, instructions, criteria,
+	policy, capabilities, dependsOn, requestKey string, maxAttempts, priority int,
+	asJSON bool) error {
+
+	if project == "" {
+		return errors.New("--project is required")
+	}
+	if strings.TrimSpace(title) == "" {
+		return errors.New("--title is required")
+	}
+	principal, err := operatorPrincipal(ctx, service, project, agentName, domain.ScopeTasksCreate)
+	if err != nil {
+		return err
+	}
+	request := tasks.CreateRequest{
+		Title:                title,
+		Instructions:         instructions,
+		AcceptanceCriteria:   splitList(criteria),
+		ExecutionPolicy:      domain.ExecutionPolicy(policy),
+		RequiredCapabilities: parseCapabilities(capabilities),
+		MaxAttempts:          maxAttempts,
+		Priority:             priority,
+		RequestKey:           domain.RequestKey(requestKey),
+	}
+	for _, value := range splitList(dependsOn) {
+		request.DependsOn = append(request.DependsOn, domain.TaskID(value))
+	}
+	task, err := tasks.NewService(pool).Create(ctx, principal, request)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		encoded, err := json.MarshalIndent(task, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, string(encoded))
+		return err
+	}
+	fmt.Fprintf(out, "the task %s is created with the status %s\n", task.ID, task.Status)
+	return nil
+}
+
 // operatorPrincipal builds the principal of an agent of the project. The
 // administrative commands act on behalf of that agent.
 func operatorPrincipal(ctx context.Context, service *admin.Service, project,
-	agentName string) (*auth.Principal, error) {
+	agentName string, need ...domain.Scope) (*auth.Principal, error) {
 
 	projectID, err := projectIDByName(ctx, service, project)
 	if err != nil {
@@ -326,6 +372,27 @@ func operatorPrincipal(ctx context.Context, service *admin.Service, project,
 	}
 	if len(agents) == 0 {
 		return nil, fmt.Errorf("the project %s has no agent", project)
+	}
+	// The command acts on behalf of an agent of the project: the agent has
+	// to hold the scope of the command.
+	scopes := []domain.Scope{domain.ScopeAdministration, domain.ScopeTasksExecute}
+	for _, scope := range need {
+		scopes = append(scopes, scope)
+	}
+	holds := func(candidate domain.Agent) bool {
+		for _, scope := range need {
+			found := false
+			for _, held := range candidate.Scopes {
+				if held == scope {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
 	}
 	chosen := agents[0]
 	if agentName != "" {
@@ -340,14 +407,37 @@ func operatorPrincipal(ctx context.Context, service *admin.Service, project,
 		if !found {
 			return nil, fmt.Errorf("the project %s has no agent %s", project, agentName)
 		}
+		if !holds(chosen) {
+			return nil, fmt.Errorf("the agent %s has no scope %s", agentName, scopeNames(need))
+		}
+	} else {
+		for _, candidate := range agents {
+			if holds(candidate) {
+				chosen = candidate
+				break
+			}
+		}
+		if !holds(chosen) {
+			return nil, fmt.Errorf("no agent of the project %s has the scope %s",
+				project, scopeNames(need))
+		}
 	}
 	return &auth.Principal{
 		AgentID:      chosen.ID,
 		ProjectID:    projectID,
 		Name:         chosen.Name,
-		Scopes:       []domain.Scope{domain.ScopeAdministration, domain.ScopeTasksExecute},
+		Scopes:       scopes,
 		Capabilities: chosen.Capabilities,
 	}, nil
+}
+
+// scopeNames renders the scopes for a message.
+func scopeNames(scopes []domain.Scope) string {
+	names := make([]string, 0, len(scopes))
+	for _, scope := range scopes {
+		names = append(names, string(scope))
+	}
+	return strings.Join(names, ", ")
 }
 
 // humanDuration renders a duration in a short human readable form.

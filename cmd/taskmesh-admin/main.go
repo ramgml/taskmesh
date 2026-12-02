@@ -88,6 +88,13 @@ func run(args []string, out io.Writer) error {
 	reason := flags.String("reason", "", "the reason of the requeue")
 	requestKey := flags.String("request-key", "", "the idempotency key of the command")
 	additionalAttempts := flags.Int("additional-attempts", 0, "the additional attempts of the task")
+	title := flags.String("title", "", "the title of the task")
+	instructions := flags.String("instructions", "", "the brief of the task")
+	criteria := flags.String("accept", "", "comma separated acceptance criteria")
+	policy := flags.String("policy", "any", "the execution policy of the task")
+	dependsOn := flags.String("depends-on", "", "comma separated identifiers of the dependencies")
+	maxAttempts := flags.Int("max-attempts", 3, "the failure budget of the task")
+	priority := flags.Int("priority", 0, "the priority of the task")
 
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
@@ -163,6 +170,10 @@ func run(args []string, out io.Writer) error {
 		}
 		return requeueTask(ctx, out, pool, service, *projectName, *agentName,
 			flags.Args()[0], *reason, *requestKey, *additionalAttempts, *asJSON)
+	case "create-task":
+		return createTask(ctx, out, pool, service, *projectName, *agentName,
+			*title, *instructions, *criteria, *policy, *capabilities, *dependsOn,
+			*requestKey, *maxAttempts, *priority, *asJSON)
 	case "cancel":
 		if len(flags.Args()) < 1 {
 			return errors.New("the identifier of the task is required")
