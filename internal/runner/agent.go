@@ -126,19 +126,17 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 	runCtx, cancel := context.WithTimeout(ctx, a.cfg.Timeout.Duration)
 	defer cancel()
 
-	// The report of the outcome must not die with the deadline of the run:
-	// the work of a task that runs out of time is still a result, and the
-	// server has to learn that the run is over.
-	reportCtx, cancelReport := context.WithTimeout(context.WithoutCancel(ctx), a.cfg.ReportTimeout.Duration)
-	defer cancelReport()
-
 	workspace, err := a.prepareWorkspace(claim.Run.ID)
 	if err != nil {
+		reportCtx, cancelReport := a.reportContext(ctx)
+		defer cancelReport()
 		return a.reportFailure(reportCtx, claim, err)
 	}
 
 	// A task with a Git profile works on a clone of the source repository.
 	if err := a.prepareRepository(workspace, claim); err != nil {
+		reportCtx, cancelReport := a.reportContext(ctx)
+		defer cancelReport()
 		return a.reportFailure(reportCtx, claim, err)
 	}
 	// The workspace of a failed task is kept for the diagnostics; the
@@ -205,6 +203,13 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 
 	output, runErr := a.runExecutor(runCtx, workspace, claim)
 
+	// The report of the outcome starts when the work is over. Its deadline
+	// is its own: a task that ran out of time still has to tell the server
+	// that it is over, otherwise the task returns to the queue forever
+	// (SPEC §14 LEASE-009).
+	reportCtx, cancelReport := a.reportContext(ctx)
+	defer cancelReport()
+
 	heartbeatMutex.Lock()
 	heartbeatFailure := heartbeatErr
 	heartbeatMutex.Unlock()
@@ -258,6 +263,19 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 		slog.String("task_id", claim.Task.ID),
 		slog.String("run_id", claim.Run.ID))
 	return nil
+}
+
+// reportContext returns the context of the report of the outcome.
+//
+// The report lives on its own deadline, and the deadline starts when the
+// report begins: the work of a task that runs out of time is still a result,
+// and the server has to learn that the run is over.
+func (a *Agent) reportContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := a.cfg.ReportTimeout.Duration
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 }
 
 // uploadWorkspace stores the files of the task as artifacts of the run. A
