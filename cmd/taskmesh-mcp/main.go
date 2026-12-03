@@ -98,6 +98,10 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 		return writer.Flush()
 	}
 
+	// The answers of the requests leave the client in the order of the
+	// requests, even though the requests are served in parallel.
+	answers := newOrderedWriter(write)
+
 	// The requests and the streams are waited for before the proxy
 	// returns. The deferred calls run in the reverse order of their
 	// declaration: the context is cancelled first, so the requests that are
@@ -111,6 +115,15 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 	// input, so the background readers finish before the proxy returns.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	// The writer of the answers stops with the client.
+	var writerDone sync.WaitGroup
+	writerDone.Add(1)
+	go func() {
+		defer writerDone.Done()
+		answers.run(ctx)
+	}()
+	defer writerDone.Wait()
 
 	// The session of the server is shared by the requests, and the requests
 	// run in parallel, so the session is guarded.
@@ -134,12 +147,17 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 	var activeMutex sync.Mutex
 	active := map[string]context.CancelFunc{}
 
+	// The order of the requests: the answers keep it.
+	var sequenceMutex sync.Mutex
+	sequence := 0
+
 	for {
 		line, err := reader.ReadString('\n')
 		if trimmed := strings.TrimSpace(line); trimmed != "" {
 			debugf("client -> %s", trimmed)
 			handleMessage(ctx, client, opts, trimmed, readSession, writeSession,
-				write, &readers, &requests, &activeMutex, active)
+				write, answers, &readers, &requests, &activeMutex, active,
+				&sequenceMutex, &sequence)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -155,6 +173,65 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 	}
 }
 
+// orderedWriter writes the answers of the requests in the order of the
+// requests.
+//
+// The requests are served in parallel, so a fast answer could overtake the
+// answer of an earlier request. The harness reads the answers in the order
+// it sent the requests, so the answers wait for their turn.
+type orderedWriter struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	next    int
+	pending map[int][]byte
+	write   func([]byte) error
+}
+
+// newOrderedWriter builds a writer that keeps the order of the answers.
+func newOrderedWriter(write func([]byte) error) *orderedWriter {
+	writer := &orderedWriter{
+		pending: map[int][]byte{},
+		write:   write,
+	}
+	writer.cond = sync.NewCond(&writer.mu)
+	return writer
+}
+
+// put hands an answer to the writer.
+func (w *orderedWriter) put(seq int, message []byte) {
+	w.mu.Lock()
+	w.pending[seq] = message
+	w.mu.Unlock()
+	w.cond.Broadcast()
+}
+
+// run writes the answers in the order of the requests. It returns when the
+// context is done.
+func (w *orderedWriter) run(ctx context.Context) {
+	for {
+		w.mu.Lock()
+		var message []byte
+		for {
+			value, ok := w.pending[w.next]
+			if ok {
+				delete(w.pending, w.next)
+				w.next++
+				message = value
+				break
+			}
+			if ctx.Err() != nil {
+				w.mu.Unlock()
+				return
+			}
+			w.cond.Wait()
+		}
+		w.mu.Unlock()
+		if err := w.write(message); err != nil {
+			return
+		}
+	}
+}
+
 // handleMessage serves one message of the harness.
 //
 // A notification of the harness is answered right away, a request is served
@@ -162,8 +239,10 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 // of the harness.
 func handleMessage(ctx context.Context, client *http.Client, opts proxyOptions,
 	message string, readSession func() string, writeSession func(string),
-	write func([]byte) error, readers *sync.WaitGroup, requests *sync.WaitGroup,
-	activeMutex *sync.Mutex, active map[string]context.CancelFunc) {
+	write func([]byte) error, answers *orderedWriter, readers *sync.WaitGroup,
+	requests *sync.WaitGroup, activeMutex *sync.Mutex,
+	active map[string]context.CancelFunc, sequenceMutex *sync.Mutex,
+	sequence *int) {
 
 	var envelope struct {
 		ID     json.RawMessage `json:"id"`
@@ -200,7 +279,7 @@ func handleMessage(ctx context.Context, client *http.Client, opts proxyOptions,
 		requests.Add(1)
 		go func() {
 			defer requests.Done()
-			if _, err := forward(ctx, client, opts, readSession(),
+			if _, _, err := forward(ctx, client, opts, readSession(),
 				[]byte(message), write, readers); err != nil {
 				fmt.Fprintf(os.Stderr, "taskmesh-mcp: %v\n", err)
 			}
@@ -210,6 +289,10 @@ func handleMessage(ctx context.Context, client *http.Client, opts proxyOptions,
 
 	id := messageID(envelope.ID)
 	rawID := envelope.ID
+	sequenceMutex.Lock()
+	seq := *sequence
+	*sequence++
+	sequenceMutex.Unlock()
 	requestCtx, cancelRequest := context.WithCancel(ctx)
 	activeMutex.Lock()
 	active[id] = cancelRequest
@@ -226,7 +309,7 @@ func handleMessage(ctx context.Context, client *http.Client, opts proxyOptions,
 			activeMutex.Unlock()
 		}()
 
-		sessionID, err := forward(requestCtx, client, opts, readSession(),
+		sessionID, answer, err := forward(requestCtx, client, opts, readSession(),
 			[]byte(message), write, readers)
 		if err != nil {
 			// The harness waits for an answer of every request. A request
@@ -238,10 +321,11 @@ func handleMessage(ctx context.Context, client *http.Client, opts proxyOptions,
 				code = -32800
 				text = "the request was cancelled"
 			}
-			if writeErr := write(errorMessage(rawID, code, text)); writeErr != nil {
-				fmt.Fprintf(os.Stderr, "taskmesh-mcp: %v\n", writeErr)
-			}
+			answers.put(seq, errorMessage(rawID, code, text))
 			return
+		}
+		if len(answer) > 0 {
+			answers.put(seq, answer)
 		}
 		writeSession(sessionID)
 	}()
@@ -284,18 +368,20 @@ func errorMessage(id json.RawMessage, code int, text string) []byte {
 	return encoded
 }
 
-// forward sends a message to the server and writes the answers.
+// forward sends a message to the server and returns the answer.
 //
-// The answers are written as soon as they arrive: the server may answer with
-// an open event stream, and waiting for its end would hang the client.
+// The answer of a request is returned, not written: the answers leave the
+// client in the order of the requests. The messages of an open event stream
+// are written as they arrive: the server may answer with a stream, and
+// waiting for its end would hang the client.
 func forward(ctx context.Context, client *http.Client, opts proxyOptions,
 	session string, message []byte, out func([]byte) error,
-	readers *sync.WaitGroup) (string, error) {
+	readers *sync.WaitGroup) (string, []byte, error) {
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, opts.endpoint,
 		bytes.NewReader(message))
 	if err != nil {
-		return session, fmt.Errorf("taskmesh-mcp: build request: %w", err)
+		return session, nil, fmt.Errorf("taskmesh-mcp: build request: %w", err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json, text/event-stream")
@@ -308,7 +394,7 @@ func forward(ctx context.Context, client *http.Client, opts proxyOptions,
 
 	response, err := client.Do(request)
 	if err != nil {
-		return session, fmt.Errorf("taskmesh-mcp: send message: %w", err)
+		return session, nil, fmt.Errorf("taskmesh-mcp: send message: %w", err)
 	}
 
 	sessionID := response.Header.Get("Mcp-Session-Id")
@@ -330,21 +416,15 @@ func forward(ctx context.Context, client *http.Client, opts proxyOptions,
 				fmt.Fprintf(os.Stderr, "taskmesh-mcp: %v\n", err)
 			}
 		}(response.Body)
-		return sessionID, nil
+		return sessionID, nil, nil
 	}
 	defer func() { _ = response.Body.Close() }()
 
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
-		return sessionID, fmt.Errorf("taskmesh-mcp: read answer: %w", err)
+		return sessionID, nil, fmt.Errorf("taskmesh-mcp: read answer: %w", err)
 	}
-	if len(bytes.TrimSpace(body)) == 0 {
-		return sessionID, nil
-	}
-	if err := out(bytes.TrimSpace(body)); err != nil {
-		return sessionID, err
-	}
-	return sessionID, nil
+	return sessionID, bytes.TrimSpace(body), nil
 }
 
 // forwardEventStream copies the JSON-RPC messages of a server sent event
