@@ -17,6 +17,7 @@ import (
 
 	"github.com/taskmesh/taskmesh/internal/auth"
 	"github.com/taskmesh/taskmesh/internal/domain"
+	"github.com/taskmesh/taskmesh/internal/service/githandoff"
 	pgauth "github.com/taskmesh/taskmesh/internal/store/postgres/auth"
 )
 
@@ -216,10 +217,90 @@ func (s *Service) CreateGitProfile(ctx context.Context, profile domain.GitProfil
 	if profile.ResultRefPrefix == "" {
 		profile.ResultRefPrefix = domain.DefaultResultRefPrefix
 	}
+	// The allowlist of the hosts of the profile is the boundary of the
+	// project: a worker may not publish outside of it (SPEC §26 GIT-003).
+	// When the operator does not name the hosts, the hosts of the remotes
+	// of the profile are the allowlist.
+	if len(profile.AllowedHosts) == 0 {
+		for _, remote := range []string{profile.SourceRemote, profile.ResultRemote} {
+			host := githandoff.RemoteHost(remote)
+			if host == "" {
+				continue
+			}
+			if !containsHost(profile.AllowedHosts, host) {
+				profile.AllowedHosts = append(profile.AllowedHosts, host)
+			}
+		}
+	}
+	for _, remote := range []string{profile.SourceRemote, profile.ResultRemote} {
+		host := githandoff.RemoteHost(remote)
+		if host == "" {
+			continue
+		}
+		if !containsHost(profile.AllowedHosts, host) {
+			return domain.GitProfile{}, domain.NewError(domain.CodeInvalidRequest,
+				"the host of the remote is outside the allowlist of the profile").
+				WithDetail("remote", remote).
+				WithDetail("allowed_hosts", strings.Join(profile.AllowedHosts, ","))
+		}
+	}
 	if _, err := s.store.ProjectByID(ctx, profile.ProjectID); err != nil {
 		return domain.GitProfile{}, err
 	}
 	return s.store.CreateGitProfile(ctx, profile)
+}
+
+// UpdateGitProfile changes the remotes and the host allowlist of a Git
+// remote profile of a project.
+//
+// The name of the profile stays: the tasks of the project refer to it, and a
+// task that runs keeps the profile it was started with.
+func (s *Service) UpdateGitProfile(ctx context.Context, profile domain.GitProfile) (domain.GitProfile, error) {
+	if strings.TrimSpace(profile.SourceRemote) == "" || strings.TrimSpace(profile.ResultRemote) == "" {
+		return domain.GitProfile{}, domain.NewError(domain.CodeInvalidRequest,
+			"git profile remotes must not be empty")
+	}
+	if strings.TrimSpace(profile.TargetBranch) == "" {
+		return domain.GitProfile{}, domain.NewError(domain.CodeInvalidRequest,
+			"git profile target branch must not be empty")
+	}
+	if profile.ResultRefPrefix == "" {
+		profile.ResultRefPrefix = domain.DefaultResultRefPrefix
+	}
+	if len(profile.AllowedHosts) == 0 {
+		for _, remote := range []string{profile.SourceRemote, profile.ResultRemote} {
+			host := githandoff.RemoteHost(remote)
+			if host == "" {
+				continue
+			}
+			if !containsHost(profile.AllowedHosts, host) {
+				profile.AllowedHosts = append(profile.AllowedHosts, host)
+			}
+		}
+	}
+	for _, remote := range []string{profile.SourceRemote, profile.ResultRemote} {
+		host := githandoff.RemoteHost(remote)
+		if host == "" {
+			continue
+		}
+		if !containsHost(profile.AllowedHosts, host) {
+			return domain.GitProfile{}, domain.NewError(domain.CodeInvalidRequest,
+				"the host of the remote is outside the allowlist of the profile").
+				WithDetail("remote", remote).
+				WithDetail("allowed_hosts", strings.Join(profile.AllowedHosts, ","))
+		}
+	}
+	return s.store.UpdateGitProfile(ctx, profile)
+}
+
+// containsHost reports whether the host is in the list.
+func containsHost(hosts []string, host string) bool {
+	for _, value := range hosts {
+		if strings.EqualFold(strings.TrimSpace(value), host) {
+			return true
+		}
+	}
+	return false
 }
 
 // GitProfiles returns the Git remote profiles of a project.

@@ -284,6 +284,100 @@ func TestCreateGitProfile(t *testing.T) {
 	}
 }
 
+// TestCreateGitProfileFillsTheAllowlist checks that the hosts of the remotes
+// of a profile become the host allowlist of the profile: a worker may not
+// publish outside of it (SPEC §26 GIT-003).
+func TestCreateGitProfileFillsTheAllowlist(t *testing.T) {
+	service, _ := newService(t)
+	ctx := context.Background()
+
+	project, err := service.CreateProject(ctx, "alpha")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	profile, err := service.CreateGitProfile(ctx, domain.GitProfile{
+		ProjectID:    project.ID,
+		Name:         "github",
+		SourceRemote: "https://github.com/owner/repo.git",
+		ResultRemote: "ssh://git@github.com/owner/repo.git",
+		TargetBranch: "main",
+	})
+	if err != nil {
+		t.Fatalf("CreateGitProfile: %v", err)
+	}
+	if len(profile.AllowedHosts) != 1 || profile.AllowedHosts[0] != "github.com" {
+		t.Fatalf("allowed hosts = %v", profile.AllowedHosts)
+	}
+}
+
+// TestCreateGitProfileRejectsARemoteOutsideTheAllowlist checks that a remote
+// outside the host allowlist of the profile is refused.
+func TestCreateGitProfileRejectsARemoteOutsideTheAllowlist(t *testing.T) {
+	service, _ := newService(t)
+	ctx := context.Background()
+
+	project, err := service.CreateProject(ctx, "alpha")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	_, err = service.CreateGitProfile(ctx, domain.GitProfile{
+		ProjectID:    project.ID,
+		Name:         "mixed",
+		SourceRemote: "https://github.com/owner/repo.git",
+		ResultRemote: "https://git.sourcecraft.dev/owner/repo.git",
+		TargetBranch: "main",
+		AllowedHosts: []string{"github.com"},
+	})
+	if err == nil {
+		t.Fatal("a remote outside the allowlist must be refused")
+	}
+}
+
+// TestUpdateGitProfileChangesTheRemotesAndTheAllowlist checks that a profile
+// of a project is updated in place: the tasks refer to it by name.
+func TestUpdateGitProfileChangesTheRemotesAndTheAllowlist(t *testing.T) {
+	service, _ := newService(t)
+	ctx := context.Background()
+
+	project, err := service.CreateProject(ctx, "alpha")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	profile, err := service.CreateGitProfile(ctx, domain.GitProfile{
+		ProjectID:    project.ID,
+		Name:         "sourcecraft",
+		SourceRemote: "https://git.sourcecraft.dev/owner/repo.git",
+		ResultRemote: "https://git.sourcecraft.dev/owner/repo.git",
+		TargetBranch: "main",
+	})
+	if err != nil {
+		t.Fatalf("CreateGitProfile: %v", err)
+	}
+
+	updated, err := service.UpdateGitProfile(ctx, domain.GitProfile{
+		ID:              profile.ID,
+		ProjectID:       project.ID,
+		Name:            profile.Name,
+		SourceRemote:    "https://github.com/owner/repo.git",
+		ResultRemote:    "https://github.com/owner/repo.git",
+		TargetBranch:    "main",
+		AllowedHosts:    []string{"github.com"},
+		ResultRefPrefix: profile.ResultRefPrefix,
+	})
+	if err != nil {
+		t.Fatalf("UpdateGitProfile: %v", err)
+	}
+	if updated.SourceRemote != "https://github.com/owner/repo.git" {
+		t.Fatalf("source remote = %q", updated.SourceRemote)
+	}
+	if len(updated.AllowedHosts) != 1 || updated.AllowedHosts[0] != "github.com" {
+		t.Fatalf("allowed hosts = %v", updated.AllowedHosts)
+	}
+}
+
 func TestCreateGitProfileRequiresRemotes(t *testing.T) {
 	service, _ := newService(t)
 	ctx := context.Background()

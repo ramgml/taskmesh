@@ -242,6 +242,27 @@ func (s *Store) CreateGitProfile(ctx context.Context, profile domain.GitProfile)
 	return created, nil
 }
 
+// UpdateGitProfile writes the changed fields of a Git remote profile.
+//
+// The profile of a project keeps its name: the tasks of the project refer to
+// it by name, and a task that runs keeps the profile it was started with.
+func (s *Store) UpdateGitProfile(ctx context.Context, profile domain.GitProfile) (domain.GitProfile, error) {
+	command, err := s.pool.Exec(ctx, `
+		UPDATE project_git_profiles
+		SET source_remote = $2, result_remote = $3, target_branch = $4,
+		    result_ref_prefix = $5, allowed_hosts = $6
+		WHERE id = $1`,
+		profile.ID, profile.SourceRemote, profile.ResultRemote,
+		profile.TargetBranch, profile.ResultRefPrefix, profile.AllowedHosts)
+	if err != nil {
+		return domain.GitProfile{}, fmt.Errorf("postgresauth: update the git profile: %w", err)
+	}
+	if command.RowsAffected() == 0 {
+		return domain.GitProfile{}, domain.ErrNotFound
+	}
+	return s.GitProfileByID(ctx, profile.ID)
+}
+
 // GitProfileByID returns a Git remote profile by its identifier.
 func (s *Store) GitProfileByID(ctx context.Context, id domain.GitProfileID) (domain.GitProfile, error) {
 	var profile domain.GitProfile

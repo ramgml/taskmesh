@@ -273,6 +273,35 @@ func createGitProfile(ctx context.Context, out io.Writer, service *admin.Service
 		return err
 	}
 
+	// A profile of the same name is updated: the tasks of the project refer
+	// to the profile by name, and a second profile with the same name would
+	// make the choice of the profile ambiguous.
+	profiles, err := service.GitProfiles(ctx, projectID)
+	if err != nil {
+		return err
+	}
+	for _, existing := range profiles {
+		if existing.Name != name {
+			continue
+		}
+		updated, err := service.UpdateGitProfile(ctx, domain.GitProfile{
+			ID:              existing.ID,
+			ProjectID:       projectID,
+			Name:            name,
+			SourceRemote:    source,
+			ResultRemote:    result,
+			TargetBranch:    branch,
+			AllowedHosts:    splitList(hosts),
+			ResultRefPrefix: existing.ResultRefPrefix,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "git profile %s (%s) updated for project %s (allowed hosts: %s)\n",
+			updated.Name, updated.ID, project, strings.Join(updated.AllowedHosts, ","))
+		return nil
+	}
+
 	profile, err := service.CreateGitProfile(ctx, domain.GitProfile{
 		ProjectID:    projectID,
 		Name:         name,
@@ -285,8 +314,8 @@ func createGitProfile(ctx context.Context, out io.Writer, service *admin.Service
 		return err
 	}
 
-	fmt.Fprintf(out, "git profile %s (%s) created for project %s\n",
-		profile.Name, profile.ID, project)
+	fmt.Fprintf(out, "git profile %s (%s) created for project %s (allowed hosts: %s)\n",
+		profile.Name, profile.ID, project, strings.Join(profile.AllowedHosts, ","))
 	return nil
 }
 

@@ -141,13 +141,37 @@ printf 'Ответь одним словом: ок\n' | pi --print --no-session 
 
 Если ответ не пришёл, дело в конфиге агента, а не в задаче.
 
+### Хосты и allowlist
+
+Хост Git-хоста — часть профиля проекта: `allowed_hosts` задаёт границу, за
+которую воркер выйти не может (SPEC §26 GIT-003). Профиль с пустым
+allowlist получает хосты своих remote'ов автоматически, а remote вне
+allowlist сервер не примет.
+
+```bash
+# SourceCraft
+taskmesh-admin git-profile --project alpha --name sourcecraft \
+  --source https://git.sourcecraft.dev/ram56/taskmesh-results.git \
+  --result https://git.sourcecraft.dev/ram56/taskmesh-results.git \
+  --branch main --allowed-hosts git.sourcecraft.dev
+
+# GitHub
+taskmesh-admin git-profile --project alpha --name github \
+  --source https://github.com/ramgml/taskmesh-results.git \
+  --result https://github.com/ramgml/taskmesh-results.git \
+  --branch main --allowed-hosts github.com
+```
+
+Команда обновляет профиль с тем же именем: второй профиль с тем же именем
+сделал бы выбор профиля неоднозначным.
+
 ### Credentials узла
 
 Git-credentials хранятся на узле исполнителя, а не в TaskMesh (SPEC §26
 GIT-005). Два рабочих варианта:
 
 ```bash
-# SSH-ключ узла
+# SSH-ключ узла (GitHub, SourceCraft)
 git clone ssh://git@host/owner/repo.git
 
 # HTTPS с credential store узла
@@ -155,6 +179,9 @@ git config --global credential.helper store
 printf 'https://user:token@host\n' > /root/.git-credentials
 chmod 600 /root/.git-credentials
 ```
+
+Один файл credentials узла может содержать несколько хостов — по строке на
+хост, так что SourceCraft и GitHub работают через одну и ту же настройку.
 
 Раннер, запущенный без `HOME` в окружении, не найдёт `~/.gitconfig`.
 Поэтому для systemd-юнита задан `HOME=/root`, а на узле дополнительно

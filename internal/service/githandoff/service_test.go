@@ -4,6 +4,7 @@ package githandoff_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/taskmesh/taskmesh/internal/domain"
@@ -202,6 +203,43 @@ func TestPrepareRunHandoffIssuesUniqueResultRef(t *testing.T) {
 	}
 	if prepared.Handoff.GitProfileID != f.profile.ID {
 		t.Fatalf("profile = %s", prepared.Handoff.GitProfileID)
+	}
+}
+
+// TestPrepareRunHandoffRejectsARemoteOutsideTheAllowlist checks that a run
+// is not started with a profile whose remote points outside the host
+// allowlist of the profile: the allowlist is the boundary of the project
+// (SPEC §26 GIT-003).
+func TestPrepareRunHandoffRejectsARemoteOutsideTheAllowlist(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// The remote of the profile points to a host that is not in the
+	// allowlist of the profile.
+	f.profile.ResultRemote = "https://evil.example.com/res.git"
+	if _, err := f.harness.Pool.Exec(ctx,
+		`UPDATE project_git_profiles SET result_remote = $2 WHERE id = $1`,
+		f.profile.ID, f.profile.ResultRemote); err != nil {
+		t.Fatalf("update the profile: %v", err)
+	}
+
+	task := f.createTask(t, true)
+	run := f.createRun(t, task, 1)
+
+	tx, err := f.harness.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	_, err = f.service.PrepareRunHandoff(ctx, tx, githandoff.PrepareRequest{
+		Task: task, RunID: run.ID, Attempt: 1,
+	})
+	if err == nil {
+		t.Fatal("the handoff of a remote outside the allowlist must be refused")
+	}
+	if !strings.Contains(err.Error(), "allowlist") {
+		t.Fatalf("the error must name the allowlist: %v", err)
 	}
 }
 

@@ -54,6 +54,55 @@ func NewService(pool *pgxpool.Pool) *Service {
 // shaPattern matches a full Git commit SHA.
 var shaPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
+// RemoteHost returns the host of a Git remote.
+//
+// The remote of a profile is written as an HTTP(S) URL, an SSH URL or the
+// scp-like form of SSH. The host of a local remote is empty: a local path
+// belongs to the node and not to a network.
+func RemoteHost(remote string) string {
+	value := strings.TrimSpace(remote)
+	if value == "" {
+		return ""
+	}
+	if strings.HasPrefix(value, "file://") {
+		return ""
+	}
+	if index := strings.Index(value, "://"); index >= 0 {
+		rest := value[index+3:]
+		if at := strings.Index(rest, "@"); at >= 0 {
+			rest = rest[at+1:]
+		}
+		if slash := strings.Index(rest, "/"); slash >= 0 {
+			rest = rest[:slash]
+		}
+		return strings.ToLower(rest)
+	}
+	// The scp-like form of SSH: git@host:owner/repo.git
+	if at := strings.Index(value, "@"); at >= 0 {
+		rest := value[at+1:]
+		if colon := strings.Index(rest, ":"); colon >= 0 {
+			rest = rest[:colon]
+		}
+		return strings.ToLower(rest)
+	}
+	return ""
+}
+
+// HostAllowed reports whether the host of a remote is in the allowlist of
+// the profile. A remote without a host (a local path) is always allowed.
+func HostAllowed(profile domain.GitProfile, remote string) bool {
+	host := RemoteHost(remote)
+	if host == "" {
+		return true
+	}
+	for _, allowed := range profile.AllowedHosts {
+		if strings.EqualFold(strings.TrimSpace(allowed), host) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsFullSHA reports whether the value is a full Git commit SHA.
 func IsFullSHA(value string) bool {
 	return shaPattern.MatchString(value)
@@ -94,6 +143,18 @@ func (s *Service) PrepareRunHandoff(ctx context.Context, tx pgx.Tx,
 	base, inputs, integration, err := s.resolveInputs(ctx, tx, req.Task)
 	if err != nil {
 		return Prepared{}, err
+	}
+
+	// The worker may not publish outside the remotes of the profile: the
+	// host allowlist of the profile is the boundary of the project
+	// (SPEC §26 GIT-003).
+	for _, remote := range []string{profile.SourceRemote, profile.ResultRemote} {
+		if !HostAllowed(profile, remote) {
+			return Prepared{}, domain.NewError(domain.CodeGitRemoteForbidden,
+				"the remote of the profile is outside the host allowlist").
+				WithDetail("remote", remote).
+				WithDetail("allowed_hosts", strings.Join(profile.AllowedHosts, ","))
+		}
 	}
 
 	ref, err := resultRef(profile, req.Task.ID, req.RunID)

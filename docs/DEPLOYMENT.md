@@ -120,8 +120,18 @@ Git-обмен включается профилем проекта: серве�
 taskmesh-admin git-profile --dsn "$DSN" --project alpha --name sourcecraft \
   --source https://git.sourcecraft.dev/ram56/taskmesh-results.git \
   --result https://git.sourcecraft.dev/ram56/taskmesh-results.git \
-  --branch main
+  --branch main --allowed-hosts git.sourcecraft.dev
+
+# другой хост — GitHub
+taskmesh-admin git-profile --dsn "$DSN" --project alpha --name github \
+  --source https://github.com/ramgml/taskmesh-results.git \
+  --result https://github.com/ramgml/taskmesh-results.git \
+  --branch main --allowed-hosts github.com
 ```
+
+Хосты в `--allowed-hosts` — граница проекта: сервер не выдаст прогону remote
+вне allowlist (SPEC §26 GIT-003). Пустой allowlist заполняется хостами
+remote'ов автоматически. Повторный вызов с тем же именем обновляет профиль.
 
 Профиль выдаётся задаче при постановке:
 
