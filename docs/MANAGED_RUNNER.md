@@ -114,6 +114,29 @@ sudo install -m 0600 token /opt/taskmesh-runner/token
 `source_remote`, `result_remote`, `target_branch`) и раздел `git` в `task.json`:
 агент знает, куда уйдёт его работа.
 
+### Fallback-доставка: bundle
+
+Если Git-хост не принял коммит, раннер **не теряет код**: он собирает
+`git bundle` того же коммита, загружает его артефактом (`result.bundle`,
+`application/x-git-bundle`) и отправляет отчёт с `delivery=bundle` и
+`bundle_artifact_id`. Сервер проверяет, что артефакт принадлежит этому же
+прогону и финализирован, и записывает bundle-доставку в `run_git_results`.
+
+Бандл содержит всю историю рабочей директории, поэтому `base_commit`
+прогона — предок `head_commit`, и код проверяется как обычно.
+
+Забрать код из бандла:
+
+```bash
+git init repo && cd repo
+git fetch /path/to/result.bundle refs/taskmesh/result
+git checkout FETCH_HEAD
+```
+
+Архив всего workspace (`workspace.tar.gz`) больше не создаётся, когда код
+доставлен: он остаётся только для провалившихся прогонов, где работу
+попытки надо сохранить.
+
 ### Кто закрывает прогон
 
 Прогон закрывает **раннер**: он коммитит работу, публикует её в Git и
