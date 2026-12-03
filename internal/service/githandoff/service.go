@@ -366,6 +366,13 @@ func (s *Service) ValidateGitResult(ctx context.Context, tx pgx.Tx,
 		return domain.NewError(domain.CodeInvalidRequest,
 			"the result head must be a full commit SHA")
 	}
+	// A result that does not change the base commit is not a result: the
+	// worker has to publish the commit of its work.
+	if handoff.BaseCommit != "" && result.HeadCommit == handoff.BaseCommit {
+		return domain.NewError(domain.CodeInvalidRequest,
+			"the result does not change the base commit of the run").
+			WithDetail("base_commit", handoff.BaseCommit)
+	}
 	if handoff.BaseCommit != "" && !IsFullSHA(handoff.BaseCommit) {
 		return domain.NewError(domain.CodeInvalidRequest,
 			"the base commit of the run must be a full commit SHA")

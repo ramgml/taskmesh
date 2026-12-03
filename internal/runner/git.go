@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -87,6 +88,11 @@ func (a *Agent) buildResult(workspace string, claim claimResult,
 	if err := a.publish(workspace, claim, head); err != nil {
 		return nil, err
 	}
+
+	a.logger.Info("the git result of the task is built",
+		slog.String("result_ref", claim.Handoff.ResultRef),
+		slog.String("base_commit", claim.Handoff.BaseCommit),
+		slog.String("head_commit", head))
 
 	result["git"] = map[string]any{
 		"kind":           "git",

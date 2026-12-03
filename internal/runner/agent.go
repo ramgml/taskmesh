@@ -376,6 +376,10 @@ func (a *Agent) runExecutor(ctx context.Context, workspace string,
 		"revision":            claim.Task.Revision,
 		"run_id":              claim.Run.ID,
 		"workspace":           workspace,
+		// The runner owns the run: it publishes the result and closes the
+		// run. The agent must not close it, or the result of the run is
+		// lost.
+		"close_run_by_runner": true,
 	}
 	if claim.Handoff != nil && claim.Handoff.ResultRef != "" {
 		// The executor works in a clone of the source repository and its

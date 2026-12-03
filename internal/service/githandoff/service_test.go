@@ -558,6 +558,50 @@ func TestValidateGitResultRejectsForeignProfile(t *testing.T) {
 	}
 }
 
+// baseCommit is the full commit SHA of the base of a run.
+const baseCommit = "0123456789abcdef0123456789abcdef01234567"
+
+// TestValidateGitResultRejectsAHeadThatDoesNotChangeTheBase checks that a
+// result without changes is not a result: the worker has to publish the
+// commit of its work (SPEC §26 GIT-003).
+func TestValidateGitResultRejectsAHeadThatDoesNotChangeTheBase(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	task := f.createTask(t, true)
+	run := f.createRun(t, task, 1)
+	tx, err := f.harness.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	run.GitHandoff = &domain.GitHandoff{
+		GitProfileID: f.profile.ID,
+		BaseCommit:   baseCommit,
+		ResultRef:    domain.DefaultResultRefPrefix + string(task.ID) + "/" + string(run.ID),
+		TargetBranch: "main",
+		Delivery:     domain.GitDeliveryRemote,
+	}
+
+	err = f.service.ValidateGitResult(ctx, tx, run, &domain.GitResult{
+		Kind:         "git",
+		Delivery:     domain.GitDeliveryRemote,
+		GitProfileID: f.profile.ID,
+		BaseCommit:   baseCommit,
+		HeadCommit:   baseCommit,
+		ResultRef:    run.GitHandoff.ResultRef,
+		TargetBranch: "main",
+		Verification: domain.VerificationRunnerAttested,
+	})
+	if err == nil {
+		t.Fatal("a result that does not change the base commit must be refused")
+	}
+	if !strings.Contains(err.Error(), "does not change the base commit") {
+		t.Fatalf("the error must name the base commit: %v", err)
+	}
+}
+
 func TestValidateGitResultRejectsShortSHA(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
