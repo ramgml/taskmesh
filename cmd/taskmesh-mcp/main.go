@@ -113,19 +113,20 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 
 	// The writer of the answers stops with the client.
 	var writerDone sync.WaitGroup
-	writerDone.Add(1)
-	go func() {
-		defer writerDone.Done()
-		answers.run(ctx)
-	}()
 	defer writerDone.Wait()
 
 	// The context of the streams is cancelled when the harness closes the
 	// input, so the background readers finish before the proxy returns.
 	// The cancel is declared last, so it runs first: the requests and the
 	// writer stop before the client waits for them.
-	ctx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	writerDone.Add(1)
+	go func() {
+		defer writerDone.Done()
+		answers.run(runCtx)
+	}()
 
 	// The session of the server is shared by the requests, and the requests
 	// run in parallel, so the session is guarded.
@@ -157,7 +158,7 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 		line, err := reader.ReadString('\n')
 		if trimmed := strings.TrimSpace(line); trimmed != "" {
 			debugf("client -> %s", trimmed)
-			handleMessage(ctx, client, opts, trimmed, readSession, writeSession,
+			handleMessage(runCtx, client, opts, trimmed, readSession, writeSession,
 				write, answers, &readers, &requests, &activeMutex, active,
 				&sequenceMutex, &sequence)
 		}
@@ -168,7 +169,7 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 			}
 			return fmt.Errorf("taskmesh-mcp: read message: %w", err)
 		}
-		if ctx.Err() != nil {
+		if runCtx.Err() != nil {
 			cancel()
 			return nil
 		}
