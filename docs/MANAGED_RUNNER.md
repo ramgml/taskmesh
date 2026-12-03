@@ -114,6 +114,17 @@ sudo install -m 0600 token /opt/taskmesh-runner/token
 `source_remote`, `result_remote`, `target_branch`) и раздел `git` в `task.json`:
 агент знает, куда уйдёт его работа.
 
+### Кто закрывает прогон
+
+Прогон закрывает **раннер**: он коммитит работу, публикует её в Git и
+отправляет отчёт о результате. Агент внутри задачи этого не делает — в
+`task.json` ему передаётся `"close_run_by_runner": true`, и промпт исполнителя
+запрещает вызывать `task_complete` и `task_fail`.
+
+Если агент закрывает прогон сам, Git-результат теряется: сервер получает
+`head_commit` агента, который не знает коммита своей работы. Сервер отвергает
+такой результат (`the result does not change the base commit of the run`).
+
 ### Модель агента на узле
 
 Исполнитель вызывает агента (`pi`) без указания модели, если модель не задана
@@ -173,6 +184,20 @@ GIT-005). Два рабочих варианта:
 ```bash
 # SSH-ключ узла (GitHub, SourceCraft)
 git clone ssh://git@host/owner/repo.git
+```
+
+Ключ воркера называется нестандартно, поэтому хост прописан в
+`~/.ssh/config` узла — иначе git его не подхватит:
+
+```
+Host github.com
+	IdentityFile /root/.ssh/id_ed25519_taskmesh
+	IdentitiesOnly yes
+
+Host ssh.sourcecraft.dev
+	IdentityFile /root/.ssh/id_ed25519_taskmesh
+	IdentitiesOnly yes
+```
 
 # HTTPS с credential store узла
 git config --global credential.helper store
