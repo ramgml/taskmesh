@@ -307,3 +307,63 @@ func gitHead(t *testing.T, directory string) string {
 	}
 	return strings.TrimSpace(string(output))
 }
+
+// TestCommitWorkspaceKeepsTheDiagnosticsOutOfTheCommit checks that the files
+// of the agent are not part of the published result: the commit carries the
+// work of the task, not the log of the agent.
+func TestCommitWorkspaceKeepsTheDiagnosticsOutOfTheCommit(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	workspace := filepath.Join(root, "workspace")
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitInit(t, source)
+	gitCommit(t, source, "base.txt", "base\n", "the base commit")
+
+	clone := exec.Command("git", "clone", "-q", "file://"+source, workspace)
+	if output, err := clone.CombinedOutput(); err != nil {
+		t.Fatalf("the clone failed: %v: %s", err, output)
+	}
+	// The agent leaves the work of the task in the working tree.
+	if err := os.WriteFile(filepath.Join(workspace, "work.txt"),
+		[]byte("work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "agent.log"),
+		[]byte("the diagnostics of the agent\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	agent := &Agent{}
+	head, err := agent.commitWorkspace(workspace, claimResult{
+		Task: taskPayload{ID: "task-1", Title: "the task"},
+		Run:  runPayload{ID: "run-1"},
+	})
+	if err != nil {
+		t.Fatalf("the workspace is not committed: %v", err)
+	}
+	if head == "" {
+		t.Fatal("the commit of the workspace is empty")
+	}
+
+	files := exec.Command("git", "show", "--name-only", "--pretty=format:", head)
+	files.Dir = workspace
+	output, err := files.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the files of the commit are not read: %v: %s", err, output)
+	}
+	if strings.Contains(string(output), "agent.log") {
+		t.Fatalf("the diagnostics of the agent are in the commit: %s", output)
+	}
+	if !strings.Contains(string(output), "work.txt") {
+		t.Fatalf("the work of the task is not in the commit: %s", output)
+	}
+}

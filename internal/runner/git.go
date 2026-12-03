@@ -112,8 +112,10 @@ func (a *Agent) commitWorkspace(workspace string, claim claimResult) (string, er
 		return "", nil
 	}
 
+	// The files of the agent are diagnostics, not the result of the task:
+	// they stay out of the commit.
 	commands := [][]string{
-		{"git", "add", "-A"},
+		{"git", "add", "-A", "--", ".", ":(exclude)agent.log", ":(exclude)report.md"},
 		{"git", "-c", "user.name=taskmesh-runner", "-c", "user.email=runner@taskmesh",
 			"commit", "--allow-empty", "-m", "taskmesh: " + claim.Task.Title},
 		{"git", "rev-parse", "HEAD"},
