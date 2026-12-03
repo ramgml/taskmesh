@@ -33,6 +33,13 @@ Usage:
   taskmesh-admin revoke      --agent NAME --project NAME
   taskmesh-admin grants      --agent NAME --project NAME --scope LIST --capability LIST
   taskmesh-admin list        [--project NAME]
+  taskmesh-admin migrate
+  taskmesh-admin create-task --project NAME --title TEXT --instructions TEXT [flags]
+  taskmesh-admin tasks       [--project NAME] [--status STATUS]
+  taskmesh-admin stale       [--project NAME]
+  taskmesh-admin events      TASK_ID [--project NAME]
+  taskmesh-admin requeue     --project NAME TASK_ID [--additional-attempts N]
+  taskmesh-admin cancel      --project NAME TASK_ID --reason TEXT
   taskmesh-admin version
 
 Common flags:
@@ -376,6 +383,16 @@ func list(ctx context.Context, out io.Writer, service *admin.Service, project st
 			fmt.Fprintf(out, "  agent %s (%s) scopes=%s capabilities=%s revoked=%t\n",
 				agent.Name, agent.ID, joinScopes(agent.Scopes),
 				joinCapabilities(agent.Capabilities), agent.RevokedAt != nil)
+		}
+
+		profiles, err := service.GitProfiles(ctx, item.ID)
+		if err != nil {
+			return err
+		}
+		for _, profile := range profiles {
+			fmt.Fprintf(out, "  git profile %s (%s) source=%s result=%s branch=%s\n",
+				profile.Name, profile.ID, profile.SourceRemote,
+				profile.ResultRemote, profile.TargetBranch)
 		}
 	}
 	return nil
