@@ -11,6 +11,12 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/taskmesh-runner
 EnvironmentFile=/opt/taskmesh-runner/env
+# The Git credentials of the node live in the home of the user: without HOME
+# Git does not find them and asks for a password on the terminal.
+Environment=HOME=/root
+# A Git operation must not wait for an answer on the terminal: a runner has
+# no terminal, it has a deadline.
+Environment=GIT_TERMINAL_PROMPT=0
 ExecStart=/opt/taskmesh-runner/taskmesh-runner --config /opt/taskmesh-runner/config.json
 Restart=always
 RestartSec=10

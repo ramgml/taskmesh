@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/taskmesh/taskmesh/internal/admin"
 	"github.com/taskmesh/taskmesh/internal/auth"
@@ -312,6 +313,39 @@ func cancelTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 	return nil
 }
 
+// resolveGitProfile finds the Git remote profile of a project by its
+// identifier or by its name: the operator works with names.
+func resolveGitProfile(ctx context.Context, service *admin.Service, project,
+	value string) (domain.GitProfileID, error) {
+
+	trimmed := strings.TrimSpace(value)
+	if _, err := uuid.Parse(trimmed); err == nil {
+		return domain.GitProfileID(trimmed), nil
+	}
+
+	projects, err := service.Projects(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, item := range projects {
+		if item.Name != project {
+			continue
+		}
+		profiles, err := service.GitProfiles(ctx, item.ID)
+		if err != nil {
+			return "", err
+		}
+		for _, profile := range profiles {
+			if profile.Name == trimmed {
+				return profile.ID, nil
+			}
+		}
+		return "", fmt.Errorf("the Git profile %q of the project %q is not found",
+			trimmed, project)
+	}
+	return "", fmt.Errorf("the project %q is not found", project)
+}
+
 // createTask puts a task into the queue of a project.
 func createTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 	service *admin.Service, project, agentName, title, instructions, criteria,
@@ -340,7 +374,10 @@ func createTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 		BaseCommit:           baseCommit,
 	}
 	if strings.TrimSpace(gitProfile) != "" {
-		profile := domain.GitProfileID(strings.TrimSpace(gitProfile))
+		profile, err := resolveGitProfile(ctx, service, project, gitProfile)
+		if err != nil {
+			return err
+		}
 		request.GitProfileID = &profile
 	}
 	for _, value := range splitList(dependsOn) {
