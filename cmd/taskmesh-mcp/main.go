@@ -111,11 +111,6 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 	var requests sync.WaitGroup
 	defer requests.Wait()
 
-	// The context of the streams is cancelled when the harness closes the
-	// input, so the background readers finish before the proxy returns.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	// The writer of the answers stops with the client.
 	var writerDone sync.WaitGroup
 	writerDone.Add(1)
@@ -124,6 +119,13 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 		answers.run(ctx)
 	}()
 	defer writerDone.Wait()
+
+	// The context of the streams is cancelled when the harness closes the
+	// input, so the background readers finish before the proxy returns.
+	// The cancel is declared last, so it runs first: the requests and the
+	// writer stop before the client waits for them.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	// The session of the server is shared by the requests, and the requests
 	// run in parallel, so the session is guarded.
@@ -208,6 +210,12 @@ func (w *orderedWriter) put(seq int, message []byte) {
 // run writes the answers in the order of the requests. It returns when the
 // context is done.
 func (w *orderedWriter) run(ctx context.Context) {
+	// The writer waits for the turn of the next answer, so it has to be
+	// woken up when the client stops.
+	go func() {
+		<-ctx.Done()
+		w.cond.Broadcast()
+	}()
 	for {
 		w.mu.Lock()
 		var message []byte
