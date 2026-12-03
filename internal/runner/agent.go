@@ -488,8 +488,12 @@ func (a *Agent) command(ctx context.Context, workspace string,
 			"--unshare-all",
 			"--die-with-parent",
 			"--new-session",
-			"--dev", "/dev",
+			// The root of the host is mounted first, and the devices are
+			// mounted after it: the other order hides the devices of the
+			// sandbox under the read only tree of the host, and the agent
+			// loses /dev/null.
 			"--ro-bind", "/", "/",
+			"--dev", "/dev",
 			"--bind", workspace, mountPoint,
 			"--chdir", mountPoint,
 			"--setenv", "HOME", mountPoint,
