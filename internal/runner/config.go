@@ -44,6 +44,11 @@ type Config struct {
 	PollInterval Duration `json:"poll_interval"`
 	// Timeout bounds the execution of a single task.
 	Timeout Duration `json:"timeout"`
+	// ReportTimeout bounds the report of the outcome of a task. The report
+	// outlives the deadline of the run: a task that runs out of time still
+	// has to be reported, otherwise the server keeps the run in the active
+	// state until the lease expires and the work is lost.
+	ReportTimeout Duration `json:"report_timeout"`
 	// IdleBackoffMax is the largest pause between two claims of an empty
 	// queue. The runner starts with the poll interval and doubles the pause
 	// while the queue stays empty: an idle worker does not spend the
@@ -88,6 +93,7 @@ func DefaultConfig() Config {
 		LeaseSeconds:      300,
 		PollInterval:      Duration{5 * time.Second},
 		Timeout:           Duration{30 * time.Minute},
+		ReportTimeout:     Duration{2 * time.Minute},
 		IdleBackoffMax:    Duration{60 * time.Second},
 	}
 }
@@ -146,6 +152,13 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if cfg.Timeout.Duration <= 0 {
 		cfg.Timeout = Duration{30 * time.Minute}
+	}
+	if cfg.ReportTimeout.Duration <= 0 {
+		cfg.ReportTimeout = Duration{2 * time.Minute}
+	}
+	if cfg.ReportTimeout.Duration >= cfg.Timeout.Duration {
+		return Config{}, errors.New(
+			"runner: the report timeout must be shorter than the timeout of a task")
 	}
 	if cfg.WorkspaceRoot == "" {
 		cfg.WorkspaceRoot = "/var/lib/taskmesh/workspaces"

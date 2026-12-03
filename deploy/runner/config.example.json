@@ -7,6 +7,7 @@
   "lease_seconds": 300,
   "poll_interval": "5s",
   "timeout": "1800s",
+  "report_timeout": "120s",
   "sandbox_mount_root": "/taskmesh-workspace",
   "sandbox_home": "/root",
   "sandbox_writable_mounts": [

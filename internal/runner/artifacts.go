@@ -141,17 +141,28 @@ type entry struct {
 }
 
 // collectEntries lists the files of the workspace in a stable order.
+// collectEntries reads the files of the workspace.
+//
+// The dependencies of the project are not a part of the result: they are
+// restored by the install of the project, and the archive of the workspace
+// stays small enough to be uploaded.
 func collectEntries(root string) ([]entry, error) {
 	var entries []entry
 	err := filepath.WalkDir(root, func(path string, item fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		info, err := item.Info()
+		relative, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
-		relative, err := filepath.Rel(root, path)
+		if relative != "." && isSkippedPath(relative) {
+			if item.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		info, err := item.Info()
 		if err != nil {
 			return err
 		}
@@ -163,6 +174,19 @@ func collectEntries(root string) ([]entry, error) {
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
 	return entries, nil
+}
+
+// isSkippedPath reports whether a path of the workspace is not a part of
+// the result. A directory of the dependencies is skipped at any depth: a
+// workspace of a monorepo has them in every package.
+func isSkippedPath(relative string) bool {
+	for _, part := range strings.Split(relative, "/") {
+		switch part {
+		case "node_modules", ".git", "dist", "coverage", ".turbo":
+			return true
+		}
+	}
+	return false
 }
 
 // sha256Hex returns the checksum of the content.

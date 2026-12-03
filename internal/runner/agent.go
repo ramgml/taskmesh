@@ -126,9 +126,15 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 	runCtx, cancel := context.WithTimeout(ctx, a.cfg.Timeout.Duration)
 	defer cancel()
 
+	// The report of the outcome must not die with the deadline of the run:
+	// the work of a task that runs out of time is still a result, and the
+	// server has to learn that the run is over.
+	reportCtx, cancelReport := context.WithTimeout(context.WithoutCancel(ctx), a.cfg.ReportTimeout.Duration)
+	defer cancelReport()
+
 	workspace, err := a.prepareWorkspace(claim.Run.ID)
 	if err != nil {
-		return a.reportFailure(runCtx, claim, err)
+		return a.reportFailure(reportCtx, claim, err)
 	}
 	// The workspace of a failed task is kept for the diagnostics; the
 	// workspace of a finished task is removed.
@@ -159,8 +165,14 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				err := a.client.heartbeat(runCtx, claim.Run.ID, claim.Run.FencingToken,
+				// The heartbeat has its own deadline: the deadline of the
+				// run is the deadline of the work, and the lease of a run
+				// that is still alive has to be kept until the work ends.
+				beatCtx, cancelBeat := context.WithTimeout(context.WithoutCancel(ctx),
+					a.cfg.ReportTimeout.Duration)
+				err := a.client.heartbeat(beatCtx, claim.Run.ID, claim.Run.FencingToken,
 					a.cfg.LeaseSeconds)
+				cancelBeat()
 				if err != nil {
 					heartbeatMutex.Lock()
 					heartbeatErr = err
@@ -195,33 +207,40 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 		// The agent may close the run itself with the tools of the server.
 		// The heartbeat of a closed run is rejected, and that is not a
 		// failure of the task.
-		if a.runIsFinished(runCtx, claim) {
+		if a.runIsFinished(reportCtx, claim) {
 			a.logger.Info("the run was completed by the agent",
 				slog.String("task_id", claim.Task.ID),
 				slog.String("run_id", claim.Run.ID))
 			return nil
 		}
-		return heartbeatFailure
+		// The files of the task are stored before the report: the work of a
+		// failed run is the result of the attempt.
+		a.uploadWorkspace(reportCtx, claim, workspace)
+		return a.reportFailure(reportCtx, claim, heartbeatFailure)
 	}
 	if runErr != nil {
-		return a.reportFailure(runCtx, claim, runErr)
+		// The work of a failed run is not lost: the files of the workspace
+		// are stored as artifacts of the run, so the next attempt of the
+		// task can build on them.
+		a.uploadWorkspace(reportCtx, claim, workspace)
+		return a.reportFailure(reportCtx, claim, runErr)
 	}
 
 	// The files of the task are uploaded before the report: the workspace is
 	// removed right after the completion, so the result of the work has to
 	// be stored in the server first.
-	a.uploadWorkspace(runCtx, claim, workspace)
+	a.uploadWorkspace(reportCtx, claim, workspace)
 
 	result, err := a.buildResult(workspace, claim, output)
 	if err != nil {
-		return a.reportFailure(runCtx, claim, err)
+		return a.reportFailure(reportCtx, claim, err)
 	}
 
-	if err := a.client.complete(runCtx, claim.Run.ID, claim.Run.FencingToken, result); err != nil {
+	if err := a.client.complete(reportCtx, claim.Run.ID, claim.Run.FencingToken, result); err != nil {
 		// The agent may complete the run itself with the MCP tools of the
 		// server. The run is closed then, and the completion of the runner
 		// has nothing left to do.
-		if a.runIsFinished(runCtx, claim) {
+		if a.runIsFinished(reportCtx, claim) {
 			a.logger.Info("the run was completed by the agent",
 				slog.String("task_id", claim.Task.ID),
 				slog.String("run_id", claim.Run.ID))

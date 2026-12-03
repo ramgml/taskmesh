@@ -31,6 +31,17 @@ TITLE="$(read_task '.title')"
 INSTRUCTIONS="$(read_task '.instructions')"
 CRITERIA="$(read_task '.acceptance_criteria // [] | join("\n- ")')"
 
+# The source of the task is cloned before the agent starts: the agent has to
+# work on the real tree of the project, not on an empty workspace.
+SOURCE="${TASKMESH_GIT_SOURCE:-}"
+if [[ -n "${SOURCE}" && ! -d .git ]]; then
+  git init -q
+  git remote add origin "${SOURCE}"
+  git fetch -q --depth 1 origin "${TASKMESH_GIT_BRANCH:-main}"
+  git checkout -q -b "task/${TASK_ID:-run}" FETCH_HEAD
+  echo "the source ${SOURCE} is checked out" >&2
+fi
+
 PROMPT="Ты работаешь как исполнитель задачи в системе TaskMesh.
 
 Рабочий каталог: ${WORKSPACE}. Все файлы, которые ты создаёшь или меняешь,
@@ -63,15 +74,32 @@ if [[ -n "${TASKMESH_PI_MODEL:-}" ]]; then
   MODEL_ARGS+=(--model "${TASKMESH_PI_MODEL}")
 fi
 
+# The timeout of the executor is the deadline of the agent. The runner keeps
+# the lease of the run alive on its own, so the deadline of the agent does
+# not have to be longer than the deadline of the run: the agent has to stop
+# before the runner reports the outcome of the run.
 TIMEOUT="${TASKMESH_EXECUTOR_TIMEOUT:-600}"
 REPORT="${WORKSPACE}/report.md"
 LOG="${WORKSPACE}/agent.log"
+
+# The work of the agent is committed before the deadline: a task that runs
+# out of time keeps the work it has done, and the next attempt of the task
+# builds on it.
+COMMIT_WORK() {
+  if [[ -d .git ]]; then
+    git add -A >/dev/null 2>&1 || true
+    git -c user.name=taskmesh-runner -c user.email=runner@taskmesh \
+      commit -q -m "taskmesh: the work of the agent" >/dev/null 2>&1 || true
+  fi
+}
 
 set +e
 printf '%s\n' "${PROMPT}" | timeout "${TIMEOUT}" \
   pi --print --no-session --mode text "${MODEL_ARGS[@]}" > "${REPORT}" 2> "${LOG}"
 STATUS=$?
 set -e
+
+COMMIT_WORK
 
 if [[ ${STATUS} -eq 124 ]]; then
   echo "the agent did not finish in ${TIMEOUT} seconds" >&2

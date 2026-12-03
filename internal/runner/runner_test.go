@@ -1,0 +1,229 @@
+package runner
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// gitInit creates a repository with one commit.
+func gitInit(t *testing.T, directory string) {
+	t.Helper()
+	commands := [][]string{
+		{"git", "init", "-q", "-b", "main"},
+		{"git", "config", "user.name", "test"},
+		{"git", "config", "user.email", "test@taskmesh"},
+		{"config", "commit.gpgsign", "false"},
+	}
+	for _, arguments := range commands {
+		if arguments[0] == "config" {
+			arguments = append([]string{"git"}, arguments...)
+		}
+		command := exec.Command(arguments[0], arguments[1:]...)
+		command.Dir = directory
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v: %s", arguments, err, output)
+		}
+	}
+}
+
+// gitCommit writes a file and commits it.
+func gitCommit(t *testing.T, directory, name, content, message string) {
+	t.Helper()
+	path := filepath.Join(directory, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, arguments := range [][]string{
+		{"git", "add", "-A"},
+		{"git", "commit", "-q", "-m", message},
+	} {
+		command := exec.Command(arguments[0], arguments[1:]...)
+		command.Dir = directory
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v: %s", arguments, err, output)
+		}
+	}
+}
+
+// TestUnshallowWorkspaceFetchesTheHistory checks that a shallow workspace
+// gets its history: the remote refuses the push of a shallow clone with
+// "shallow update not allowed", and the result of the task would be lost.
+func TestUnshallowWorkspaceFetchesTheHistory(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	workspace := filepath.Join(root, "workspace")
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	gitInit(t, source)
+	gitCommit(t, source, "base.txt", "base\n", "the base commit")
+	gitCommit(t, source, "second.txt", "second\n", "the second commit")
+
+	// The workspace is a shallow clone of the source.
+	clone := exec.Command("git", "clone", "-q", "--depth", "1",
+		"file://"+source, workspace)
+	if output, err := clone.CombinedOutput(); err != nil {
+		t.Fatalf("the clone failed: %v: %s", err, output)
+	}
+
+	depth := exec.Command("git", "rev-parse", "--is-shallow-repository")
+	depth.Dir = workspace
+	output, err := depth.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the depth of the workspace is not read: %v: %s", err, output)
+	}
+	if strings.TrimSpace(string(output)) != "true" {
+		t.Fatalf("the workspace is not shallow: %q", output)
+	}
+
+	if err := unshallowWorkspace(workspace); err != nil {
+		t.Fatalf("the history is not fetched: %v", err)
+	}
+
+	depth = exec.Command("git", "rev-parse", "--is-shallow-repository")
+	depth.Dir = workspace
+	output, err = depth.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the depth of the workspace is not read: %v: %s", err, output)
+	}
+	if strings.TrimSpace(string(output)) != "false" {
+		t.Fatalf("the workspace is still shallow: %q", output)
+	}
+
+	// The push of the workspace into a bare remote has to succeed now.
+	remote := filepath.Join(root, "remote.git")
+	init := exec.Command("git", "init", "-q", "--bare", remote)
+	if output, err := init.CombinedOutput(); err != nil {
+		t.Fatalf("the remote is not created: %v: %s", err, output)
+	}
+	gitCommit(t, workspace, "work.txt", "work\n", "the work of the task")
+	push := exec.Command("git", "push", "-q", remote, "HEAD:refs/heads/work")
+	push.Dir = workspace
+	if output, err := push.CombinedOutput(); err != nil {
+		t.Fatalf("the publication of the workspace failed: %v: %s", err, output)
+	}
+}
+
+// TestUnshallowWorkspaceKeepsTheFullRepository checks that the history of a
+// workspace that is not shallow is left alone.
+func TestUnshallowWorkspaceKeepsTheFullRepository(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+
+	workspace := t.TempDir()
+	gitInit(t, workspace)
+	gitCommit(t, workspace, "file.txt", "content\n", "the commit")
+
+	if err := unshallowWorkspace(workspace); err != nil {
+		t.Fatalf("the history of a full workspace is not kept: %v", err)
+	}
+
+	count := exec.Command("git", "rev-list", "--count", "HEAD")
+	count.Dir = workspace
+	output, err := count.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the commits of the workspace are not counted: %v: %s", err, output)
+	}
+	if strings.TrimSpace(string(output)) != "1" {
+		t.Fatalf("the commits of the workspace changed: %q", output)
+	}
+}
+
+// TestCollectEntriesSkipsTheDependencies checks that the dependencies of the
+// project are not a part of the archive of the workspace: the archive has to
+// stay small enough to be uploaded.
+func TestCollectEntriesSkipsTheDependencies(t *testing.T) {
+	root := t.TempDir()
+	files := []string{
+		"apps/daemon/src/main.ts",
+		"node_modules/pkg/index.js",
+		"apps/extension/node_modules/dep/index.js",
+		"dist/bundle.js",
+		"coverage/lcov.info",
+		".git/config",
+		"packages/core/src/index.ts",
+	}
+	for _, name := range files {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("content\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	entries, err := collectEntries(root)
+	if err != nil {
+		t.Fatalf("the workspace is not read: %v", err)
+	}
+
+	kept := map[string]bool{}
+	for _, entry := range entries {
+		kept[entry.name] = true
+	}
+	for _, name := range []string{"apps/daemon/src/main.ts", "packages/core/src/index.ts"} {
+		if !kept[name] {
+			t.Fatalf("the file %q is not a part of the archive", name)
+		}
+	}
+	for _, name := range []string{
+		"node_modules/pkg/index.js",
+		"apps/extension/node_modules/dep/index.js",
+		"dist/bundle.js",
+		"coverage/lcov.info",
+		".git/config",
+	} {
+		if kept[name] {
+			t.Fatalf("the file %q is a part of the archive", name)
+		}
+	}
+}
+
+// TestConfigRejectsTheReportTimeoutOfTheTask checks that the report of the
+// outcome cannot outlive the deadline of the task: a report without a
+// deadline of its own never reaches the server.
+func TestConfigRejectsTheReportTimeoutOfTheTask(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	content := `{"server_url":"http://127.0.0.1:8090","token":"t",` +
+		`"executor":"/bin/true","timeout":"30m","report_timeout":"30m"}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("the configuration with the report timeout of the task is accepted")
+	}
+}
+
+// TestConfigKeepsTheReportTimeoutOfTheTask checks that a report timeout
+// shorter than the deadline of the task is accepted.
+func TestConfigKeepsTheReportTimeoutOfTheTask(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	content := `{"server_url":"http://127.0.0.1:8090","token":"t",` +
+		`"executor":"/bin/true","timeout":"30m","report_timeout":"2m"}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("the configuration is rejected: %v", err)
+	}
+	if config.ReportTimeout.Duration.String() != "2m0s" {
+		t.Fatalf("the report timeout is %v", config.ReportTimeout.Duration)
+	}
+}

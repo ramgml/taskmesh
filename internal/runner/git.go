@@ -100,10 +100,43 @@ func (a *Agent) publish(workspace string, claim claimResult, head string) error 
 		return nil
 	}
 
+	// A shallow clone cannot be pushed: the remote refuses the update
+	// ("shallow update not allowed"). The history of the workspace is
+	// fetched before the publication, so the result carries the base commit
+	// the server verifies.
+	if err := unshallowWorkspace(workspace); err != nil {
+		return err
+	}
+
 	command := exec.Command("git", "push", remote, head+":"+claim.Handoff.ResultRef)
 	command.Dir = workspace
 	if output, err := command.CombinedOutput(); err != nil {
 		return fmt.Errorf("runner: the publication failed: %w: %s",
+			err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+// unshallowWorkspace fetches the full history of a shallow workspace.
+//
+// The remote of the workspace is the source of the task, so the history is
+// available locally and the fetch needs no network.
+func unshallowWorkspace(workspace string) error {
+	command := exec.Command("git", "rev-parse", "--is-shallow-repository")
+	command.Dir = workspace
+	output, err := command.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("runner: read the depth of the workspace: %w: %s",
+			err, strings.TrimSpace(string(output)))
+	}
+	if strings.TrimSpace(string(output)) != "true" {
+		return nil
+	}
+
+	fetch := exec.Command("git", "fetch", "--unshallow", "origin")
+	fetch.Dir = workspace
+	if output, err := fetch.CombinedOutput(); err != nil {
+		return fmt.Errorf("runner: the history of the workspace is not fetched: %w: %s",
 			err, strings.TrimSpace(string(output)))
 	}
 	return nil
