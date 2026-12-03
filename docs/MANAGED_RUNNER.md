@@ -90,6 +90,57 @@ sudo install -m 0600 token /opt/taskmesh-runner/token
 Модель при этом не вызывается вообще: исполнитель запускается только после
 успешного claim'а, поэтому пустая очередь не стоит ни одного токена модели.
 
+## Git-обмен с задачей
+
+Задача с Git-профилем выполняется в клоне исходного репозитория, а её
+результат публикуется в репозитории результатов под отдельной веткой
+`refs/heads/taskmesh/<task_id>/<run_id>` (SPEC §26).
+
+Порядок работы раннера:
+
+1. сервер выдаёт прогону `source_remote`, `result_remote`, `target_branch`,
+   `base_commit` и уникальный `result_ref`;
+2. раннер клонирует `source_remote` в рабочий каталог и выставляет
+   `base_commit`;
+3. исполнитель меняет код в этом клоне;
+4. раннер коммитит изменения (`taskmesh: <title>`) и публикует коммит в
+   `result_remote` под `result_ref`; перед публикацией история догружается,
+   иначе remote отклоняет shallow-push;
+5. сервер сверяет `base_commit`, `head_commit` и `result_ref` и записывает
+   результат в `run_git_results`; отдаётся он через
+   `GET /v1/runs/{id}/git-handoff`.
+
+Агенту доступны переменные `TASKMESH_GIT_*` (`result_ref`, `base_commit`,
+`source_remote`, `result_remote`, `target_branch`) и раздел `git` в `task.json`:
+агент знает, куда уйдёт его работа.
+
+### Credentials узла
+
+Git-credentials хранятся на узле исполнителя, а не в TaskMesh (SPEC §26
+GIT-005). Два рабочих варианта:
+
+```bash
+# SSH-ключ узла
+git clone ssh://git@host/owner/repo.git
+
+# HTTPS с credential store узла
+git config --global credential.helper store
+printf 'https://user:token@host\n' > /root/.git-credentials
+chmod 600 /root/.git-credentials
+```
+
+Раннер, запущенный без `HOME` в окружении, не найдёт `~/.gitconfig`.
+Поэтому для systemd-юнита задан `HOME=/root`, а на узле дополнительно
+лежит системная конфигурация `/etc/gitconfig`:
+
+```ini
+[credential]
+	helper = store --file=/root/.git-credentials
+```
+
+`GIT_TERMINAL_PROMPT=0` в окружении юнита запрещает git ждать пароль на
+терминале: у раннера нет терминала, у него есть предел времени.
+
 ## Исполнитель задачи
 
 Исполнитель получает описание задачи в `task.json` рабочего каталога и в

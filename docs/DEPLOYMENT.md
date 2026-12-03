@@ -111,7 +111,32 @@ sudo systemctl reload caddy
 
 Caddy сам получает сертификат Let's Encrypt, если DNS домена указывает на VPS.
 
-## 6. Проверка
+## 6. Git-профиль проекта
+
+Git-обмен включается профилем проекта: сервер выдаёт прогону ref и проверяет
+формат результата, но не ходит в remote сам.
+
+```bash
+taskmesh-admin git-profile --dsn "$DSN" --project alpha --name sourcecraft \
+  --source https://git.sourcecraft.dev/ram56/taskmesh-results.git \
+  --result https://git.sourcecraft.dev/ram56/taskmesh-results.git \
+  --branch main
+```
+
+Профиль выдаётся задаче при постановке:
+
+```bash
+taskmesh-admin create-task --dsn "$DSN" --project alpha \
+  --title "..." --instructions "..." \
+  --git-profile sourcecraft --base-commit <sha исходного коммита>
+```
+
+`base_commit` — состояние, от которого стартует задача: сервер сверяет его с
+ответом прогона, а ancestry проверяет уже reviewer (SPEC §26 GIT-003).
+Credentials Git живут на узле исполнителя, в TaskMesh их нет (GIT-005);
+подробности — в `docs/MANAGED_RUNNER.md`, раздел «Git-обмен с задачей».
+
+## 7. Проверка
 
 ```bash
 curl -sS https://taskmesh.example.com/readyz
@@ -124,7 +149,7 @@ MCP-профиль проверяется любым MCP-клиентом:
 taskmesh-mcp --url https://taskmesh.example.com/mcp --token <токен>
 ```
 
-## 7. Резервное копирование
+## 8. Резервное копирование
 
 ```bash
 export TASKMESH_DATABASE_DSN="$DSN"
