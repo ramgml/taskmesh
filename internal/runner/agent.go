@@ -225,26 +225,35 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 		}
 		// The files of the task are stored before the report: the work of a
 		// failed run is the result of the attempt.
-		a.uploadWorkspace(reportCtx, claim, workspace)
+		a.uploadArchive(reportCtx, claim, workspace)
 		return a.reportFailure(reportCtx, claim, heartbeatFailure)
 	}
 	if runErr != nil {
 		// The work of a failed run is not lost: the files of the workspace
 		// are stored as artifacts of the run, so the next attempt of the
 		// task can build on them.
-		a.uploadWorkspace(reportCtx, claim, workspace)
+		a.uploadArchive(reportCtx, claim, workspace)
 		return a.reportFailure(reportCtx, claim, runErr)
 	}
 
 	// The files of the task are uploaded before the report: the workspace is
 	// removed right after the completion, so the result of the work has to
 	// be stored in the server first.
-	a.uploadWorkspace(reportCtx, claim, workspace)
-
+	// The result of the work is published to the git host first: the code
+	// travels through the host, so the archive of the workspace is not a
+	// second copy of the code.
 	result, err := a.buildResult(workspace, claim, output)
 	if err != nil {
+		// The git host did not take the commit: the archive of the
+		// workspace is the fallback of the delivery, so the result of the
+		// work is not lost.
+		a.uploadArchive(reportCtx, claim, workspace)
 		return a.reportFailure(reportCtx, claim, err)
 	}
+
+	// The files that are not a part of the commit are stored as artifacts:
+	// the report of the agent and its log.
+	a.uploadReports(reportCtx, claim, workspace)
 
 	if err := a.client.complete(reportCtx, claim.Run.ID, claim.Run.FencingToken, result); err != nil {
 		// The agent may complete the run itself with the MCP tools of the
@@ -278,10 +287,14 @@ func (a *Agent) reportContext(ctx context.Context) (context.Context, context.Can
 	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 }
 
-// uploadWorkspace stores the files of the task as artifacts of the run. A
-// rejected upload does not fail the task: the answer of the executor stays
-// the result of the run.
-func (a *Agent) uploadWorkspace(ctx context.Context, claim claimResult, workspace string) {
+// uploadArchive stores the files of the task as an archive of the run.
+//
+// The archive is the fallback of the delivery: the code of the task travels
+// through the git host, so the archive is packed only when the git host did
+// not take the commit, or when the run failed and the work of the attempt
+// has to stay available. A rejected upload does not fail the task: the
+// answer of the executor stays the result of the run.
+func (a *Agent) uploadArchive(ctx context.Context, claim claimResult, workspace string) {
 	archive, err := workspaceArchive(workspace)
 	if err != nil {
 		a.logger.Error("the workspace is not packed",
@@ -307,15 +320,33 @@ func (a *Agent) uploadWorkspace(ctx context.Context, claim claimResult, workspac
 		slog.String("artifact_id", artifact.ID),
 		slog.Int64("size", artifact.Size))
 
-	report, err := os.ReadFile(filepath.Join(workspace, "report.md"))
-	if err != nil {
-		return
-	}
-	if _, err := a.client.uploadArtifact(ctx, claim.Run.ID,
-		"report.md", "text/markdown", report, claim.Run.FencingToken); err != nil {
-		a.logger.Error("the report is not uploaded",
-			slog.String("run_id", claim.Run.ID),
-			slog.String("error", err.Error()))
+}
+
+// uploadReports stores the files of the result that are not a part of the
+// commit: the report of the agent and its log.
+//
+// The commit of the result holds the code of the task. The report and the log
+// describe the run, so they are stored as artifacts of the run.
+func (a *Agent) uploadReports(ctx context.Context, claim claimResult, workspace string) {
+	for _, file := range []struct {
+		name      string
+		mediaType string
+	}{
+		{name: "report.md", mediaType: "text/markdown"},
+		{name: "agent.log", mediaType: "text/plain"},
+	} {
+		content, err := os.ReadFile(filepath.Join(workspace, file.name))
+		if err != nil {
+			// The file is optional: the run has no report or no log.
+			continue
+		}
+		if _, err := a.client.uploadArtifact(ctx, claim.Run.ID,
+			file.name, file.mediaType, content, claim.Run.FencingToken); err != nil {
+			a.logger.Error("the file of the result is not uploaded",
+				slog.String("run_id", claim.Run.ID),
+				slog.String("name", file.name),
+				slog.String("error", err.Error()))
+		}
 	}
 }
 
