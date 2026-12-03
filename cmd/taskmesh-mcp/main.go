@@ -129,9 +129,21 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 	// finished, the writer writes the answers that are ready, and only then
 	// the streams are closed.
 	shutdown := func() {
+		// The requests that are in flight are finished first: their answers
+		// are still expected by the harness.
+		finished := make(chan struct{})
+		go func() {
+			requests.Wait()
+			close(finished)
+		}()
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+		}
+		// The writer writes the answers that are ready and stops.
 		closingOnce.Do(func() { close(closing) })
-		requests.Wait()
 		writerDone.Wait()
+		// The streams of the server are closed last.
 		cancel()
 		readers.Wait()
 	}
