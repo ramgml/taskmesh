@@ -75,6 +75,12 @@ type proxyOptions struct {
 }
 
 // proxy forwards the messages of the harness to the server.
+//
+// Every request of the harness is served in its own goroutine: the loop of
+// the input keeps reading while a request is in flight, so the harness can
+// cancel a request it does not wait for any more. A cancelled request is
+// answered with an error, so the harness never waits for an answer that will
+// not come.
 func proxy(ctx context.Context, opts proxyOptions) error {
 	client := &http.Client{Timeout: opts.timeout}
 	reader := bufio.NewReader(opts.in)
@@ -92,26 +98,48 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 		return writer.Flush()
 	}
 
+	// The requests and the streams are waited for before the proxy
+	// returns. The deferred calls run in the reverse order of their
+	// declaration: the context is cancelled first, so the requests that are
+	// still running stop instead of blocking the exit.
+	var readers sync.WaitGroup
+	defer readers.Wait()
+	var requests sync.WaitGroup
+	defer requests.Wait()
+
 	// The context of the streams is cancelled when the harness closes the
 	// input, so the background readers finish before the proxy returns.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	var readers sync.WaitGroup
-	defer readers.Wait()
-
+	// The session of the server is shared by the requests, and the requests
+	// run in parallel, so the session is guarded.
+	var sessionMutex sync.Mutex
 	session := ""
+	readSession := func() string {
+		sessionMutex.Lock()
+		defer sessionMutex.Unlock()
+		return session
+	}
+	writeSession := func(value string) {
+		if value == "" {
+			return
+		}
+		sessionMutex.Lock()
+		session = value
+		sessionMutex.Unlock()
+	}
+
+	// The running requests can be cancelled by the harness.
+	var activeMutex sync.Mutex
+	active := map[string]context.CancelFunc{}
+
 	for {
 		line, err := reader.ReadString('\n')
 		if trimmed := strings.TrimSpace(line); trimmed != "" {
 			debugf("client -> %s", trimmed)
-			sessionID, err := forward(ctx, client, opts, session, []byte(trimmed), write, &readers)
-			if err != nil {
-				return err
-			}
-			if sessionID != "" {
-				session = sessionID
-			}
+			handleMessage(ctx, client, opts, trimmed, readSession, writeSession,
+				write, &readers, &requests, &activeMutex, active)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -125,6 +153,135 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 			return nil
 		}
 	}
+}
+
+// handleMessage serves one message of the harness.
+//
+// A notification of the harness is answered right away, a request is served
+// in the background, so a slow answer of the server does not block the input
+// of the harness.
+func handleMessage(ctx context.Context, client *http.Client, opts proxyOptions,
+	message string, readSession func() string, writeSession func(string),
+	write func([]byte) error, readers *sync.WaitGroup, requests *sync.WaitGroup,
+	activeMutex *sync.Mutex, active map[string]context.CancelFunc) {
+
+	var envelope struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params struct {
+			RequestID json.RawMessage `json:"requestId"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(message), &envelope); err != nil {
+		// A message that is not JSON is not a message of the protocol: the
+		// client stays alive, the harness sees the diagnostic.
+		fmt.Fprintf(os.Stderr, "taskmesh-mcp: the message is not JSON: %v\n", err)
+		return
+	}
+
+	if envelope.Method == "notifications/cancelled" {
+		id := messageID(envelope.Params.RequestID)
+		activeMutex.Lock()
+		cancel, ok := active[id]
+		debugf("cancel request %q, known: %t, active: %d", id, ok, len(active))
+		activeMutex.Unlock()
+		if !ok {
+			return
+		}
+		// The request of the harness is cancelled: the answer of the server
+		// is not needed, and the harness is told that the request is over.
+		cancel()
+		return
+	}
+
+	if len(envelope.ID) == 0 {
+		// A notification without an answer: the server decides what to do
+		// with it.
+		requests.Add(1)
+		go func() {
+			defer requests.Done()
+			if _, err := forward(ctx, client, opts, readSession(),
+				[]byte(message), write, readers); err != nil {
+				fmt.Fprintf(os.Stderr, "taskmesh-mcp: %v\n", err)
+			}
+		}()
+		return
+	}
+
+	id := messageID(envelope.ID)
+	rawID := envelope.ID
+	requestCtx, cancelRequest := context.WithCancel(ctx)
+	activeMutex.Lock()
+	active[id] = cancelRequest
+	debugf("request %q started, active: %d", id, len(active))
+	activeMutex.Unlock()
+
+	requests.Add(1)
+	go func() {
+		defer requests.Done()
+		defer cancelRequest()
+		defer func() {
+			activeMutex.Lock()
+			delete(active, id)
+			activeMutex.Unlock()
+		}()
+
+		sessionID, err := forward(requestCtx, client, opts, readSession(),
+			[]byte(message), write, readers)
+		if err != nil {
+			// The harness waits for an answer of every request. A request
+			// that failed or was cancelled is answered with an error, so
+			// the harness does not wait for an answer that will not come.
+			code := -32000
+			text := err.Error()
+			if errors.Is(err, context.Canceled) {
+				code = -32800
+				text = "the request was cancelled"
+			}
+			if writeErr := write(errorMessage(rawID, code, text)); writeErr != nil {
+				fmt.Fprintf(os.Stderr, "taskmesh-mcp: %v\n", writeErr)
+			}
+			return
+		}
+		writeSession(sessionID)
+	}()
+}
+
+// messageID returns the identifier of a message as a plain string.
+//
+// The identifier of a request and the identifier of the cancellation of that
+// request have to be compared, so both are read the same way.
+func messageID(raw json.RawMessage) string {
+	value := strings.TrimSpace(string(raw))
+	if value == "" || value == "null" {
+		return ""
+	}
+	if strings.HasPrefix(value, `"`) {
+		var text string
+		if err := json.Unmarshal(raw, &text); err == nil {
+			return text
+		}
+	}
+	return value
+}
+
+// errorMessage builds the JSON-RPC error of a failed request.
+//
+// The identifier of the request is written as it came: a request with a
+// string identifier is answered with the same string identifier.
+func errorMessage(id json.RawMessage, code int, text string) []byte {
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error":   map[string]any{"code": code, "message": text},
+	})
+	if err != nil {
+		return []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"the answer cannot be built"}}`)
+	}
+	return encoded
 }
 
 // forward sends a message to the server and writes the answers.
