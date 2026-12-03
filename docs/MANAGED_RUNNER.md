@@ -114,6 +114,33 @@ sudo install -m 0600 token /opt/taskmesh-runner/token
 `source_remote`, `result_remote`, `target_branch`) и раздел `git` в `task.json`:
 агент знает, куда уйдёт его работа.
 
+### Модель агента на узле
+
+Исполнитель вызывает агента (`pi`) без указания модели, если модель не задана
+в `executor_env`. Тогда агент берёт модель по умолчанию из своего
+конфига — и если провайдер по умолчанию не работает, каждая задача падает с
+одной и той же ошибкой (например, `404 page not found` от провайдера).
+
+Поэтому модель задаётся явно в конфиге раннера:
+
+```json
+{
+  "executor_env": {
+    "TASKMESH_PI_PROVIDER": "minimax",
+    "TASKMESH_PI_MODEL": "MiniMax-M3.1-Flash"
+  }
+}
+```
+
+Проверка на узле, без задачи:
+
+```bash
+printf 'Ответь одним словом: ок\n' | pi --print --no-session --mode text \
+  --provider minimax --model MiniMax-M3.1-Flash
+```
+
+Если ответ не пришёл, дело в конфиге агента, а не в задаче.
+
 ### Credentials узла
 
 Git-credentials хранятся на узле исполнителя, а не в TaskMesh (SPEC §26
