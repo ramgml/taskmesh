@@ -316,7 +316,7 @@ func cancelTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 func createTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 	service *admin.Service, project, agentName, title, instructions, criteria,
 	policy, capabilities, dependsOn, requestKey string, maxAttempts, priority int,
-	asJSON bool) error {
+	gitProfile, baseCommit string, asJSON bool) error {
 
 	if project == "" {
 		return errors.New("--project is required")
@@ -337,6 +337,11 @@ func createTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 		MaxAttempts:          maxAttempts,
 		Priority:             priority,
 		RequestKey:           domain.RequestKey(requestKey),
+		BaseCommit:           baseCommit,
+	}
+	if strings.TrimSpace(gitProfile) != "" {
+		profile := domain.GitProfileID(strings.TrimSpace(gitProfile))
+		request.GitProfileID = &profile
 	}
 	for _, value := range splitList(dependsOn) {
 		request.DependsOn = append(request.DependsOn, domain.TaskID(value))

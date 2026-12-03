@@ -11,6 +11,49 @@ import (
 	"strings"
 )
 
+// prepareRepository clones the source remote of the task into the workspace.
+//
+// A task with a Git profile works on a clone of the source repository: the
+// executor receives a repository it can change, and the result is published
+// under the result ref of the run (SPEC §26 GIT-001). The clone is shallow:
+// the history is fetched only when the result is published.
+func (a *Agent) prepareRepository(workspace string, claim claimResult) error {
+	if claim.Handoff == nil || claim.Handoff.SourceRemote == "" {
+		return nil
+	}
+
+	clone := exec.Command("git", "clone", "-q", "--depth", "1",
+		claim.Handoff.SourceRemote, ".")
+	clone.Dir = workspace
+	if output, err := clone.CombinedOutput(); err != nil {
+		return fmt.Errorf("runner: the clone of the source failed: %w: %s",
+			err, strings.TrimSpace(string(output)))
+	}
+
+	base := claim.Handoff.BaseCommit
+	if base == "" {
+		return nil
+	}
+
+	// The base commit of the run is the state the task starts from. It is
+	// fetched and checked out, so the result of the run carries it as an
+	// ancestor.
+	fetch := exec.Command("git", "fetch", "-q", "--depth", "1", "origin", base)
+	fetch.Dir = workspace
+	if output, err := fetch.CombinedOutput(); err != nil {
+		return fmt.Errorf("runner: the base commit %s is not fetched: %w: %s",
+			base, err, strings.TrimSpace(string(output)))
+	}
+
+	checkout := exec.Command("git", "checkout", "-q", base)
+	checkout.Dir = workspace
+	if output, err := checkout.CombinedOutput(); err != nil {
+		return fmt.Errorf("runner: the base commit %s is not checked out: %w: %s",
+			base, err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
 // buildResult builds the result of a finished task.
 //
 // A task with a Git profile gets a Git result: the runner commits the

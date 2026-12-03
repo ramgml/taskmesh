@@ -227,3 +227,83 @@ func TestConfigKeepsTheReportTimeoutOfTheTask(t *testing.T) {
 		t.Fatalf("the report timeout is %v", config.ReportTimeout.Duration)
 	}
 }
+
+// TestPrepareRepositoryClonesTheSource checks that a task with a Git profile
+// receives a clone of the source repository: the agent has to change the code
+// of the repository, not an empty directory.
+func TestPrepareRepositoryClonesTheSource(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	workspace := filepath.Join(root, "workspace")
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	gitInit(t, source)
+	gitCommit(t, source, "base.txt", "base\n", "the base commit")
+	base := gitHead(t, source)
+	gitCommit(t, source, "second.txt", "second\n", "the second commit")
+
+	agent := &Agent{}
+	claim := claimResult{Handoff: &handoffPayload{
+		GitProfileID: "profile",
+		SourceRemote: "file://" + source,
+		ResultRemote: "file://" + source,
+		TargetBranch: "main",
+		ResultRef:    "refs/heads/taskmesh/task/run",
+		BaseCommit:   base,
+	}}
+
+	if err := agent.prepareRepository(workspace, claim); err != nil {
+		t.Fatalf("the source is not cloned: %v", err)
+	}
+
+	// The base commit of the run is checked out: the result of the run has
+	// it as an ancestor.
+	if head := gitHead(t, workspace); head != base {
+		t.Fatalf("the workspace is at %s, the base commit is %s", head, base)
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "base.txt")); err != nil {
+		t.Fatalf("the files of the source are missing: %v", err)
+	}
+}
+
+// TestPrepareRepositoryIgnoresATaskWithoutAProfile checks that a task
+// without a Git profile keeps an empty workspace.
+func TestPrepareRepositoryIgnoresATaskWithoutAProfile(t *testing.T) {
+	root := t.TempDir()
+	workspace := filepath.Join(root, "workspace")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agent := &Agent{}
+	if err := agent.prepareRepository(workspace, claimResult{}); err != nil {
+		t.Fatalf("the workspace of a task without a profile is prepared: %v", err)
+	}
+	entries, err := os.ReadDir(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("the workspace of a task without a profile is not empty: %v", entries)
+	}
+}
+
+// gitHead returns the commit the directory is at.
+func gitHead(t *testing.T, directory string) string {
+	t.Helper()
+	command := exec.Command("git", "rev-parse", "HEAD")
+	command.Dir = directory
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the head of %s is not read: %v: %s", directory, err, output)
+	}
+	return strings.TrimSpace(string(output))
+}

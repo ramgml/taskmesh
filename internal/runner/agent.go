@@ -136,6 +136,11 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 	if err != nil {
 		return a.reportFailure(reportCtx, claim, err)
 	}
+
+	// A task with a Git profile works on a clone of the source repository.
+	if err := a.prepareRepository(workspace, claim); err != nil {
+		return a.reportFailure(reportCtx, claim, err)
+	}
 	// The workspace of a failed task is kept for the diagnostics; the
 	// workspace of a finished task is removed.
 	keepWorkspace := true
@@ -354,6 +359,19 @@ func (a *Agent) runExecutor(ctx context.Context, workspace string,
 		"run_id":              claim.Run.ID,
 		"workspace":           workspace,
 	}
+	if claim.Handoff != nil && claim.Handoff.ResultRef != "" {
+		// The executor works in a clone of the source repository and its
+		// result is published under the result ref of the run: the agent
+		// needs both to commit and to describe its work.
+		payload["git"] = map[string]any{
+			"git_profile_id": claim.Handoff.GitProfileID,
+			"source_remote":  claim.Handoff.SourceRemote,
+			"result_remote":  claim.Handoff.ResultRemote,
+			"target_branch":  claim.Handoff.TargetBranch,
+			"result_ref":     claim.Handoff.ResultRef,
+			"base_commit":    claim.Handoff.BaseCommit,
+		}
+	}
 	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return executorOutput{}, fmt.Errorf("runner: encode the task: %w", err)
@@ -442,13 +460,13 @@ func (a *Agent) command(ctx context.Context, workspace string,
 		sandbox = append(sandbox, a.cfg.Executor)
 		sandbox = append(sandbox, args...)
 		command = exec.CommandContext(ctx, "bwrap", sandbox...)
-		command.Env = a.executorEnv(workspace)
+		command.Env = a.executorEnv(workspace, claim)
 	} else {
 		// Without a sandbox the executor works in the workspace itself, so
 		// the variable of the workspace points to a real directory.
 		command = exec.CommandContext(ctx, a.cfg.Executor, args...)
 		command.Dir = workspace
-		command.Env = a.executorEnv(workspace)
+		command.Env = a.executorEnv(workspace, claim)
 	}
 
 	// The process group lets the runner stop the whole tree.
@@ -469,7 +487,7 @@ func (a *Agent) command(ctx context.Context, workspace string,
 
 // executorEnv builds the environment of the executor: the variables of the
 // configuration, the workspace and the settings of the agent.
-func (a *Agent) executorEnv(workspace string) []string {
+func (a *Agent) executorEnv(workspace string, claim claimResult) []string {
 	env := os.Environ()
 	env = append(env,
 		"TASKMESH_WORKSPACE="+workspace,
@@ -480,6 +498,15 @@ func (a *Agent) executorEnv(workspace string) []string {
 	env = append(env,
 		"TASKMESH_MCP_URL="+strings.TrimRight(a.cfg.ServerURL, "/")+"/mcp",
 		"TASKMESH_MCP_TOKEN="+a.cfg.Token)
+	if claim.Handoff != nil && claim.Handoff.ResultRef != "" {
+		env = append(env,
+			"TASKMESH_GIT_PROFILE_ID="+claim.Handoff.GitProfileID,
+			"TASKMESH_GIT_SOURCE_REMOTE="+claim.Handoff.SourceRemote,
+			"TASKMESH_GIT_RESULT_REMOTE="+claim.Handoff.ResultRemote,
+			"TASKMESH_GIT_TARGET_BRANCH="+claim.Handoff.TargetBranch,
+			"TASKMESH_GIT_RESULT_REF="+claim.Handoff.ResultRef,
+			"TASKMESH_GIT_BASE_COMMIT="+claim.Handoff.BaseCommit)
+	}
 	names := make([]string, 0, len(a.cfg.ExecutorEnv))
 	for name := range a.cfg.ExecutorEnv {
 		names = append(names, name)
