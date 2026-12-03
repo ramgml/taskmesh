@@ -107,26 +107,35 @@ func proxy(ctx context.Context, opts proxyOptions) error {
 	// declaration: the context is cancelled first, so the requests that are
 	// still running stop instead of blocking the exit.
 	var readers sync.WaitGroup
-	defer readers.Wait()
 	var requests sync.WaitGroup
-	defer requests.Wait()
 
-	// The writer of the answers stops with the client.
+	// The writer of the answers stops with the client. It writes the answers
+	// that are already in the queue before it stops.
 	var writerDone sync.WaitGroup
-	defer writerDone.Wait()
+	closing := make(chan struct{})
+	var closingOnce sync.Once
 
 	// The context of the streams is cancelled when the harness closes the
 	// input, so the background readers finish before the proxy returns.
-	// The cancel is declared last, so it runs first: the requests and the
-	// writer stop before the client waits for them.
 	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	writerDone.Add(1)
 	go func() {
 		defer writerDone.Done()
-		answers.run(runCtx)
+		answers.run(runCtx, closing)
 	}()
+
+	// The client stops in an order: the requests of the harness are
+	// finished, the writer writes the answers that are ready, and only then
+	// the streams are closed.
+	shutdown := func() {
+		closingOnce.Do(func() { close(closing) })
+		requests.Wait()
+		writerDone.Wait()
+		cancel()
+		readers.Wait()
+	}
+	defer shutdown()
 
 	// The session of the server is shared by the requests, and the requests
 	// run in parallel, so the session is guarded.
@@ -208,14 +217,20 @@ func (w *orderedWriter) put(seq int, message []byte) {
 	w.cond.Broadcast()
 }
 
-// run writes the answers in the order of the requests. It returns when the
-// context is done.
-func (w *orderedWriter) run(ctx context.Context) {
+// run writes the answers in the order of the requests.
+//
+// The writer stops when the client closes and the queue is empty: the
+// answers that are ready are written before the client exits.
+func (w *orderedWriter) run(ctx context.Context, closing <-chan struct{}) {
 	// The writer waits for the turn of the next answer, so it has to be
 	// woken up when the client stops.
 	go func() {
-		<-ctx.Done()
-		w.cond.Broadcast()
+		select {
+		case <-ctx.Done():
+			w.cond.Broadcast()
+		case <-closing:
+			w.cond.Broadcast()
+		}
 	}()
 	for {
 		w.mu.Lock()
@@ -228,9 +243,16 @@ func (w *orderedWriter) run(ctx context.Context) {
 				message = value
 				break
 			}
-			if ctx.Err() != nil {
+			select {
+			case <-ctx.Done():
 				w.mu.Unlock()
 				return
+			case <-closing:
+				if len(w.pending) == 0 {
+					w.mu.Unlock()
+					return
+				}
+			default:
 			}
 			w.cond.Wait()
 		}
