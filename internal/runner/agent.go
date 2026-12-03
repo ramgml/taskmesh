@@ -242,7 +242,7 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 	// The result of the work is published to the git host first: the code
 	// travels through the host, so the archive of the workspace is not a
 	// second copy of the code.
-	result, err := a.buildResult(workspace, claim, output)
+	result, err := a.buildResult(reportCtx, workspace, claim, output)
 	if err != nil {
 		// The git host did not take the commit: the archive of the
 		// workspace is the fallback of the delivery, so the result of the
