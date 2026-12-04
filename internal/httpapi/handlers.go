@@ -1152,10 +1152,6 @@ func (h *handler) gitHandoff(w http.ResponseWriter, r *http.Request, principal *
 	writeJSON(w, http.StatusOK, handoff)
 }
 
-// maxRequestKeyLength is the documented limit of the X-Request-Key header
-// (api/openapi.yaml).
-const maxRequestKeyLength = 200
-
 // uploadArtifact answers POST /v1/runs/{id}/artifacts.
 func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
 	id, err := pathID(r, "id")
@@ -1173,10 +1169,14 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 			"the header X-Request-Key is required"))
 		return
 	}
-	if len(key) > maxRequestKeyLength {
-		writeError(w, errorf(domain.CodeInvalidRequest,
-			"the header X-Request-Key must not be longer than %d characters",
-			maxRequestKeyLength))
+	// The transport repeats the service limit early, before the body is
+	// read, and uses the very same value and wording: a key that is too long
+	// is rejected here instead of being uploaded and rejected by the service
+	// (artifacts.MaxRequestKeyBytes).
+	if len(key) > artifacts.MaxRequestKeyBytes {
+		writeError(w, domain.NewError(domain.CodeInvalidRequest,
+			"the request key must not exceed %d bytes", artifacts.MaxRequestKeyBytes).
+			WithDetail("limit", artifacts.MaxRequestKeyBytes))
 		return
 	}
 

@@ -473,9 +473,9 @@ func TestArtifactUploadRequiresTheRequestKey(t *testing.T) {
 	}
 }
 
-// The documented limit of X-Request-Key is 200 characters: a longer key is a
-// validation failure and creates no artifact, while a key at the limit is
-// accepted.
+// The request key is bounded by artifacts.MaxRequestKeyBytes bytes, the same
+// limit the service enforces: a key at the limit is accepted, one byte more is
+// rejected before the body is read, and the check counts bytes, not runes.
 func TestArtifactUploadRequestKeyLengthIsEnforced(t *testing.T) {
 	f := newFixture(t)
 	content := []byte("the content of the artifact")
@@ -483,7 +483,7 @@ func TestArtifactUploadRequestKeyLengthIsEnforced(t *testing.T) {
 	tooLong := f.startRun(t, "too long request key")
 	status, raw := f.uploadArtifact(t, string(tooLong.ID),
 		artifactFields(tooLong, content, "result.txt"), content,
-		strings.Repeat("k", 201))
+		strings.Repeat("k", artifacts.MaxRequestKeyBytes+1))
 	if status != http.StatusBadRequest {
 		t.Fatalf("upload status = %d, want 400: %s", status, raw)
 	}
@@ -495,17 +495,34 @@ func TestArtifactUploadRequestKeyLengthIsEnforced(t *testing.T) {
 	if failure.Code != string(domain.CodeInvalidRequest) {
 		t.Fatalf("code = %q, want %q", failure.Code, domain.CodeInvalidRequest)
 	}
-	if !strings.Contains(failure.Message, "X-Request-Key") {
-		t.Fatalf("message = %q, want the header named", failure.Message)
+	if want := fmt.Sprintf("must not exceed %d bytes", artifacts.MaxRequestKeyBytes); !strings.Contains(failure.Message, want) {
+		t.Fatalf("message = %q, want %q", failure.Message, want)
 	}
 	if count := f.artifactCount(t, tooLong.ID); count != 0 {
+		t.Fatalf("artifacts = %d, want 0", count)
+	}
+
+	// A multi-byte key below the limit in runes but above it in bytes is
+	// still rejected: the bound is measured in bytes.
+	multibyte := f.startRun(t, "multi-byte request key")
+	status, raw = f.uploadArtifact(t, string(multibyte.ID),
+		artifactFields(multibyte, content, "result.txt"), content,
+		strings.Repeat("ж", artifacts.MaxRequestKeyBytes/2+1))
+	if status != http.StatusBadRequest {
+		t.Fatalf("upload status = %d, want 400: %s", status, raw)
+	}
+	decode(t, raw, &failure)
+	if failure.Code != string(domain.CodeInvalidRequest) {
+		t.Fatalf("code = %q, want %q", failure.Code, domain.CodeInvalidRequest)
+	}
+	if count := f.artifactCount(t, multibyte.ID); count != 0 {
 		t.Fatalf("artifacts = %d, want 0", count)
 	}
 
 	atLimit := f.startRun(t, "request key at the limit")
 	status, raw = f.uploadArtifact(t, string(atLimit.ID),
 		artifactFields(atLimit, content, "result.txt"), content,
-		strings.Repeat("k", 200))
+		strings.Repeat("k", artifacts.MaxRequestKeyBytes))
 	if status != http.StatusCreated {
 		t.Fatalf("upload status = %d, want 201: %s", status, raw)
 	}
@@ -694,12 +711,34 @@ func TestArtifactUploadReplaySurvivesATakeover(t *testing.T) {
 	var first domain.Artifact
 	decode(t, raw, &first)
 
-	// A takeover leaves the run with another agent, so the uploader no
-	// longer owns the current run of the artifact.
+	// A takeover hands the run to another agent of the project. The uploader
+	// is the agent behind f.token, so the run of a taken over task must not
+	// point at the agent that created it.
+	taker, err := pgauth.NewStore(f.harness.Pool).CreateAgent(context.Background(),
+		domain.Agent{
+			ProjectID: f.principal.ProjectID,
+			Name:      "taker",
+			Scopes:    []domain.Scope{domain.ScopeTasksRead, domain.ScopeTasksExecute},
+			TokenHash: "taker-token-hash",
+		})
+	if err != nil {
+		t.Fatalf("create the takeover agent: %v", err)
+	}
 	if _, err := f.harness.Pool.Exec(context.Background(),
 		`UPDATE task_runs SET status = 'expired', agent_id = $2, finished_at = now()
-		 WHERE id = $1`, run.ID, f.principal.AgentID); err != nil {
+		 WHERE id = $1`, run.ID, taker.ID); err != nil {
 		t.Fatalf("take the run over: %v", err)
+	}
+	var owner domain.AgentID
+	if err := f.harness.QueryRow(
+		`SELECT agent_id FROM task_runs WHERE id = $1`, run.ID).Scan(&owner); err != nil {
+		t.Fatalf("read the run owner: %v", err)
+	}
+	if owner != taker.ID {
+		t.Fatalf("run owner = %q, want the takeover agent %q", owner, taker.ID)
+	}
+	if owner == run.AgentID {
+		t.Fatalf("run owner = %q, want an agent other than the uploader", owner)
 	}
 
 	status, raw = f.uploadArtifact(t, string(run.ID), fields, content,
