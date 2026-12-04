@@ -572,6 +572,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Artifact"
+        "400":
+          description: |
+            The request is invalid: the header `X-Request-Key` is missing or
+            longer than 200 characters, or the multipart body is malformed.
+            The error code is `invalid_request`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "409":
           $ref: "#/components/responses/Error"
 

@@ -1152,6 +1152,10 @@ func (h *handler) gitHandoff(w http.ResponseWriter, r *http.Request, principal *
 	writeJSON(w, http.StatusOK, handoff)
 }
 
+// maxRequestKeyLength is the documented limit of the X-Request-Key header
+// (api/openapi.yaml).
+const maxRequestKeyLength = 200
+
 // uploadArtifact answers POST /v1/runs/{id}/artifacts.
 func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
 	id, err := pathID(r, "id")
@@ -1167,6 +1171,12 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 	if key == "" {
 		writeError(w, errorf(domain.CodeInvalidRequest,
 			"the header X-Request-Key is required"))
+		return
+	}
+	if len(key) > maxRequestKeyLength {
+		writeError(w, errorf(domain.CodeInvalidRequest,
+			"the header X-Request-Key must not be longer than %d characters",
+			maxRequestKeyLength))
 		return
 	}
 
@@ -1278,6 +1288,12 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 	finalized, err := h.deps.Artifacts.Finalize(r.Context(), principal, artifacts.FinalizeRequest{
 		ArtifactID: artifact.ID,
 		SHA256:     sha256,
+		// The request key ties the finalization to the same one-shot
+		// operation. An idempotent finalization of an already finalized
+		// artifact uses it to check that the key belongs to the
+		// idempotency record of this artifact and fails with forbidden
+		// otherwise.
+		RequestKey: key,
 	})
 	if err != nil {
 		writeError(w, err)
