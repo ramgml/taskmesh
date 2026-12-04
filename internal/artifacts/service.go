@@ -217,6 +217,27 @@ func NewService(pool *pgxpool.Pool, storage Storage, options ...Option) *Service
 	return service
 }
 
+// Transport identifies the transport that carries an artifact upload.
+//
+// The transport selects the endpoint identity of the request fingerprint:
+// the normalized REST route for REST and the tool name for MCP (SPEC §19
+// IDEM-001).
+type Transport string
+
+// Transports of the artifact upload.
+const (
+	// TransportREST is the HTTP API of TaskMesh.
+	TransportREST Transport = "rest"
+	// TransportMCP is the MCP server of TaskMesh.
+	TransportMCP Transport = "mcp"
+)
+
+// RESTRoute of the artifact upload used by the request fingerprint.
+const RESTRoute = "POST /v1/runs/{id}/artifacts"
+
+// MCPTool of the artifact upload used by the request fingerprint.
+const MCPTool = "artifact_put"
+
 // CreateRequest describes a new artifact.
 type CreateRequest struct {
 	// RunID is the owner of the artifact.
@@ -229,21 +250,52 @@ type CreateRequest struct {
 	MediaType string
 	// Content is the content of the artifact.
 	Content io.Reader
-	// RequestKey makes the command idempotent.
+	// RequestKey makes the command idempotent. It is required: a retry
+	// with the same key and fingerprint replays the stored artifact
+	// instead of creating a second one (SPEC §19 IDEM-001).
 	RequestKey domain.RequestKey
 	// Small restricts the artifact to the size limit of the MCP profile.
 	Small bool
+	// Transport is the transport of the upload. The empty value means
+	// TransportREST.
+	Transport Transport
+	// Tool is the MCP tool name of the upload. It is used as the endpoint
+	// identity of the fingerprint when the transport is MCP; the empty
+	// value means MCPTool.
+	Tool string
+}
+
+// endpoint returns the endpoint identity of the request fingerprint.
+func (r CreateRequest) endpoint() string {
+	if r.Transport == TransportMCP {
+		if tool := strings.TrimSpace(r.Tool); tool != "" {
+			return tool
+		}
+		return MCPTool
+	}
+	return RESTRoute
 }
 
 // Create stores the content of an artifact and stages its metadata.
 //
-// The content is written to the storage before the metadata is written, so
-// a failed upload never leaves a visible artifact behind.
+// The order of the steps follows SPEC §19 IDEM-002: the accept and authorize
+// step, then the canonical fingerprint, then the reservation of the request
+// key, and only a request without a stored record runs the ordinary
+// ownership, fencing and quota checks and performs exactly one domain
+// mutation. A replay never writes a second artifact file and never fails on
+// a run that became terminal or was taken over after the first response.
+//
+// The content is staged outside of the artifact storage while it is hashed:
+// the fingerprint needs the checksum, but a replay must not publish a file.
 func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 	req CreateRequest) (domain.Artifact, error) {
 
 	if err := principal.RequireScope(domain.ScopeTasksExecute); err != nil {
 		return domain.Artifact{}, err
+	}
+	if strings.TrimSpace(string(req.RequestKey)) == "" {
+		return domain.Artifact{}, domain.NewError(domain.CodeInvalidRequest,
+			"the request key is required for an artifact upload")
 	}
 	if strings.TrimSpace(req.Name) == "" {
 		return domain.Artifact{}, domain.NewError(domain.CodeInvalidRequest,
@@ -253,6 +305,47 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 	limit := s.limits.MaxArtifactBytes
 	if req.Small {
 		limit = s.limits.MaxSmallArtifactBytes
+	}
+
+	staged, err := stageContent(req.Content, limit)
+	if err != nil {
+		return domain.Artifact{}, err
+	}
+	defer func() { _ = staged.Remove() }()
+
+	fingerprint, err := domain.NewRequestFingerprint(postgres.OpArtifactCreate,
+		req.endpoint(),
+		domain.FingerprintTarget{RunID: req.RunID}, fingerprintPayload{
+			Name:      req.Name,
+			MediaType: mediaType(req.MediaType),
+			Size:      staged.size,
+			SHA256:    staged.sha256,
+		})
+	if err != nil {
+		return domain.Artifact{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.Artifact{}, fmt.Errorf("artifacts: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// The reservation serializes concurrent requests with the same key. A
+	// stored record is resolved before the active/fencing/quota checks: the
+	// replay must work after the run became terminal or was taken over.
+	record, err := s.idem.Reserve(ctx, tx, principal.AgentID,
+		postgres.OpArtifactCreate, req.RequestKey, fingerprint,
+		domain.FingerprintTarget{RunID: req.RunID})
+	if err != nil {
+		return domain.Artifact{}, err
+	}
+	if record != nil {
+		if !record.Completed {
+			return domain.Artifact{}, domain.NewError(domain.CodeIdempotencyConflict,
+				"request key %q is already in progress", req.RequestKey)
+		}
+		return s.replayedArtifact(ctx, record)
 	}
 
 	run, err := s.runs.Get(ctx, req.RunID)
@@ -274,74 +367,20 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 			WithDetail("expected_fencing_token", int64(run.FencingToken))
 	}
 
-	// The content is written outside of the transaction: the file
-	// operations must not hold the lock of the task row.
+	if err := s.checkQuota(ctx, run, staged.size, limit); err != nil {
+		return domain.Artifact{}, err
+	}
+
+	// The content is published only for a request that owns the mutation:
+	// a replay stopped above and never reaches this point.
+	content, err := staged.Reader()
+	if err != nil {
+		return domain.Artifact{}, err
+	}
 	artifactID := domain.NewArtifactID()
-	key := storageKey(run.ID, artifactID)
-	path, size, err := s.storage.Put(ctx, key, req.Content)
+	path, size, err := s.storage.Put(ctx, storageKey(run.ID, artifactID), content)
 	if err != nil {
 		return domain.Artifact{}, err
-	}
-	if size > limit {
-		_ = s.storage.Remove(ctx, path)
-		return domain.Artifact{}, domain.NewError(domain.CodeArtifactTooLarge,
-			"the artifact exceeds the limit of %d bytes", limit).
-			WithDetail("size", size).
-			WithDetail("limit", limit)
-	}
-
-	checksum, err := checksumOf(path)
-	if err != nil {
-		_ = s.storage.Remove(ctx, path)
-		return domain.Artifact{}, err
-	}
-
-	if err := s.checkQuota(ctx, run, size, limit); err != nil {
-		_ = s.storage.Remove(ctx, path)
-		return domain.Artifact{}, err
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		_ = s.storage.Remove(ctx, path)
-		return domain.Artifact{}, fmt.Errorf("artifacts: begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// The request key makes the upload idempotent: a replay of the same
-	// request returns the stored artifact instead of a second one.
-	if req.RequestKey != "" {
-		fingerprint, err := domain.NewRequestFingerprint(postgres.OpArtifactCreate,
-			"POST /v1/runs/{id}/artifacts",
-			domain.FingerprintTarget{RunID: req.RunID}, fingerprintPayload{
-				Name:      req.Name,
-				MediaType: mediaType(req.MediaType),
-				Size:      size,
-				SHA256:    checksum,
-			})
-		if err != nil {
-			_ = s.storage.Remove(ctx, path)
-			return domain.Artifact{}, err
-		}
-		record, err := s.idem.Reserve(ctx, tx, principal.AgentID,
-			postgres.OpArtifactCreate, req.RequestKey, fingerprint,
-			domain.FingerprintTarget{RunID: req.RunID})
-		if err != nil {
-			_ = s.storage.Remove(ctx, path)
-			return domain.Artifact{}, err
-		}
-		if record != nil {
-			_ = s.storage.Remove(ctx, path)
-			if !record.Completed {
-				return domain.Artifact{}, domain.NewError(domain.CodeIdempotencyConflict,
-					"request key %q is already in progress", req.RequestKey)
-			}
-			var replayed domain.Artifact
-			if err := json.Unmarshal(record.Response, &replayed); err != nil {
-				return domain.Artifact{}, fmt.Errorf("artifacts: decode replayed artifact: %w", err)
-			}
-			return replayed, nil
-		}
 	}
 
 	artifact := domain.Artifact{
@@ -351,7 +390,7 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 		Name:      req.Name,
 		MediaType: mediaType(req.MediaType),
 		Size:      size,
-		SHA256:    checksum,
+		SHA256:    staged.sha256,
 		State:     domain.ArtifactStateStaged,
 	}
 
@@ -377,12 +416,10 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 		return domain.Artifact{}, err
 	}
 
-	if req.RequestKey != "" {
-		if err := s.idem.Complete(ctx, tx, principal.AgentID, postgres.OpArtifactCreate,
-			req.RequestKey, 201, stored); err != nil {
-			_ = s.storage.Remove(ctx, path)
-			return domain.Artifact{}, err
-		}
+	if err := s.idem.Complete(ctx, tx, principal.AgentID, postgres.OpArtifactCreate,
+		req.RequestKey, 201, stored); err != nil {
+		_ = s.storage.Remove(ctx, path)
+		return domain.Artifact{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -390,6 +427,87 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 		return domain.Artifact{}, fmt.Errorf("artifacts: commit: %w", err)
 	}
 	return stored, nil
+}
+
+// replayedArtifact returns the response of an already reserved request key.
+//
+// The stored response is the artifact of the original upload. The public
+// one-shot upload finalizes it afterwards, so the replay reads the current
+// record: the same artifact with the finalized state and the same JSON that
+// the first request returned (SPEC §19 IDEM-001, IDEM-002).
+func (s *Service) replayedArtifact(ctx context.Context,
+	record *postgres.Record) (domain.Artifact, error) {
+
+	var stored domain.Artifact
+	if err := json.Unmarshal(record.Response, &stored); err != nil {
+		return domain.Artifact{}, fmt.Errorf("artifacts: decode replayed artifact: %w", err)
+	}
+	current, err := s.artifacts.ByID(ctx, stored.ID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return stored, nil
+		}
+		return domain.Artifact{}, err
+	}
+	return current, nil
+}
+
+// stagedContent is the content of an upload before it becomes visible.
+//
+// The content is copied into a temporary file outside of the artifact
+// storage while its checksum is computed. The file is removed when the
+// request is a replay or fails, so a repeated upload leaves no second file.
+type stagedContent struct {
+	file   *os.File
+	size   int64
+	sha256 string
+}
+
+// stageContent copies the content into a temporary file and hashes it.
+//
+// The copy stops one byte past the limit: an oversized upload is rejected
+// without keeping the whole body.
+func stageContent(content io.Reader, limit int64) (*stagedContent, error) {
+	file, err := os.CreateTemp("", "taskmesh-artifact-*")
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: stage content: %w", err)
+	}
+	staged := &stagedContent{file: file}
+
+	digest := sha256.New()
+	size, err := io.Copy(io.MultiWriter(file, digest), io.LimitReader(content, limit+1))
+	if err != nil {
+		_ = staged.Remove()
+		return nil, fmt.Errorf("artifacts: stage content: %w", err)
+	}
+	if size > limit {
+		_ = staged.Remove()
+		return nil, domain.NewError(domain.CodeArtifactTooLarge,
+			"the artifact exceeds the limit of %d bytes", limit).
+			WithDetail("size", size).
+			WithDetail("limit", limit)
+	}
+	staged.size = size
+	staged.sha256 = hex.EncodeToString(digest.Sum(nil))
+	return staged, nil
+}
+
+// Reader rewinds the staged content for the storage write.
+func (c *stagedContent) Reader() (io.Reader, error) {
+	if _, err := c.file.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("artifacts: rewind staged content: %w", err)
+	}
+	return c.file, nil
+}
+
+// Remove deletes the staged content.
+func (c *stagedContent) Remove() error {
+	name := c.file.Name()
+	_ = c.file.Close()
+	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // FinalizeRequest describes the finalization of an artifact.
@@ -407,6 +525,12 @@ type FinalizeRequest struct {
 // The checksum of the content is verified, and the run of the artifact must
 // still be the current run of the task: an artifact of a taken over run can
 // never be published (SPEC §25 ART-003).
+//
+// A finalized artifact is immutable: finalizing it again returns the
+// published artifact instead of an error. The replay of a lost upload
+// response reaches this point after the one-shot operation already
+// finalized the artifact, including after the run became terminal or was
+// taken over, so the state of the run is not re-checked (SPEC §19 IDEM-002).
 func (s *Service) Finalize(ctx context.Context, principal *auth.Principal,
 	req FinalizeRequest) (domain.Artifact, error) {
 
@@ -425,6 +549,13 @@ func (s *Service) Finalize(ctx context.Context, principal *auth.Principal,
 		return domain.Artifact{}, err
 	}
 
+	if artifact.State == domain.ArtifactStateFinalized {
+		if err := verifyChecksum(artifact, req.SHA256); err != nil {
+			return domain.Artifact{}, err
+		}
+		return artifact, nil
+	}
+
 	run, err := s.runs.GetTx(ctx, tx, artifact.RunID)
 	if err != nil {
 		return domain.Artifact{}, err
@@ -439,11 +570,8 @@ func (s *Service) Finalize(ctx context.Context, principal *auth.Principal,
 			WithDetail("run_status", string(run.Status))
 	}
 
-	if req.SHA256 != "" && req.SHA256 != artifact.SHA256 {
-		return domain.Artifact{}, domain.NewError(domain.CodeArtifactChecksum,
-			"the checksum does not match the stored content").
-			WithDetail("expected_sha256", artifact.SHA256).
-			WithDetail("reported_sha256", req.SHA256)
+	if err := verifyChecksum(artifact, req.SHA256); err != nil {
+		return domain.Artifact{}, err
 	}
 
 	var state string
@@ -453,6 +581,16 @@ func (s *Service) Finalize(ctx context.Context, principal *auth.Principal,
 		 RETURNING state`, artifact.ID).Scan(&state)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			// A concurrent request finalized the artifact between the read
+			// above and this update. The artifact is published already, so
+			// the retry returns it instead of a race error.
+			if current, readErr := s.artifacts.ByID(ctx, artifact.ID); readErr == nil &&
+				current.State == domain.ArtifactStateFinalized {
+				if err := verifyChecksum(current, req.SHA256); err != nil {
+					return domain.Artifact{}, err
+				}
+				return current, nil
+			}
 			return domain.Artifact{}, domain.NewError(domain.CodeInvalidState,
 				"the artifact is already finalized")
 		}
@@ -591,19 +729,15 @@ func storageKey(runID domain.RunID, artifactID domain.ArtifactID) string {
 	return filepath.Join(string(runID), string(artifactID))
 }
 
-// checksumOf computes the SHA-256 checksum of a stored file.
-func checksumOf(path string) (string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", fmt.Errorf("artifacts: open content: %w", err)
+// verifyChecksum rejects a client checksum that does not match the content.
+func verifyChecksum(artifact domain.Artifact, requested string) error {
+	if requested == "" || requested == artifact.SHA256 {
+		return nil
 	}
-	defer func() { _ = file.Close() }()
-
-	digest := sha256.New()
-	if _, err := io.Copy(digest, file); err != nil {
-		return "", fmt.Errorf("artifacts: read content: %w", err)
-	}
-	return hex.EncodeToString(digest.Sum(nil)), nil
+	return domain.NewError(domain.CodeArtifactChecksum,
+		"the checksum does not match the stored content").
+		WithDetail("expected_sha256", artifact.SHA256).
+		WithDetail("reported_sha256", requested)
 }
 
 // mediaType returns the content type of an artifact.
