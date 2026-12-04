@@ -574,9 +574,14 @@ paths:
                 $ref: "#/components/schemas/Artifact"
         "400":
           description: |
-            The request is invalid: the header `X-Request-Key` is missing or
-            longer than 200 characters, or the multipart body is malformed.
-            The error code is `invalid_request`.
+            The request is invalid; the error code is `invalid_request`. It
+            covers a missing `X-Request-Key`, a request key longer than 200
+            bytes, a body that is not a multipart upload, a missing multipart
+            boundary, a malformed multipart body or file part, a missing
+            `file` part, and a request body or artifact that exceeds the
+            configured size limit. An artifact that is too large is currently
+            reported as `invalid_request` as well, although
+            `artifact_too_large` names the same domain condition.
           content:
             application/json:
               schema:
@@ -711,6 +716,11 @@ components:
         The idempotency key of the artifact upload. It is mandatory: a retry
         with the same key and payload returns the finalized artifact, a
         different payload or Run returns `idempotency_conflict`.
+
+        The actual limit is 200 bytes, not code points. `maxLength` bounds the
+        key in code points and matches the byte limit for ASCII keys, but a
+        key with multi-byte characters can be rejected before it reaches
+        `maxLength`.
       schema:
         type: string
         maxLength: 200
