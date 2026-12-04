@@ -30,6 +30,36 @@ func newHarness(t *testing.T) *testkit.Harness {
 	})
 }
 
+func TestMaintenanceStagedDryRun(t *testing.T) {
+	h := newHarness(t)
+	dsn := dsnFor(t, h)
+	t.Setenv("TASKMESH_ARTIFACTS_ROOT_DIR", t.TempDir())
+	t.Setenv("TASKMESH_ARTIFACTS_STAGED_TTL", "2h")
+
+	var out bytes.Buffer
+	err := run([]string{"maintenance", "staged", "--dsn", dsn, "--dry-run"}, &out)
+	if err != nil {
+		t.Fatalf("maintenance staged: %v", err)
+	}
+	if !strings.Contains(out.String(), "staged artifacts:") {
+		t.Fatalf("output must contain the summary:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "dry run: nothing was deleted") {
+		t.Fatalf("output must report the dry run:\n%s", out.String())
+	}
+}
+
+func TestMaintenanceRequiresASubcommand(t *testing.T) {
+	h := newHarness(t)
+	dsn := dsnFor(t, h)
+
+	var out bytes.Buffer
+	err := run([]string{"maintenance", "--dsn", dsn}, &out)
+	if err == nil {
+		t.Fatal("a missing maintenance subcommand must fail")
+	}
+}
+
 func TestBootstrapPrintsTokenExactlyOnce(t *testing.T) {
 	h := newHarness(t)
 	dsn := dsnFor(t, h)
