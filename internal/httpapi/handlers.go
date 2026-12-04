@@ -1160,6 +1160,16 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 		return
 	}
 
+	// The request key is mandatory for an artifact upload: the operation is
+	// one-shot, so a retry is recognized by its key instead of creating a
+	// second artifact (SPEC §19 IDEM-001, §25 ART-001).
+	key := requestKey(r, "")
+	if key == "" {
+		writeError(w, errorf(domain.CodeInvalidRequest,
+			"the header X-Request-Key is required"))
+		return
+	}
+
 	// The upload body is bounded by the transport limit of an artifact
 	// upload: a bigger body is rejected before it is read.
 	if h.deps.Limits.MaxArtifactRequestBytes > 0 && r.Body != nil {
@@ -1258,6 +1268,7 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 		Name:         fileName,
 		MediaType:    fileType,
 		Content:      bytes.NewReader(content),
+		RequestKey:   key,
 	})
 	if err != nil {
 		writeError(w, err)

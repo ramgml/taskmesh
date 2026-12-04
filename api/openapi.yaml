@@ -541,6 +541,7 @@ paths:
   /v1/runs/{id}/artifacts:
     parameters:
       - $ref: "#/components/parameters/RunID"
+      - $ref: "#/components/parameters/RequestKeyRequired"
     post:
       tags: [artifacts]
       summary: Upload an artifact
@@ -685,6 +686,22 @@ components:
       in: header
       required: false
       description: The idempotency key of the command.
+      schema:
+        type: string
+        maxLength: 200
+    # The artifact upload is a one-shot operation: its request key is
+    # mandatory, so a retry replays the finalized artifact instead of
+    # creating a second one. The shared RequestKey parameter stays optional
+    # for the other operations, and OpenAPI 3.1 does not allow a $ref to be
+    # overridden with a different required flag.
+    RequestKeyRequired:
+      name: X-Request-Key
+      in: header
+      required: true
+      description: |
+        The idempotency key of the artifact upload. It is mandatory: a retry
+        with the same key and payload returns the finalized artifact, a
+        different payload or Run returns `idempotency_conflict`.
       schema:
         type: string
         maxLength: 200
