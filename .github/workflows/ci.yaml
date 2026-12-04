@@ -4,11 +4,15 @@ on:
   push:
   pull_request:
 
-# A push and a pull_request of the same branch share one group, so opening or
-# updating a pull request does not run the checks twice. `github.head_ref` is
-# only set for pull_request events, hence the fallback to the pushed ref name.
+# The event type is part of the group, so a push run and a pull_request run for
+# the same branch never cancel each other. Without it, opening a pull request
+# cancelled the push run and left a `cancelled` check run on the commit, which
+# blocks the pull request because of the required checks on main. Stale runs
+# within one event are still cancelled: push groups are keyed by branch name,
+# pull_request groups by pull request number, so two pull requests from the same
+# source branch do not cancel each other either.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref_name }}
   cancel-in-progress: true
 
 permissions:
