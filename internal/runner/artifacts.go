@@ -30,28 +30,43 @@ type artifactResult struct {
 
 // artifactRequestKey returns the idempotency key of an artifact upload.
 //
-// The key is a digest of the run, the name, the media type and the content of
-// the upload. The server scopes the key by the run, so two uploads of one run
-// are told apart by the name (the archive, the bundle, the report and the
-// log), while an upload of another run never shares a key with them. A retry
-// of the same logical upload rebuilds the very same key, so the server
-// replays the stored artifact instead of creating a second one; an upload
-// with different content is a different logical upload and gets its own key,
-// which also matches the fingerprint (name, media type, size, sha256) the
-// server compares on a replay.
+// The idempotency scope of the server is (agent, operation, key), and the run
+// is only a part of the fingerprint. The run therefore has to be a part of the
+// key: two runs of one agent that upload the same file (a repeated attempt
+// often produces an identical report.md or agent.log) would otherwise share a
+// key, and the second run would answer idempotency_conflict and lose its
+// artifact.
+//
+// The name tells apart the uploads of one run (the archive, the bundle, the
+// report and the log), and the content checksum tells apart two uploads of one
+// run under the same name. A retry of the same logical upload rebuilds the
+// very same key, so the server replays the stored artifact instead of creating
+// a second one; an upload with different content is a different logical upload
+// and gets its own key, which also matches the fingerprint (name, media type,
+// size, sha256) the server compares on a replay.
 //
 // The digest keeps the key at a fixed length well below
 // artifacts.MaxRequestKeyBytes even for a long artifact name, and it holds no
 // content and no secret.
-func artifactRequestKey(runID, name, mediaType string, content []byte) string {
+//
+// The prefix keeps the keys of the runner apart from the keys of the executor.
+// A sandboxed executor gets the token of the runner (agent.go, executorEnv),
+// so its MCP artifact_put shares the scope (agent, operation, key) with the
+// runner; an accidental collision is excluded by the prefix, and a deliberate
+// one is harmless (a replay or an idempotency_conflict, never an overwrite).
+func artifactRequestKey(runID, name, mediaType, contentSHA256 string) string {
 	const prefix = "runner-artifact:"
-	material := runID + "\x00" + name + "\x00" + mediaType + "\x00" + sha256Hex(content)
+	material := runID + "\x00" + name + "\x00" + mediaType + "\x00" + contentSHA256
 	return prefix + sha256Hex([]byte(material))
 }
 
 // uploadArtifact sends the content of an artifact to the server.
 func (c *client) uploadArtifact(ctx context.Context, runID, name, mediaType string,
 	content []byte, fencingToken int64) (artifactResult, error) {
+
+	// The checksum is part of the form and of the request key: it is
+	// computed once, so a large archive is read once and not twice.
+	contentSHA256 := sha256Hex(content)
 
 	var buffer bytes.Buffer
 	writer := multipart.NewWriter(&buffer)
@@ -66,7 +81,7 @@ func (c *client) uploadArtifact(ctx context.Context, runID, name, mediaType stri
 	for field, value := range map[string]string{
 		"name":          name,
 		"media_type":    mediaType,
-		"sha256":        sha256Hex(content),
+		"sha256":        contentSHA256,
 		"fencing_token": fmt.Sprintf("%d", fencingToken),
 	} {
 		if err := writer.WriteField(field, value); err != nil {
@@ -87,7 +102,7 @@ func (c *client) uploadArtifact(ctx context.Context, runID, name, mediaType stri
 	// The request key is mandatory for a REST artifact upload: an upload
 	// without it is rejected, and a retry is recognized by it instead of
 	// creating a second artifact.
-	request.Header.Set("X-Request-Key", artifactRequestKey(runID, name, mediaType, content))
+	request.Header.Set("X-Request-Key", artifactRequestKey(runID, name, mediaType, contentSHA256))
 
 	response, err := c.http.Do(request)
 	if err != nil {
