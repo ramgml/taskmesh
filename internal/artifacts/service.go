@@ -5,8 +5,12 @@
 // content is immutable: a finalized artifact can never change
 // (SPEC §25 ART-001–005).
 //
-// The file operations never run inside a transaction that holds the task
-// row: the content is written first, the metadata is written afterwards.
+// The content is copied into a temporary file outside of the artifact
+// storage while it is hashed, and only then published. The idempotency
+// reservation, the ownership checks and the metadata mutation share one
+// transaction and one pool connection: the file I/O runs while that
+// transaction is open, but it never takes a second connection from the pool
+// (SPEC §19 IDEM-002, §25 ART-002).
 package artifacts
 
 import (
@@ -301,6 +305,15 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 		return domain.Artifact{}, domain.NewError(domain.CodeInvalidRequest,
 			"the artifact name must not be empty")
 	}
+	// The transport selects the endpoint identity of the fingerprint: an
+	// unknown value must not silently become REST.
+	switch req.Transport {
+	case "", TransportREST, TransportMCP:
+	default:
+		return domain.Artifact{}, domain.NewError(domain.CodeInvalidRequest,
+			"unknown artifact transport %q", req.Transport).
+			WithDetail("transport", string(req.Transport))
+	}
 
 	limit := s.limits.MaxArtifactBytes
 	if req.Small {
@@ -348,7 +361,7 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 		return s.replayedArtifact(ctx, record)
 	}
 
-	run, err := s.runs.Get(ctx, req.RunID)
+	run, err := s.runs.GetTx(ctx, tx, req.RunID)
 	if err != nil {
 		return domain.Artifact{}, err
 	}
@@ -367,7 +380,14 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 			WithDetail("expected_fencing_token", int64(run.FencingToken))
 	}
 
-	if err := s.checkQuota(ctx, run, staged.size, limit); err != nil {
+	// The run, the project and the quotas are read inside the reservation
+	// transaction: a second pool connection taken while the transaction is
+	// open would let MaxConns concurrent uploads deadlock on the pool. The
+	// content is written while this transaction is open, so a request with
+	// the same key waits on the unique index of the reservation; it waits
+	// with its own single connection and never needs a second one.
+	projectID, err := s.checkQuota(ctx, tx, run, staged.size)
+	if err != nil {
 		return domain.Artifact{}, err
 	}
 
@@ -386,7 +406,7 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 	artifact := domain.Artifact{
 		ID:        artifactID,
 		RunID:     run.ID,
-		ProjectID: projectOf(ctx, s.pool, run.TaskID),
+		ProjectID: projectID,
 		Name:      req.Name,
 		MediaType: mediaType(req.MediaType),
 		Size:      size,
@@ -423,7 +443,11 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		_ = s.storage.Remove(ctx, path)
+		// The outcome of the commit is ambiguous: it may have reached the
+		// server even though the reply was lost. Removing the content
+		// would then leave a replay with metadata but without a file, so
+		// the content is kept; an upload that really rolled back leaves an
+		// unreferenced file behind, which is harmless for correctness.
 		return domain.Artifact{}, fmt.Errorf("artifacts: commit: %w", err)
 	}
 	return stored, nil
@@ -467,6 +491,15 @@ type stagedContent struct {
 //
 // The copy stops one byte past the limit: an oversized upload is rejected
 // without keeping the whole body.
+//
+// The temporary file lives in TMPDIR and is written before the run is
+// authorized and before the request key is reserved. This order follows
+// SPEC §19 IDEM-002, which puts the replay ahead of the ownership, fencing
+// and state checks, and it is the documented compromise: any agent with the
+// tasks_execute scope can name a foreign or a missing run and make the server
+// write up to the artifact limit into TMPDIR. The file is removed on every
+// refusal: stageContent removes it on its own error paths and Create removes
+// it with a deferred call as soon as staging succeeded.
 func stageContent(content io.Reader, limit int64) (*stagedContent, error) {
 	file, err := os.CreateTemp("", "taskmesh-artifact-*")
 	if err != nil {
@@ -531,6 +564,11 @@ type FinalizeRequest struct {
 // response reaches this point after the one-shot operation already
 // finalized the artifact, including after the run became terminal or was
 // taken over, so the state of the run is not re-checked (SPEC §19 IDEM-002).
+//
+// The replay stays authorized as the original upload (SPEC §25 ART-003): the
+// artifact must belong to the project of the caller, and the caller must
+// either pass the request key of the upload that created it or own the
+// current run of the artifact.
 func (s *Service) Finalize(ctx context.Context, principal *auth.Principal,
 	req FinalizeRequest) (domain.Artifact, error) {
 
@@ -544,12 +582,19 @@ func (s *Service) Finalize(ctx context.Context, principal *auth.Principal,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	artifact, err := s.artifacts.ByID(ctx, req.ArtifactID)
+	artifact, err := artifactByIDTx(ctx, tx, req.ArtifactID)
 	if err != nil {
 		return domain.Artifact{}, err
 	}
 
 	if artifact.State == domain.ArtifactStateFinalized {
+		// The replay must not become a way to read another principal's
+		// metadata: the project and the author of the artifact are checked
+		// before the stored checksum is even compared.
+		if err := s.authorizeFinalizedReplay(ctx, tx, principal, artifact,
+			req.RequestKey); err != nil {
+			return domain.Artifact{}, err
+		}
 		if err := verifyChecksum(artifact, req.SHA256); err != nil {
 			return domain.Artifact{}, err
 		}
@@ -584,8 +629,12 @@ func (s *Service) Finalize(ctx context.Context, principal *auth.Principal,
 			// A concurrent request finalized the artifact between the read
 			// above and this update. The artifact is published already, so
 			// the retry returns it instead of a race error.
-			if current, readErr := s.artifacts.ByID(ctx, artifact.ID); readErr == nil &&
+			if current, readErr := artifactByIDTx(ctx, tx, artifact.ID); readErr == nil &&
 				current.State == domain.ArtifactStateFinalized {
+				if err := s.authorizeFinalizedReplay(ctx, tx, principal, current,
+					req.RequestKey); err != nil {
+					return domain.Artifact{}, err
+				}
 				if err := verifyChecksum(current, req.SHA256); err != nil {
 					return domain.Artifact{}, err
 				}
@@ -649,34 +698,43 @@ func (s *Service) Get(ctx context.Context, principal *auth.Principal,
 	return artifact, content, nil
 }
 
-// checkQuota verifies the limits of the run and of the project.
-func (s *Service) checkQuota(ctx context.Context, run domain.Run, size int64,
-	limit int64) error {
+// checkQuota verifies the limits of the run and of the project and returns
+// the project of the run.
+//
+// Every read runs inside the transaction of the mutation: a service must not
+// take a second pool connection while it holds a transaction, otherwise
+// MaxConns concurrent uploads can deadlock on the pool.
+func (s *Service) checkQuota(ctx context.Context, tx pgx.Tx, run domain.Run,
+	size int64) (domain.ProjectID, error) {
 
 	var runBytes int64
-	if err := s.pool.QueryRow(ctx,
+	if err := tx.QueryRow(ctx,
 		`SELECT COALESCE(sum(size), 0) FROM artifacts WHERE run_id = $1`,
 		run.ID).Scan(&runBytes); err != nil {
-		return fmt.Errorf("artifacts: read run usage: %w", err)
+		return "", fmt.Errorf("artifacts: read run usage: %w", err)
 	}
 	if runBytes+size > MaxRunBytes {
-		return domain.NewError(domain.CodeArtifactTooLarge,
+		return "", domain.NewError(domain.CodeArtifactTooLarge,
 			"the run exceeds the artifact limit of %d bytes", MaxRunBytes).
 			WithDetail("limit", MaxRunBytes)
 	}
 
+	projectID, err := projectOfTx(ctx, tx, run.TaskID)
+	if err != nil {
+		return "", err
+	}
 	var projectBytes int64
-	if err := s.pool.QueryRow(ctx,
+	if err := tx.QueryRow(ctx,
 		`SELECT COALESCE(sum(size), 0) FROM artifacts WHERE project_id = $1`,
-		projectOf(ctx, s.pool, run.TaskID)).Scan(&projectBytes); err != nil {
-		return fmt.Errorf("artifacts: read project usage: %w", err)
+		projectID).Scan(&projectBytes); err != nil {
+		return "", fmt.Errorf("artifacts: read project usage: %w", err)
 	}
 	if projectBytes+size > MaxProjectBytes {
-		return domain.NewError(domain.CodeArtifactTooLarge,
+		return "", domain.NewError(domain.CodeArtifactTooLarge,
 			"the project exceeds the artifact limit of %d bytes", MaxProjectBytes).
 			WithDetail("limit", MaxProjectBytes)
 	}
-	return nil
+	return projectID, nil
 }
 
 // insert stores the metadata of a staged artifact.
@@ -714,14 +772,115 @@ func (s *Service) pathOf(ctx context.Context, artifactID domain.ArtifactID) (str
 	return *path, nil
 }
 
-// projectOf returns the project of a task.
-func projectOf(ctx context.Context, pool *pgxpool.Pool, taskID domain.TaskID) domain.ProjectID {
+// projectOfTx returns the project of a task inside the given transaction.
+func projectOfTx(ctx context.Context, tx pgx.Tx, taskID domain.TaskID) (domain.ProjectID, error) {
 	var projectID domain.ProjectID
-	if err := pool.QueryRow(ctx, `SELECT project_id FROM tasks WHERE id = $1`,
+	if err := tx.QueryRow(ctx, `SELECT project_id FROM tasks WHERE id = $1`,
 		taskID).Scan(&projectID); err != nil {
-		return ""
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", domain.ErrNotFound
+		}
+		return "", fmt.Errorf("artifacts: read project: %w", err)
 	}
-	return projectID
+	return projectID, nil
+}
+
+// artifactByIDTx returns the metadata of an artifact inside the given
+// transaction.
+//
+// A service must never read through the pool while it holds a transaction:
+// the pool could be exhausted by the waiting transactions and the read would
+// deadlock with them.
+func artifactByIDTx(ctx context.Context, tx pgx.Tx, id domain.ArtifactID) (domain.Artifact, error) {
+	var artifact domain.Artifact
+	err := tx.QueryRow(ctx,
+		`SELECT id, run_id, project_id, name, media_type, size, sha256, state, created_at
+		 FROM artifacts WHERE id = $1`, id).
+		Scan(&artifact.ID, &artifact.RunID, &artifact.ProjectID, &artifact.Name,
+			&artifact.MediaType, &artifact.Size, &artifact.SHA256, &artifact.State,
+			&artifact.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Artifact{}, domain.ErrNotFound
+	}
+	if err != nil {
+		return domain.Artifact{}, fmt.Errorf("artifacts: read artifact: %w", err)
+	}
+	return artifact, nil
+}
+
+// authorizeFinalizedReplay authorizes the replay of a finalized artifact.
+//
+// A finalized artifact is still the metadata of another principal's run, so
+// the replay repeats the authorization of the original upload instead of
+// trusting the artifact identifier alone (SPEC §25 ART-003):
+//
+//   - the artifact must belong to the project of the caller;
+//   - the caller must own the upload that created the artifact. When the
+//     caller passes the request key of the upload, the completed
+//     idempotency record of that key must hold this very artifact: this is
+//     the retry path and it keeps working after the run became terminal or
+//     was taken over (SPEC §19 IDEM-002);
+//   - without a request key the caller must own the current run of the
+//     artifact, the same ownership that finalizing a staged artifact
+//     requires.
+func (s *Service) authorizeFinalizedReplay(ctx context.Context, tx pgx.Tx,
+	principal *auth.Principal, artifact domain.Artifact,
+	requestKey domain.RequestKey) error {
+
+	if artifact.ProjectID != principal.ProjectID {
+		return domain.ErrProjectForbidden
+	}
+	if key := strings.TrimSpace(string(requestKey)); key != "" {
+		owned, err := artifactCreatedWithKey(ctx, tx, principal.AgentID,
+			domain.RequestKey(key), artifact.ID)
+		if err != nil {
+			return err
+		}
+		if !owned {
+			return domain.NewError(domain.CodeForbidden,
+				"the artifact belongs to another agent")
+		}
+		return nil
+	}
+
+	run, err := s.runs.GetTx(ctx, tx, artifact.RunID)
+	if err != nil {
+		return err
+	}
+	if run.AgentID != principal.AgentID {
+		return domain.NewError(domain.CodeForbidden,
+			"the artifact belongs to another agent")
+	}
+	return nil
+}
+
+// artifactCreatedWithKey reports whether the request key of the agent
+// produced this very artifact.
+//
+// The stored response of an artifact upload is the artifact of the original
+// request, so the record identifies both the author and the result of the
+// upload without a separate author column.
+func artifactCreatedWithKey(ctx context.Context, tx pgx.Tx, agentID domain.AgentID,
+	key domain.RequestKey, artifactID domain.ArtifactID) (bool, error) {
+
+	var response []byte
+	err := tx.QueryRow(ctx,
+		`SELECT response FROM idempotency_records
+		 WHERE agent_id = $1 AND operation = $2 AND request_key = $3
+		   AND response IS NOT NULL`,
+		agentID, postgres.OpArtifactCreate, key).Scan(&response)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("artifacts: read the idempotency record: %w", err)
+	}
+
+	var stored domain.Artifact
+	if err := json.Unmarshal(response, &stored); err != nil {
+		return false, fmt.Errorf("artifacts: decode the idempotency record: %w", err)
+	}
+	return stored.ID == artifactID, nil
 }
 
 // storageKey builds the storage key of an artifact.
