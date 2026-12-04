@@ -633,7 +633,7 @@ Review доступен через REST и MCP identity со scope `review`. Rev
 
 Create, update, claim, complete, fail, block, release, cancel, resolve, requeue, review и artifact creation MUST принимать request key. Ключ уникален в scope `agent identity + operation + key`; сервер сохраняет canonical request fingerprint и полный response.
 
-Для artifact creation request key обязателен во всех транспортах: REST upload `POST /v1/runs/{id}/artifacts` без заголовка `X-Request-Key` отклоняется с `invalid_request` и не создаёт artifact; MCP `artifact_put` без `request_key` отклоняется так же. Полным response artifact creation считается finalized-ответ публичной one-shot операции: сохранённый ответ содержит artifact в состоянии `finalized`, а не промежуточный staged-ответ. Повтор той же операции с тем же ключом возвращает этот finalized-ответ, не выполняя upload и finalize заново.
+Для artifact creation request key обязателен во всех транспортах: REST upload `POST /v1/runs/{id}/artifacts` без заголовка `X-Request-Key` отклоняется с `invalid_request` и не создаёт artifact; MCP `artifact_put` без `request_key` отклоняется так же. Сохранённый response содержит снимок артефакта в состоянии на момент создания (staged): one-shot операция финализирует этот артефакт в рамках того же запроса, поэтому повтор возвращает текущее состояние того же артефакта по его `artifact_id` — после успешной one-shot операции это finalized-артефакт. Повтор не создаёт вторую мутацию: транспорт MAY снова вызвать `Finalize`, который для уже финализированного артефакта завершается идемпотентно (IDEM-002). Если артефакт удалён retention'ом (ART-005), replay возвращает сохранённые метаданные создания; доступность content не гарантируется, а финализация такого артефакта не выполняется.
 
 Fingerprint включает transport-independent operation, все target resource IDs (`task_id`, `run_id`, `artifact_id`), HTTP method/normalized route для REST либо tool name для MCP и canonical payload. Одинаковые key/body для другого Task/Run/Artifact имеют другой fingerprint и возвращают `idempotency_conflict`, а не сохранённый ответ чужого ресурса.
 
@@ -648,6 +648,8 @@ Fingerprint включает transport-independent operation, все target reso
 5. только при отсутствии record выполнять обычные active/fencing/state checks.
 
 Поэтому повтор успешного complete возвращает сохранённый ответ даже после перехода Run из `active`, а повтор claim не захватывает другую Task. Replay работает после API restart и одинаково для REST/MCP.
+
+Повтор one-shot artifact upload после потери ответа доходит до `Finalize` уже финализированного артефакта. `Finalize` идемпотентен для finalized-артефакта: он не меняет состояние и не добавляет событий, проверяет checksum и принадлежность артефакта project агента, а также разрешает вызов, только если агент совпадает с агентом, создавшим артефакт, либо переданный `FinalizeRequest.RequestKey` соответствует записи идемпотентности создания этого артефакта; иначе возвращается `forbidden`.
 
 Idempotency records в baseline не имеют автоматического TTL и не удаляются обслуживанием. Срок гарантий replay в этой спецификации не ограничен, поэтому удаление записи меняет протокол, а не освобождает место: повтор create может создать вторую Task, повтор claim — захватить другую, а повтор complete — не вернуть исторический ответ. Запись с `response IS NULL` считается признаком дефекта, а не мусором для периодической очистки.
 
@@ -913,7 +915,7 @@ Rate limit общий для REST и MCP в пределах одного про
 
 ### ART-001. Создание
 
-REST принимает one-shot multipart upload с metadata, binary content и обязательным request key в заголовке `X-Request-Key`; upload без ключа отклоняется с `invalid_request` и не создаёт artifact. Единственный сохранённый response этой операции — finalized-артефакт (SPEC IDEM-001): повтор с тем же ключом и тем же содержимым возвращает тот же artifact, а не создаёт второй. MCP `artifact_put` принимает base64 content в пределах отдельного small-artifact limit. Chunked/resumable upload не входит в MVP.
+REST принимает one-shot multipart upload с metadata, binary content и обязательным request key в заголовке `X-Request-Key`; upload без ключа отклоняется с `invalid_request` и не создаёт artifact. Сохранённый response этой операции содержит артефакт в состоянии на момент создания (staged, SPEC IDEM-001): повтор с тем же ключом и тем же содержимым возвращает текущее состояние того же артефакта — finalized-артефакт после успешной one-shot операции — и не создаёт второй. MCP `artifact_put` принимает base64 content в пределах отдельного small-artifact limit. Chunked/resumable upload не входит в MVP.
 
 ### ART-002. Integrity
 
