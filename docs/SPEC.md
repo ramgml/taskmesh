@@ -921,6 +921,8 @@ REST принимает one-shot multipart upload с metadata, binary content и
 
 Клиент передаёт SHA-256; сервер независимо вычисляет checksum content. Несовпадение отклоняется с `artifact_checksum_mismatch`. Artifact становится видимым как `finalized` только после полной проверки и финальной ownership/fencing transaction; неполный upload не виден в Run result. File I/O SHOULD NOT удерживать task row lock: временный content хранится вне видимого Run state до finalize.
 
+Текущая реализация осознанно отступает от этого SHOULD: хэширующее копирование выполняется вне транзакции, но публикация контента в artifact root идёт под `FOR UPDATE` локом Run. Так загрузка удерживает одно соединение пула вместо двух и не создаёт взаимной блокировки пула; цена — heartbeat, progress, complete и освобождение того же Run ждут копирования, а соединение занято файловым I/O. Взаимных блокировок при этом нет: порядок «резервация ключа → лок Run» одинаков во всех путях, а проверка quota и чтение проекта идут обычными `SELECT` без локов.
+
 ### ART-003. Ownership и limits
 
 Создавать artifact может только текущий Run через ownership/fencing transaction. Действуют per-request, per-artifact, per-Run и per-project limits. Download требует read access к project. `artifact_get` не раскрывает содержимое запрещённому agent.
