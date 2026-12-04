@@ -34,10 +34,9 @@ import (
 
 // Limits of the artifact storage.
 const (
-	// MaxRequestBytes is the largest artifact of a single request.
+	// MaxRequestBytes is the default largest artifact of a single REST
+	// upload. It matches the default transport limit of an upload request.
 	MaxRequestBytes int64 = 32 * 1024 * 1024
-	// MaxArtifactBytes is the largest artifact.
-	MaxArtifactBytes int64 = 256 * 1024 * 1024
 	// MaxRunBytes is the total size of the artifacts of a run.
 	MaxRunBytes int64 = 512 * 1024 * 1024
 	// MaxProjectBytes is the total size of the artifacts of a project.
@@ -45,6 +44,53 @@ const (
 	// MaxSmallArtifactBytes is the largest artifact of the MCP profile.
 	MaxSmallArtifactBytes int64 = 256 * 1024
 )
+
+// Limits are the limits of the artifact service.
+//
+// MaxArtifactBytes is the single maximum of an artifact for every
+// transport. MaxSmallArtifactBytes is the separate limit of the MCP profile:
+// the base64 content of a small artifact has to fit into the body limit of
+// the MCP transport.
+type Limits struct {
+	// MaxArtifactBytes bounds the content of a single artifact.
+	MaxArtifactBytes int64
+	// MaxSmallArtifactBytes bounds the content of a single MCP artifact.
+	MaxSmallArtifactBytes int64
+}
+
+// DefaultLimits returns the default artifact limits.
+func DefaultLimits() Limits {
+	return Limits{
+		MaxArtifactBytes:      MaxRequestBytes,
+		MaxSmallArtifactBytes: MaxSmallArtifactBytes,
+	}
+}
+
+// Normalize replaces the unset values with the defaults and keeps the small
+// artifact limit within the artifact limit.
+func (l Limits) Normalize() Limits {
+	def := DefaultLimits()
+	if l.MaxArtifactBytes <= 0 {
+		l.MaxArtifactBytes = def.MaxArtifactBytes
+	}
+	if l.MaxSmallArtifactBytes <= 0 {
+		l.MaxSmallArtifactBytes = def.MaxSmallArtifactBytes
+	}
+	if l.MaxSmallArtifactBytes > l.MaxArtifactBytes {
+		l.MaxSmallArtifactBytes = l.MaxArtifactBytes
+	}
+	return l
+}
+
+// Option configures the artifact service.
+type Option func(*Service)
+
+// WithLimits sets the limits of the artifact service.
+func WithLimits(limits Limits) Option {
+	return func(service *Service) {
+		service.limits = limits.Normalize()
+	}
+}
 
 // Storage is the content storage of the artifacts.
 type Storage interface {
@@ -151,18 +197,24 @@ type Service struct {
 	events    *eventstore.Repository
 	idem      *postgres.Store
 	storage   Storage
+	limits    Limits
 }
 
 // NewService creates an artifact service.
-func NewService(pool *pgxpool.Pool, storage Storage) *Service {
-	return &Service{
+func NewService(pool *pgxpool.Pool, storage Storage, options ...Option) *Service {
+	service := &Service{
 		pool:      pool,
 		artifacts: artifactstore.NewRepository(pool),
 		runs:      runstore.NewRepository(pool),
 		events:    eventstore.NewRepository(pool),
 		idem:      postgres.NewStore(pool),
 		storage:   storage,
+		limits:    DefaultLimits(),
 	}
+	for _, option := range options {
+		option(service)
+	}
+	return service
 }
 
 // CreateRequest describes a new artifact.
@@ -198,9 +250,9 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 			"the artifact name must not be empty")
 	}
 
-	limit := MaxRequestBytes
+	limit := s.limits.MaxArtifactBytes
 	if req.Small {
-		limit = MaxSmallArtifactBytes
+		limit = s.limits.MaxSmallArtifactBytes
 	}
 
 	run, err := s.runs.Get(ctx, req.RunID)

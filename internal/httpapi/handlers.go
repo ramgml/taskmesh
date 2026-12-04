@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -42,14 +43,13 @@ type Limits struct {
 	// RateBurst is the largest number of requests of an identity that are
 	// accepted at once.
 	RateBurst int
-	// MaxArtifactBytes bounds the body of an artifact upload.
+	// MaxArtifactBytes bounds the content of an artifact upload.
 	MaxArtifactBytes int64
+	// MaxArtifactRequestBytes bounds the whole multipart body of an
+	// artifact upload. It is larger than MaxArtifactBytes, because the
+	// body carries the multipart framing as well.
+	MaxArtifactRequestBytes int64
 }
-
-// maxArtifactUploadBytes bounds the size of the file part of an upload. The
-// limit of the artifacts service is checked as well, this one only keeps a
-// single request in memory.
-const maxArtifactUploadBytes = 64 << 20
 
 // Dependencies are the services of the HTTP transport.
 type Dependencies struct {
@@ -142,9 +142,37 @@ func New(deps Dependencies) http.Handler {
 		chain = app.TimeoutMiddleware(deps.Limits.Timeout)(chain)
 	}
 	if deps.Limits.MaxRequestBytes > 0 {
-		chain = app.BodyLimitMiddleware(deps.Limits.MaxRequestBytes)(chain)
+		chain = limitRequestBody(deps.Limits.MaxRequestBytes)(chain)
 	}
 	return chain
+}
+
+// limitRequestBody bounds the body of a request.
+//
+// An artifact upload is exempt: its multipart body carries the content and
+// the framing, so it is bounded by the artifact transport limit of the
+// upload handler instead of the general JSON limit.
+func limitRequestBody(limit int64) func(http.Handler) http.Handler {
+	limited := app.BodyLimitMiddleware(limit)
+	return func(next http.Handler) http.Handler {
+		bounded := limited(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isArtifactUpload(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			bounded.ServeHTTP(w, r)
+		})
+	}
+}
+
+// isArtifactUpload reports whether the request is a REST artifact upload.
+func isArtifactUpload(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	return strings.HasPrefix(r.URL.Path, "/v1/runs/") &&
+		strings.HasSuffix(r.URL.Path, "/artifacts")
 }
 
 // handler holds the services of the API.
@@ -1132,10 +1160,10 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 		return
 	}
 
-	// The upload body is bounded by the artifact limit of the
-	// configuration: a bigger upload is rejected before it is read.
-	if h.deps.Limits.MaxArtifactBytes > 0 && r.Body != nil {
-		r.Body = http.MaxBytesReader(w, r.Body, h.deps.Limits.MaxArtifactBytes)
+	// The upload body is bounded by the transport limit of an artifact
+	// upload: a bigger body is rejected before it is read.
+	if h.deps.Limits.MaxArtifactRequestBytes > 0 && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, h.deps.Limits.MaxArtifactRequestBytes)
 	}
 
 	contentType := r.Header.Get("Content-Type")
@@ -1152,6 +1180,11 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 		return
 	}
 
+	limit := h.deps.Limits.MaxArtifactBytes
+	if limit <= 0 {
+		limit = artifacts.DefaultLimits().MaxArtifactBytes
+	}
+
 	var (
 		content    []byte
 		fileName   string
@@ -1165,6 +1198,13 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 			break
 		}
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeError(w, errorf(domain.CodeInvalidRequest,
+					"the artifact upload exceeds the limit of %d bytes",
+					h.deps.Limits.MaxArtifactRequestBytes))
+				return
+			}
 			writeError(w, errorf(domain.CodeInvalidRequest, "the multipart body is invalid"))
 			return
 		}
@@ -1172,13 +1212,21 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 		case "file":
 			// The content is read here: a part of a multipart body cannot
 			// be read after the reader moved to the next part.
-			read, err := io.ReadAll(io.LimitReader(part, maxArtifactUploadBytes+1))
+			read, err := io.ReadAll(io.LimitReader(part, limit+1))
 			if err != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(err, &maxErr) {
+					writeError(w, errorf(domain.CodeInvalidRequest,
+						"the artifact upload exceeds the limit of %d bytes",
+						h.deps.Limits.MaxArtifactRequestBytes))
+					return
+				}
 				writeError(w, errorf(domain.CodeInvalidRequest, "the file part is invalid"))
 				return
 			}
-			if int64(len(read)) > maxArtifactUploadBytes {
-				writeError(w, errorf(domain.CodeInvalidRequest, "the file part is too large"))
+			if int64(len(read)) > limit {
+				writeError(w, errorf(domain.CodeInvalidRequest,
+					"the artifact exceeds the limit of %d bytes", limit))
 				return
 			}
 			content = read
