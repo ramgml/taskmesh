@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/taskmesh/taskmesh/internal/artifacts"
 )
 
 // uploaded is an artifact that the runner sent to the server.
@@ -81,5 +83,93 @@ func TestUploadReportsStoresTheFilesThatAreNotInTheCommit(t *testing.T) {
 	joined := strings.Join(names, ",")
 	if !strings.Contains(joined, "report.md") || !strings.Contains(joined, "agent.log") {
 		t.Fatalf("the report and the log have to be uploaded: %v", names)
+	}
+}
+
+// TestArtifactRequestKeyIsStableAndDistinct checks the idempotency key of an
+// upload: a retry of the same logical upload rebuilds the same key, while
+// every other upload of the run gets its own key.
+func TestArtifactRequestKeyIsStableAndDistinct(t *testing.T) {
+	content := []byte("the report\n")
+	base := artifactRequestKey("run-1", "report.md", "text/markdown", content)
+
+	if again := artifactRequestKey("run-1", "report.md", "text/markdown", content); again != base {
+		t.Fatalf("the retry of the same upload has to reuse the key: %q != %q", again, base)
+	}
+	if !strings.HasPrefix(base, "runner-artifact:") {
+		t.Fatalf("the key is not a runner artifact key: %q", base)
+	}
+	if len(base) > artifacts.MaxRequestKeyBytes {
+		t.Fatalf("the key exceeds the limit of %d bytes: %d", artifacts.MaxRequestKeyBytes, len(base))
+	}
+	if strings.ContainsAny(base, " \t\r\n") {
+		t.Fatalf("the key must not hold whitespace: %q", base)
+	}
+
+	for name, key := range map[string]string{
+		"another run":        artifactRequestKey("run-2", "report.md", "text/markdown", content),
+		"another name":       artifactRequestKey("run-1", "agent.log", "text/markdown", content),
+		"another media type": artifactRequestKey("run-1", "report.md", "text/plain", content),
+		"another content":    artifactRequestKey("run-1", "report.md", "text/markdown", []byte("other\n")),
+	} {
+		if key == base {
+			t.Fatalf("the key of %s must differ: %q", name, key)
+		}
+		if len(key) > artifacts.MaxRequestKeyBytes {
+			t.Fatalf("the key of %s exceeds the limit of %d bytes: %d",
+				name, artifacts.MaxRequestKeyBytes, len(key))
+		}
+	}
+
+	// A long artifact name does not push the key over the limit: the key is
+	// a digest and not a listing of its inputs.
+	long := strings.Repeat("n", artifacts.MaxRequestKeyBytes)
+	if key := artifactRequestKey("run-1", long, "text/plain", []byte("x")); len(key) > artifacts.MaxRequestKeyBytes {
+		t.Fatalf("the key with a long name exceeds the limit of %d bytes: %d",
+			artifacts.MaxRequestKeyBytes, len(key))
+	}
+}
+
+// TestUploadArtifactSendsTheRequestKey checks that the upload carries the
+// request key the REST profile requires, and that a retry of the same upload
+// sends the same key: the server replays the stored artifact instead of
+// creating a second one.
+func TestUploadArtifactSendsTheRequestKey(t *testing.T) {
+	var keys []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keys = append(keys, r.Header.Get("X-Request-Key"))
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":"artifact-1","name":"report.md","size":3}`))
+	}))
+	defer server.Close()
+
+	client := &client{baseURL: server.URL, token: "test-token", http: server.Client()}
+	content := []byte("the report\n")
+	for _, name := range []string{"report.md", "report.md", "agent.log"} {
+		if _, err := client.uploadArtifact(t.Context(), "run-1", name, "text/plain", content, 7); err != nil {
+			t.Fatalf("the upload of %s failed: %v", name, err)
+		}
+	}
+
+	if len(keys) != 3 {
+		t.Fatalf("the server has to receive three uploads: %d", len(keys))
+	}
+	for i, key := range keys {
+		if key == "" {
+			t.Fatalf("the upload %d has no request key", i)
+		}
+		if len(key) > artifacts.MaxRequestKeyBytes {
+			t.Fatalf("the request key of the upload %d exceeds the limit of %d bytes: %d",
+				i, artifacts.MaxRequestKeyBytes, len(key))
+		}
+		if strings.Contains(key, "test-token") {
+			t.Fatalf("the request key of the upload %d leaks the token: %q", i, key)
+		}
+	}
+	if keys[0] != keys[1] {
+		t.Fatalf("the retry of the same upload has to send the same key: %q != %q", keys[1], keys[0])
+	}
+	if keys[0] == keys[2] {
+		t.Fatalf("another upload of the run has to send its own key: %q", keys[2])
 	}
 }

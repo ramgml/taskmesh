@@ -28,6 +28,27 @@ type artifactResult struct {
 	SHA256    string `json:"sha256"`
 }
 
+// artifactRequestKey returns the idempotency key of an artifact upload.
+//
+// The key is a digest of the run, the name, the media type and the content of
+// the upload. The server scopes the key by the run, so two uploads of one run
+// are told apart by the name (the archive, the bundle, the report and the
+// log), while an upload of another run never shares a key with them. A retry
+// of the same logical upload rebuilds the very same key, so the server
+// replays the stored artifact instead of creating a second one; an upload
+// with different content is a different logical upload and gets its own key,
+// which also matches the fingerprint (name, media type, size, sha256) the
+// server compares on a replay.
+//
+// The digest keeps the key at a fixed length well below
+// artifacts.MaxRequestKeyBytes even for a long artifact name, and it holds no
+// content and no secret.
+func artifactRequestKey(runID, name, mediaType string, content []byte) string {
+	const prefix = "runner-artifact:"
+	material := runID + "\x00" + name + "\x00" + mediaType + "\x00" + sha256Hex(content)
+	return prefix + sha256Hex([]byte(material))
+}
+
 // uploadArtifact sends the content of an artifact to the server.
 func (c *client) uploadArtifact(ctx context.Context, runID, name, mediaType string,
 	content []byte, fencingToken int64) (artifactResult, error) {
@@ -63,6 +84,10 @@ func (c *client) uploadArtifact(ctx context.Context, runID, name, mediaType stri
 	}
 	request.Header.Set("Authorization", "Bearer "+c.token)
 	request.Header.Set("Content-Type", writer.FormDataContentType())
+	// The request key is mandatory for a REST artifact upload: an upload
+	// without it is rejected, and a retry is recognized by it instead of
+	// creating a second artifact.
+	request.Header.Set("X-Request-Key", artifactRequestKey(runID, name, mediaType, content))
 
 	response, err := c.http.Do(request)
 	if err != nil {
