@@ -51,13 +51,18 @@ const (
 
 // MaxRequestKeyBytes bounds the request key of an artifact upload.
 //
-// The bound is the number of bytes of the key as it is stored in
+// The bound is the number of bytes of the normalized key as it is stored in
 // idempotency_records.request_key, so a key on the boundary is accepted and
-// one byte more is rejected. A transport may repeat the check early, before
-// the body is read; such a check must use this very value, so the transport
-// and the service never accept different keys (internal/httpapi keeps its own
-// constant of 200 bytes to reject before the body, and it must stay equal).
+// one byte more is rejected. It is the single source of the limit: the
+// transports use this constant as well, so an early transport check and the
+// service check never accept different keys.
 const MaxRequestKeyBytes = 200
+
+// normalizeRequestKey applies the one rule of the service: a request key is
+// stored and looked up without leading and trailing whitespace.
+func normalizeRequestKey(key domain.RequestKey) domain.RequestKey {
+	return domain.RequestKey(strings.TrimSpace(string(key)))
+}
 
 // Limits are the limits of the artifact service.
 //
@@ -301,20 +306,28 @@ func (r CreateRequest) endpoint() string {
 //
 // The content is staged outside of the artifact storage while it is hashed:
 // the fingerprint needs the checksum, but a replay must not publish a file.
+//
+// The request key is normalized (leading and trailing whitespace is removed)
+// before anything else, and this value is used by the reservation, the stored
+// response and the replay authorization alike.
 func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 	req CreateRequest) (domain.Artifact, error) {
 
 	if err := principal.RequireScope(domain.ScopeTasksExecute); err != nil {
 		return domain.Artifact{}, err
 	}
-	if strings.TrimSpace(string(req.RequestKey)) == "" {
+	// The key is normalized once and this very value is used by the
+	// fingerprint lookup, the reservation, the stored response and the
+	// replay authorization.
+	key := normalizeRequestKey(req.RequestKey)
+	if key == "" {
 		return domain.Artifact{}, domain.NewError(domain.CodeInvalidRequest,
 			"the request key is required for an artifact upload")
 	}
 	// The key is bounded in bytes: every transport stores the same value in
 	// idempotency_records.request_key, so the limit belongs to the service
 	// and not to a single transport.
-	if len(req.RequestKey) > MaxRequestKeyBytes {
+	if len(key) > MaxRequestKeyBytes {
 		return domain.Artifact{}, domain.NewError(domain.CodeInvalidRequest,
 			"the request key must not exceed %d bytes", MaxRequestKeyBytes).
 			WithDetail("limit", MaxRequestKeyBytes)
@@ -366,7 +379,7 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 	// stored record is resolved before the active/fencing/quota checks: the
 	// replay must work after the run became terminal or was taken over.
 	record, err := s.idem.Reserve(ctx, tx, principal.AgentID,
-		postgres.OpArtifactCreate, req.RequestKey, fingerprint,
+		postgres.OpArtifactCreate, key, fingerprint,
 		domain.FingerprintTarget{RunID: req.RunID})
 	if err != nil {
 		return domain.Artifact{}, err
@@ -382,7 +395,7 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 			// would contradict IDEM-003, which requires a concurrent retry
 			// to receive the stored response of the same mutation.
 			return domain.Artifact{}, domain.NewError(domain.CodeIdempotencyConflict,
-				"request key %q is already in progress", req.RequestKey)
+				"request key %q is already in progress", key)
 		}
 		// The replay reads the current row in the same transaction: a pool
 		// read here would need a second connection while the transaction of
@@ -468,7 +481,7 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 	}
 
 	if err := s.idem.Complete(ctx, tx, principal.AgentID, postgres.OpArtifactCreate,
-		req.RequestKey, 201, stored); err != nil {
+		key, 201, stored); err != nil {
 		_ = s.storage.Remove(ctx, path)
 		return domain.Artifact{}, err
 	}
@@ -525,16 +538,26 @@ type stagedContent struct {
 // stageContent copies the content into a temporary file and hashes it.
 //
 // The copy stops one byte past the limit: an oversized upload is rejected
-// without keeping the whole body.
+// without keeping the whole body. The reported detail "size" is therefore
+// exactly limit+1 — the smallest size that exceeds the limit, not the real
+// size of the upload. Reading the real size would mean reading the whole
+// body, which is what the limit protects against.
 //
-// The temporary file lives in TMPDIR and is written before the run is
-// authorized and before the request key is reserved. This order follows
-// SPEC §19 IDEM-002, which puts the replay ahead of the ownership, fencing
-// and state checks, and it is the documented compromise: any agent with the
-// tasks_execute scope can name a foreign or a missing run and make the server
-// write up to the artifact limit into TMPDIR. The file is removed on every
-// refusal: stageContent removes it on its own error paths and Create removes
-// it with a deferred call as soon as staging succeeded.
+// The temporary file lives in os.TempDir() (TMPDIR), not in the artifact
+// root, and it is written before the run is authorized and before the request
+// key is reserved. This order follows SPEC §19 IDEM-002, which puts the replay
+// ahead of the ownership, fencing and state checks, and it is the documented
+// compromise: any agent with the tasks_execute scope can name a foreign or a
+// missing run and make the server write up to the artifact limit into TMPDIR.
+// The file is removed on every refusal: stageContent removes it on its own
+// error paths and Create removes it with a deferred call as soon as staging
+// succeeded.
+//
+// The maintenance command only walks the artifact root, so a file left behind
+// by an abrupt process exit between the staging and the deferred removal has
+// no collector. Deployments must therefore keep TMPDIR on a disk with a size
+// quota instead of tmpfs, so the leftovers of a crash stay bounded and are
+// reclaimed by the node's own temporary-file policy.
 func stageContent(content io.Reader, limit int64) (*stagedContent, error) {
 	file, err := os.CreateTemp("", "taskmesh-artifact-*")
 	if err != nil {
@@ -865,9 +888,9 @@ func (s *Service) authorizeFinalizedReplay(ctx context.Context, tx pgx.Tx,
 	if artifact.ProjectID != principal.ProjectID {
 		return domain.ErrProjectForbidden
 	}
-	if key := strings.TrimSpace(string(requestKey)); key != "" {
+	if key := normalizeRequestKey(requestKey); key != "" {
 		owned, err := artifactCreatedWithKey(ctx, tx, principal.AgentID,
-			domain.RequestKey(key), artifact.ID)
+			key, artifact.ID)
 		if err != nil {
 			return err
 		}

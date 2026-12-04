@@ -1138,3 +1138,65 @@ func TestCreateBoundsTheRequestKeyLength(t *testing.T) {
 		t.Fatal("the boundary key must create an artifact")
 	}
 }
+
+// TestCreateNormalizesTheRequestKey checks the one rule of the service: a key
+// is stored without leading and trailing whitespace, so a replay with the
+// original key finds the record the upload stored.
+func TestCreateNormalizesTheRequestKey(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run := f.claimTask(t)
+
+	const raw = "  upload-1 \t"
+	artifact, err := f.service.Create(ctx, f.principal, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "log.txt", Content: bytes.NewReader([]byte("hello")),
+		RequestKey: domain.RequestKey(raw),
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// The retry of the upload with the untrimmed key replays the artifact.
+	replay, err := f.service.Create(ctx, f.principal, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "log.txt", Content: bytes.NewReader([]byte("hello")),
+		RequestKey: domain.RequestKey(raw),
+	})
+	if err != nil {
+		t.Fatalf("replayed Create: %v", err)
+	}
+	if replay.ID != artifact.ID {
+		t.Fatalf("replayed artifact = %s, want %s", replay.ID, artifact.ID)
+	}
+
+	// The finalization of the same upload uses the same normalization, so
+	// the idempotency record is found and the artifact is published.
+	finalized, err := f.service.Finalize(ctx, f.principal, artifacts.FinalizeRequest{
+		ArtifactID: artifact.ID, SHA256: artifact.SHA256,
+		RequestKey: domain.RequestKey(raw),
+	})
+	if err != nil {
+		t.Fatalf("Finalize with the original key: %v", err)
+	}
+	if finalized.State != domain.ArtifactStateFinalized {
+		t.Fatalf("state = %q, want finalized", finalized.State)
+	}
+
+	// The replay of the finalization proves that the stored record of the
+	// untrimmed key is found by the trimmed lookup of the service.
+	replayed, err := f.service.Finalize(ctx, f.principal, artifacts.FinalizeRequest{
+		ArtifactID: artifact.ID, SHA256: artifact.SHA256,
+		RequestKey: domain.RequestKey(raw),
+	})
+	if err != nil {
+		t.Fatalf("replayed Finalize with the original key: %v", err)
+	}
+	if replayed.ID != artifact.ID || replayed != finalized {
+		t.Fatalf("replayed artifact = %+v, want %+v", replayed, finalized)
+	}
+
+	if rows := f.artifactRows(t, run.ID); rows != 1 {
+		t.Fatalf("artifacts = %d, want 1", rows)
+	}
+}
