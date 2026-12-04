@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: format, vet, unit tests, race, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Check formatting
+        run: make fmt-check
+
+      - name: Vet
+        run: make vet
+
+      - name: Unit tests
+        run: make test
+
+      - name: Race tests
+        run: make race
+
+      - name: Build binaries
+        run: make build
+
+      - name: Smoke test binaries
+        run: make smoke
+
+  integration:
+    name: PostgreSQL integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Credentials of the throwaway CI database below, not a production secret.
+      TEST_DATABASE_URL: postgres://taskmesh_ci:taskmesh_ci@127.0.0.1:5432/taskmesh_ci?sslmode=disable
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: taskmesh_ci
+          POSTGRES_PASSWORD: taskmesh_ci
+          POSTGRES_DB: taskmesh_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U taskmesh_ci -d taskmesh_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      # The integration tests fail loudly when the database is unreachable;
+      # this step turns that into an explicit, readable failure instead of a
+      # wall of connection errors. TASKMESH_INTEGRATION is intentionally not
+      # set: skipping the suite is not allowed here.
+      - name: Verify PostgreSQL is reachable
+        run: |
+          set -euo pipefail
+          if ! command -v pg_isready >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          for attempt in $(seq 1 30); do
+            if pg_isready -h 127.0.0.1 -p 5432 -U taskmesh_ci -d taskmesh_ci; then
+              echo "PostgreSQL is ready"
+              exit 0
+            fi
+            echo "PostgreSQL is not ready yet (attempt ${attempt}/30)"
+            sleep 2
+          done
+          echo "PostgreSQL is not reachable at 127.0.0.1:5432" >&2
+          exit 1
+
+      - name: Integration tests
+        run: ./scripts/integration.sh
