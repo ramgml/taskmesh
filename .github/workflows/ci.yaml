@@ -4,6 +4,13 @@ on:
   push:
   pull_request:
 
+# A push and a pull_request of the same branch share one group, so opening or
+# updating a pull request does not run the checks twice. `github.head_ref` is
+# only set for pull_request events, hence the fallback to the pushed ref name.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -96,4 +103,4 @@ jobs:
           exit 1
 
       - name: Integration tests
-        run: ./scripts/integration.sh
+        run: make integration
