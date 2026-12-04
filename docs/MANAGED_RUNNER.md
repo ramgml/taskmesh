@@ -26,6 +26,48 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
   go build -trimpath -ldflags "-s -w" -o taskmesh-runner ./cmd/taskmesh-runner
 ```
 
+### Образ контейнера
+
+`make docker-runner` (то же самое, что
+`docker build --target runner -f deploy/Dockerfile .`) собирает образ
+`taskmesh-runner:local`: только раннер, без API и MCP-клиента. Он нужен на
+узле, где удобнее контейнер, чем нативная установка.
+
+Конфигурацию в образ не монтируют, поэтому все настройки передаются
+переменными окружения; токен читается только из `TASKMESH_RUNNER_TOKEN`.
+
+| Переменная | Смысл |
+|---|---|
+| `TASKMESH_RUNNER_TOKEN` | токен identity раннера (обязателен) |
+| `TASKMESH_SERVER_URL` | базовый URL API TaskMesh |
+| `TASKMESH_RUNNER_EXECUTOR` | команда-исполнитель задачи (обязательна) |
+| `TASKMESH_RUNNER_WORKSPACES` | каталог рабочих пространств, по умолчанию `/var/lib/taskmesh/workspaces` |
+| `TASKMESH_RUNNER_ISOLATION` | `none` для этого образа (см. ограничение ниже) |
+
+```bash
+docker run --rm \
+  -e TASKMESH_SERVER_URL=https://taskmesh.example.com \
+  -e TASKMESH_RUNNER_TOKEN="$(cat runner.token)" \
+  -e TASKMESH_RUNNER_EXECUTOR=/usr/local/bin/executor.sh \
+  -e TASKMESH_RUNNER_ISOLATION=none \
+  -v "$PWD/executor.sh:/usr/local/bin/executor.sh:ro" \
+  -v "$PWD/workspaces:/var/lib/taskmesh/workspaces" \
+  -v "$PWD/taskmesh-workspace:/taskmesh-workspace" \
+  taskmesh-runner:local
+```
+
+Каталоги `/var/lib/taskmesh/workspaces` и `/taskmesh-workspace` (точка
+монтирования песочницы, `sandbox_mount_root`) уже созданы в образе и
+принадлежат пользователю `taskmesh` (uid 10001). Если том создаёт Docker,
+он принадлежит `root`, поэтому каталоги на хосте лучше создать заранее с
+тем же uid: `install -d -o 10001 -g 10001 workspaces taskmesh-workspace`.
+
+Ограничение: `bubblewrap` в образ не входит. Изоляция по умолчанию
+(`isolation: bubblewrap`) требует user namespaces и дополнительных
+`--security-opt` внутри контейнера, поэтому образ рассчитан на
+`isolation: none` или на собственный executor. Полноценная песочница
+ставится нативно через `deploy/runner/install.sh`.
+
 ## Установка на узел
 
 Одна команда ставит бинарь, конфигурацию, токен и запускает раннер:
@@ -413,8 +455,9 @@ namespace-изоляцию (например, `proot` без user namespaces), `
 
 ```ini
 [Service]
-ExecStart=/opt/taskmesh-runner/taskmesh-runner --config /opt/taskmesh-runner/config.json
-Environment=TASKMESH_RUNNER_TOKEN_FILE=/opt/taskmesh-runner/token
+# systemd не раскрывает $(cat ...) в Environment=, поэтому токен читается
+# обёрткой: TASKMESH_RUNNER_TOKEN_FILE не поддерживается.
+ExecStart=/bin/sh -c 'TASKMESH_RUNNER_TOKEN="$(cat /opt/taskmesh-runner/token)" exec /opt/taskmesh-runner/taskmesh-runner --config /opt/taskmesh-runner/config.json'
 Restart=always
 ```
 

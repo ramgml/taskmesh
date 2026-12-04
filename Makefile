@@ -6,7 +6,7 @@
 #   make race        unit tests with the race detector
 #   make integration PostgreSQL integration tests (requires TEST_DATABASE_URL)
 #   make build       build all binaries into bin/
-#   make smoke       build + run each binary with -version
+#   make smoke       build + print the version of each binary
 #   make check       fmt check, vet, unit tests, race tests
 #   make integration-all  full integration suite (see scripts/integration.sh)
 #   make docker           build the API image

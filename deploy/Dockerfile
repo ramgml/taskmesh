@@ -18,12 +18,22 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
 
 # The managed runner image: a separate target, so the API image stays small.
 # Build it with: docker build --target runner -f deploy/Dockerfile .
+#
+# bubblewrap is deliberately not installed. The default isolation of the
+# runner needs user namespaces and additional --security-opt privileges inside
+# a container, so the image is meant for isolation "none" or a custom
+# executor. A real sandbox needs a native install (deploy/runner/install.sh).
 FROM debian:stable-slim AS runner
 
+# The workspaces and the mount root of the sandbox are created before the
+# user switch: the runner runs as taskmesh and can not mkdir in / on its own.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates git && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates git openssh-client && \
     rm -rf /var/lib/apt/lists/* && \
-    useradd --system --create-home --uid 10001 taskmesh
+    useradd --system --create-home --uid 10001 taskmesh && \
+    mkdir -p /var/lib/taskmesh/workspaces /taskmesh-workspace && \
+    chown -R taskmesh:taskmesh /var/lib/taskmesh /taskmesh-workspace
 
 COPY --from=build /out/taskmesh-runner /usr/local/bin/taskmesh-runner
 
