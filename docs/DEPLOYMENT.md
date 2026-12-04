@@ -146,6 +146,11 @@ taskmesh-admin create-task --dsn "$DSN" --project alpha \
 Credentials Git живут на узле исполнителя, в TaskMesh их нет (GIT-005);
 подробности — в `docs/MANAGED_RUNNER.md`, раздел «Git-обмен с задачей».
 
+Задачам с кодом, результат которых принимает reviewer, ставится
+`--review-policy required`: успешный Run переводит задачу в `review`, а в
+`done` её переводит отдельное review action (SPEC §18). По умолчанию
+действует `--review-policy none` — поведение остаётся прежним.
+
 ## 7. Проверка
 
 ```bash
