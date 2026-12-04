@@ -864,3 +864,118 @@ func TestArtifactFingerprintSeparatesTheMCPTransportFromTheRESTTransport(t *test
 		}
 	})
 }
+
+// createStagedOverMCP uploads the artifact through the service with the MCP
+// transport identity and stops before the finalization, so the artifact stays
+// staged.
+func (f *fixture) createStagedOverMCP(t *testing.T, runID domain.RunID,
+	key, name string, content []byte) domain.Artifact {
+
+	t.Helper()
+	principal, err := f.deps.Auth.Authenticate(context.Background(), "Bearer "+f.token)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	artifact, err := f.deps.Artifacts.Create(context.Background(), principal, artifacts.CreateRequest{
+		RunID:      runID,
+		Name:       name,
+		MediaType:  "text/plain",
+		Content:    bytes.NewReader(content),
+		RequestKey: domain.RequestKey(key),
+		Small:      true,
+		Transport:  artifacts.TransportMCP,
+		Tool:       artifacts.MCPTool,
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if artifact.State != domain.ArtifactStateStaged {
+		t.Fatalf("state = %q, want staged", artifact.State)
+	}
+	return artifact
+}
+
+// A staged artifact of an active run is published by the retry: the one-shot
+// operation completes instead of creating a second artifact
+// (SPEC IDEM-001, ART-002).
+func TestArtifactPutFinalizesAStagedReplay(t *testing.T) {
+	f := newFixture(t)
+	task, run := f.claimedRun(t, "staged artifact replay", "claim-1")
+	content := []byte("the report")
+
+	staged := f.createStagedOverMCP(t, run.ID, "artifact-1", "report.txt", content)
+
+	var artifact domain.Artifact
+	if err := json.Unmarshal([]byte(f.callOK(t, "artifact_put",
+		artifactPutArgs(run.ID, "artifact-1", "report.txt", content))), &artifact); err != nil {
+		t.Fatalf("decode artifact: %v", err)
+	}
+	if artifact.ID != staged.ID {
+		t.Fatalf("artifact = %s, want the stored %s", artifact.ID, staged.ID)
+	}
+	if artifact.State != domain.ArtifactStateFinalized {
+		t.Fatalf("state = %q, want finalized", artifact.State)
+	}
+	if count := f.countArtifacts(t, run.ID); count != 1 {
+		t.Fatalf("artifacts = %d, want 1", count)
+	}
+	if count := f.countArtifactEvents(t, task.ID); count != 2 {
+		t.Fatalf("artifact events = %d, want 2", count)
+	}
+	if count := f.countStoredFiles(t); count != 1 {
+		t.Fatalf("stored files = %d, want 1", count)
+	}
+}
+
+// A staged artifact whose run is no longer active cannot be published: the
+// retry fails with invalid_state like the REST transport instead of reporting
+// the staged metadata as a success (SPEC IDEM-001, ART-002).
+func TestArtifactPutFailsAStagedReplayAfterTheRunCompleted(t *testing.T) {
+	f := newFixture(t)
+	task, run := f.claimedRun(t, "staged artifact after completion", "claim-1")
+	content := []byte("the report")
+
+	staged := f.createStagedOverMCP(t, run.ID, "artifact-1", "report.txt", content)
+
+	f.callOK(t, "task_complete", map[string]any{
+		"run_id":        string(run.ID),
+		"fencing_token": run.FencingToken,
+		"result":        map[string]any{"outcome": "success"},
+	})
+
+	result := f.call(t, "artifact_put", artifactPutArgs(run.ID, "artifact-1", "report.txt", content))
+	if !result.IsError {
+		t.Fatalf("the staged artifact must not be reported as a success: %s", textOf(result))
+	}
+	var failure struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(textOf(result)), &failure); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if failure.Code != string(domain.CodeInvalidState) {
+		t.Fatalf("code = %q, want invalid_state", failure.Code)
+	}
+	if !strings.Contains(failure.Message, "cannot finalize") {
+		t.Fatalf("message = %q, want a finalization error", failure.Message)
+	}
+
+	var state string
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT state FROM artifacts WHERE id = $1`, staged.ID).Scan(&state); err != nil {
+		t.Fatalf("read artifact state: %v", err)
+	}
+	if state != string(domain.ArtifactStateStaged) {
+		t.Fatalf("state = %q, want staged", state)
+	}
+	if count := f.countArtifacts(t, run.ID); count != 1 {
+		t.Fatalf("artifacts = %d, want 1", count)
+	}
+	if count := f.countArtifactEvents(t, task.ID); count != 1 {
+		t.Fatalf("artifact events = %d, want 1 (staged only)", count)
+	}
+	if count := f.countStoredFiles(t); count != 1 {
+		t.Fatalf("stored files = %d, want 1", count)
+	}
+}
