@@ -37,8 +37,9 @@ import (
 )
 
 const (
-	// DefaultBatchSize bounds the work of a single invocation.
-	DefaultBatchSize = 100
+	// DefaultBatchSize bounds the work of a single invocation and matches
+	// the CLI default of the --limit flag.
+	DefaultBatchSize = 50
 	// MaxBatchSize is the upper bound accepted from the operator.
 	MaxBatchSize = 1000
 	// uploadPrefix is the prefix of the temporary files of the storage.
