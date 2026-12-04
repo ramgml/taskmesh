@@ -610,18 +610,10 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 					RequestKey: domain.RequestKey(key),
 				})
 				if err != nil {
-					// The artifact was created by this call, so an already
-					// finalized artifact is returned by Finalize itself.
-					// invalid_state here means the run left the active state
-					// between the creation and the finalization: the stored
-					// metadata is returned instead of the race error.
-					if domain.CodeOf(err) == domain.CodeInvalidState {
-						existing, metaErr := deps.Artifacts.Metadata(ctx, principal, artifact.ID)
-						if metaErr != nil {
-							return nil, metaErr
-						}
-						return existing, nil
-					}
+					// A replay resolves the stored artifact before the
+					// ownership checks. A failure to publish it is returned
+					// as is, exactly like the REST transport: the tool never
+					// reports a staged artifact as a success.
 					return nil, err
 				}
 				return finalized, nil
