@@ -404,14 +404,14 @@ func createTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 	return nil
 }
 
-// parseReviewPolicy validates the --review-policy flag. An empty value keeps
-// the default: a successful run does not require a review.
+// parseReviewPolicy validates the --review-policy flag. An empty value leaves
+// the field unset, so the service applies its default and an old request keeps
+// the same idempotency fingerprint.
 func parseReviewPolicy(value string) (domain.ReviewPolicy, error) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return domain.ReviewPolicyNone, nil
+	if value == "" {
+		return "", nil
 	}
-	policy := domain.ReviewPolicy(trimmed)
+	policy := domain.ReviewPolicy(value)
 	if !policy.Valid() {
 		return "", fmt.Errorf("unknown review policy %q: the allowed values are none and required", value)
 	}

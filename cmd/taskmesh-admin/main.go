@@ -125,7 +125,7 @@ func run(args []string, out io.Writer) error {
 	instructions := flags.String("instructions", "", "the brief of the task")
 	criteria := flags.String("accept", "", "comma separated acceptance criteria")
 	policy := flags.String("policy", "any", "the execution policy of the task")
-	reviewPolicy := flags.String("review-policy", "none", "the review policy of the task")
+	reviewPolicy := flags.String("review-policy", "", "the review policy of the task")
 	dependsOn := flags.String("depends-on", "", "comma separated identifiers of the dependencies")
 	gitProfile := flags.String("git-profile", "", "the Git remote profile of the task")
 	baseCommit := flags.String("base-commit", "", "the base commit of the task")

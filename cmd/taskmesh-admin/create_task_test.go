@@ -103,6 +103,23 @@ func TestCreateTaskSetsReviewPolicy(t *testing.T) {
 	}
 }
 
+// countTasks returns the number of tasks in the isolated schema.
+func countTasks(t *testing.T, dsn string) int {
+	t.Helper()
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer pool.Close()
+
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM tasks`).Scan(&count); err != nil {
+		t.Fatalf("count tasks: %v", err)
+	}
+	return count
+}
+
 func TestCreateTaskRejectsUnknownReviewPolicy(t *testing.T) {
 	h := newHarness(t)
 	dsn := dsnFor(t, h)
@@ -115,16 +132,13 @@ func TestCreateTaskRejectsUnknownReviewPolicy(t *testing.T) {
 	if err == nil {
 		t.Fatal("an unknown review policy must be rejected")
 	}
-	if !strings.Contains(err.Error(), "unknown review policy") {
-		t.Fatalf("the error must name the review policy: %v", err)
+	// The CLI must reject the value itself, before the service sees the
+	// request. The service error alone does not prove that.
+	if !strings.Contains(err.Error(), "the allowed values are none and required") {
+		t.Fatalf("the error must come from the CLI check: %v", err)
 	}
 
-	out.Reset()
-	if err := run([]string{"tasks", "--dsn", dsn,
-		"--project", "alpha", "--json"}, &out); err != nil {
-		t.Fatalf("tasks: %v", err)
-	}
-	if got := strings.TrimSpace(out.String()); got != "[]" {
-		t.Fatalf("no task must be created, got:\n%s", got)
+	if got := countTasks(t, dsn); got != 0 {
+		t.Fatalf("no task must be created, got %d", got)
 	}
 }
