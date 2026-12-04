@@ -188,3 +188,66 @@ export TASKMESH_RESTORE_CONFIRM=yes
 Артефакты копируются отдельно: каталог `TASKMESH_ARTIFACTS_ROOT_DIR` и
 содержимое базы должны попадать в один снимок, иначе контрольные суммы
 разъедутся.
+
+## 9. Обслуживание staged-артефактов
+
+Staged-артефакты, которые так и не были финализированы, занимают место в томе.
+Их убирает внешняя команда обслуживания — фоновых задач в самом API нет:
+
+```bash
+sudo -u taskmesh taskmesh-admin maintenance staged --dsn "$DSN"
+sudo -u taskmesh taskmesh-admin maintenance staged --dsn "$DSN" --dry-run
+```
+
+| Флаг | Значение |
+|---|---|
+| `--dsn` | строка подключения, как у остальных команд |
+| `--ttl` | срок хранения staged-артефакта; по умолчанию `TASKMESH_ARTIFACTS_STAGED_TTL` (24 ч) |
+| `--limit` | размер батча за один запуск (по умолчанию 50, не больше 1000) |
+| `--dry-run` | только показать, что было бы удалено |
+
+Команда удаляет только истёкшие staged-артефакты прогонов, которые уже не
+`active`. Она **не** удаляет:
+
+- `idempotency_records` — replay после рестарта, takeover и rework на них
+  опираются;
+- `task_events` — это аудит и источник cursor-чтения;
+- финализированные артефакты;
+- артефакты активного прогона, даже если `lease_expires_at` истёк: живым
+  прогон делает только takeover, а не TTL;
+- артефакты задач в статусе `review` и артефакты, на которые ссылается
+  `run_git_results`.
+
+Вместе с записью удаляется content, но путь пересобирается из идентификаторов
+под artifact root: произвольный `storage_path`, symlink и файлы вне корня не
+удаляются. Отдельно подчищаются orphan-файлы (`.upload-*` и content без записи
+в БД), оставшиеся после падения между записью файла и коммитом метаданных;
+они удаляются только по строго распознанной схеме путей и после TTL.
+
+### Где запускать
+
+Нужен доступ и к той же базе, и к тому же тому артефактов, что у
+`taskmesh-server`: без тома очистится только метаданные, а content останется.
+`deploy/taskmesh-maintenance.service` и `deploy/taskmesh-maintenance.timer`
+запускают команду каждые 6 часов:
+
+```bash
+sudo install -D -m 0644 deploy/taskmesh-maintenance.service \
+  /etc/systemd/system/taskmesh-maintenance.service
+sudo install -D -m 0644 deploy/taskmesh-maintenance.timer \
+  /etc/systemd/system/taskmesh-maintenance.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now taskmesh-maintenance.timer
+```
+
+### Границы
+
+Очистка не является условием корректности API: её можно остановить
+(`systemctl disable --now taskmesh-maintenance.timer`) без влияния на claim,
+takeover и завершение прогонов. Худшее последствие остановки — накопление
+просроченных staged-файлов.
+
+Не запускайте очистку одновременно с `scripts/backup.sh`: бэкап делает
+последовательный дамп БД и `tar` тома, это не атомарный снимок. Удаление между
+дампом и архивированием даст пару «БД без content» в резервной копии.
+

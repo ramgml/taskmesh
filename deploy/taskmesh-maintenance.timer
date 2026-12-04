@@ -1,0 +1,16 @@
+# Periodic run of the staged artifact maintenance.
+#
+# The TTL itself comes from TASKMESH_ARTIFACTS_STAGED_TTL (24h by default):
+# the timer only decides how often the cleanup looks for expired artifacts.
+# The randomized delay avoids a fixed footprint on the database.
+[Unit]
+Description=Run the TaskMesh staged artifact maintenance periodically
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
