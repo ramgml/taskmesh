@@ -633,6 +633,8 @@ Review доступен через REST и MCP identity со scope `review`. Rev
 
 Create, update, claim, complete, fail, block, release, cancel, resolve, requeue, review и artifact creation MUST принимать request key. Ключ уникален в scope `agent identity + operation + key`; сервер сохраняет canonical request fingerprint и полный response.
 
+Для artifact creation request key обязателен во всех транспортах: REST upload `POST /v1/runs/{id}/artifacts` без заголовка `X-Request-Key` отклоняется с `invalid_request` и не создаёт artifact; MCP `artifact_put` без `request_key` отклоняется так же. Полным response artifact creation считается finalized-ответ публичной one-shot операции: сохранённый ответ содержит artifact в состоянии `finalized`, а не промежуточный staged-ответ. Повтор той же операции с тем же ключом возвращает этот finalized-ответ, не выполняя upload и finalize заново.
+
 Fingerprint включает transport-independent operation, все target resource IDs (`task_id`, `run_id`, `artifact_id`), HTTP method/normalized route для REST либо tool name для MCP и canonical payload. Одинаковые key/body для другого Task/Run/Artifact имеют другой fingerprint и возвращают `idempotency_conflict`, а не сохранённый ответ чужого ресурса.
 
 ### IDEM-002. Порядок replay
@@ -911,7 +913,7 @@ Rate limit общий для REST и MCP в пределах одного про
 
 ### ART-001. Создание
 
-REST принимает one-shot multipart upload с metadata, binary content и request key. MCP `artifact_put` принимает base64 content в пределах отдельного small-artifact limit. Chunked/resumable upload не входит в MVP.
+REST принимает one-shot multipart upload с metadata, binary content и обязательным request key в заголовке `X-Request-Key`; upload без ключа отклоняется с `invalid_request` и не создаёт artifact. Единственный сохранённый response этой операции — finalized-артефакт (SPEC IDEM-001): повтор с тем же ключом и тем же содержимым возвращает тот же artifact, а не создаёт второй. MCP `artifact_put` принимает base64 content в пределах отдельного small-artifact limit. Chunked/resumable upload не входит в MVP.
 
 ### ART-002. Integrity
 

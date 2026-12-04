@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -34,6 +35,9 @@ type fixture struct {
 	tasks     *tasks.Service
 	claims    *claim.Service
 	principal *auth.Principal
+	// sequence numbers the staged uploads of the fixture: every call of
+	// stage is a separate logical upload and needs its own request key.
+	sequence int
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -104,6 +108,7 @@ func (f *fixture) newRun() domain.Run {
 // stage stores an artifact of an active run.
 func (f *fixture) stage(run domain.Run, name string) domain.Artifact {
 	f.t.Helper()
+	f.sequence++
 	artifact, err := f.artifacts.Create(context.Background(), f.principal,
 		artifacts.CreateRequest{
 			RunID:        run.ID,
@@ -111,6 +116,7 @@ func (f *fixture) stage(run domain.Run, name string) domain.Artifact {
 			Name:         name,
 			MediaType:    "text/plain",
 			Content:      bytes.NewReader([]byte("content of " + name)),
+			RequestKey:   domain.RequestKey(fmt.Sprintf("stage-%d", f.sequence)),
 		})
 	if err != nil {
 		f.t.Fatalf("Create artifact %s: %v", name, err)
