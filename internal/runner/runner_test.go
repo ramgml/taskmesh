@@ -41,7 +41,11 @@ func gitCommit(t *testing.T, directory, name, content, message string) {
 	}
 	for _, arguments := range [][]string{
 		{"git", "add", "-A"},
-		{"git", "commit", "-q", "-m", message},
+		// The identity is passed explicitly: a clone does not copy the
+		// local configuration of the source repository, and the global
+		// identity of the machine is not a part of the test environment.
+		{"git", "-c", "user.name=test", "-c", "user.email=test@taskmesh",
+			"-c", "commit.gpgsign=false", "commit", "-q", "-m", message},
 	} {
 		command := exec.Command(arguments[0], arguments[1:]...)
 		command.Dir = directory

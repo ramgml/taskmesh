@@ -191,8 +191,14 @@ func TestClaimReplayReturnsTheSameRun(t *testing.T) {
 	if first.Run.FencingToken != second.Run.FencingToken {
 		t.Fatalf("replay fencing token = %d", second.Run.FencingToken)
 	}
-	if first.Run.LeaseExpiresAt != second.Run.LeaseExpiresAt {
-		t.Fatalf("replay lease = %v", second.Run.LeaseExpiresAt)
+	// LeaseExpiresAt is an instant, not a location. The first response is
+	// built from the value scanned by pgx (time.Local), while the replay is
+	// decoded from the stored JSON response, whose location depends on the
+	// process time zone. Comparing time.Time values with == would therefore
+	// compare locations as well and fail when TZ=UTC.
+	if !first.Run.LeaseExpiresAt.Equal(second.Run.LeaseExpiresAt) {
+		t.Fatalf("replay lease = %v, want %v",
+			second.Run.LeaseExpiresAt, first.Run.LeaseExpiresAt)
 	}
 }
 
