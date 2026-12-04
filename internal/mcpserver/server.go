@@ -597,6 +597,10 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 				finalized, err := deps.Artifacts.Finalize(ctx, principal, artifacts.FinalizeRequest{
 					ArtifactID: artifact.ID,
 					SHA256:     textArg(args, "sha256"),
+					// The whole tool call is the one-shot operation: the
+					// request key also covers the finalization, so a replay
+					// returns the finalized artifact.
+					RequestKey: domain.RequestKey(key),
 				})
 				if err != nil {
 					// A replay of the same request key finds the

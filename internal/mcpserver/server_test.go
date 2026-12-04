@@ -4,14 +4,20 @@ package mcpserver_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/taskmesh/taskmesh/internal/artifacts"
@@ -31,6 +37,11 @@ type fixture struct {
 	session *mcp.ClientSession
 	token   string
 	deps    mcpserver.Dependencies
+	// pool reads the persisted state directly: a replay must not leave a
+	// second row, event or file behind.
+	pool *pgxpool.Pool
+	// storage is the root of the local artifact storage.
+	storage string
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -63,7 +74,8 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatalf("CreateAgent: %v", err)
 	}
 
-	storage, err := artifacts.NewLocalStorage(t.TempDir())
+	storageRoot := t.TempDir()
+	storage, err := artifacts.NewLocalStorage(storageRoot)
 	if err != nil {
 		t.Fatalf("NewLocalStorage: %v", err)
 	}
@@ -94,7 +106,13 @@ func newFixture(t *testing.T) *fixture {
 	}
 	t.Cleanup(func() { _ = session.Close() })
 
-	return &fixture{session: session, token: raw, deps: deps}
+	return &fixture{
+		session: session,
+		token:   raw,
+		deps:    deps,
+		pool:    h.Pool,
+		storage: storageRoot,
+	}
 }
 
 // authTransport adds the bearer token to every request.
@@ -125,6 +143,7 @@ func TestToolsAreListed(t *testing.T) {
 		"task_list", "task_get", "task_create", "task_claim",
 		"task_heartbeat", "task_progress", "task_complete", "task_fail",
 		"task_block", "task_release", "run_git_handoff_get",
+		"artifact_put", "artifact_get", "event_list",
 	} {
 		if !names[expected] {
 			t.Fatalf("the tool %q must be listed", expected)
@@ -469,5 +488,302 @@ func TestHandlerRejectsAForeignHostByDefault(t *testing.T) {
 
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403", response.Code)
+	}
+}
+
+// call invokes a tool over the session and fails when the transport fails.
+func (f *fixture) call(t *testing.T, name string, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	result, err := f.session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      name,
+		Arguments: args,
+	})
+	if err != nil {
+		t.Fatalf("CallTool %s: %v", name, err)
+	}
+	return result
+}
+
+// callOK invokes a tool and fails when the tool reports an error.
+func (f *fixture) callOK(t *testing.T, name string, args map[string]any) string {
+	t.Helper()
+	result := f.call(t, name, args)
+	if result.IsError {
+		t.Fatalf("%s failed: %s", name, textOf(result))
+	}
+	return textOf(result)
+}
+
+// errorCode returns the stable error code of a failed tool call.
+func (f *fixture) errorCode(t *testing.T, result *mcp.CallToolResult) string {
+	t.Helper()
+	if !result.IsError {
+		t.Fatalf("the tool must fail: %s", textOf(result))
+	}
+	var failure struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(textOf(result)), &failure); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	return failure.Code
+}
+
+// claimedRun creates a task and claims it with the given agent.
+func (f *fixture) claimedRun(t *testing.T, title, claimKey string) (domain.Task, domain.Run) {
+	t.Helper()
+
+	var task domain.Task
+	if err := json.Unmarshal([]byte(f.callOK(t, "task_create", map[string]any{
+		"title": title,
+	})), &task); err != nil {
+		t.Fatalf("decode task: %v", err)
+	}
+
+	var claimed struct {
+		Run domain.Run `json:"run"`
+	}
+	if err := json.Unmarshal([]byte(f.callOK(t, "task_claim", map[string]any{
+		"task_id":     string(task.ID),
+		"request_key": claimKey,
+	})), &claimed); err != nil {
+		t.Fatalf("decode claim: %v", err)
+	}
+	if claimed.Run.ID == "" {
+		t.Fatalf("the task %s was not claimed", task.ID)
+	}
+	return task, claimed.Run
+}
+
+// artifactPutArgs builds a fresh argument map of the artifact_put tool.
+func artifactPutArgs(runID domain.RunID, key, name string, content []byte) map[string]any {
+	return map[string]any{
+		"run_id":      string(runID),
+		"name":        name,
+		"media_type":  "text/plain",
+		"content":     base64.StdEncoding.EncodeToString(content),
+		"sha256":      sha256Hex(content),
+		"request_key": key,
+	}
+}
+
+// sha256Hex renders the SHA-256 checksum of the content.
+func sha256Hex(content []byte) string {
+	sum := sha256.Sum256(content)
+	return hex.EncodeToString(sum[:])
+}
+
+// countArtifacts returns the number of artifact rows of a run.
+func (f *fixture) countArtifacts(t *testing.T, runID domain.RunID) int {
+	t.Helper()
+	var count int
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM artifacts WHERE run_id = $1`, runID).Scan(&count); err != nil {
+		t.Fatalf("count artifacts: %v", err)
+	}
+	return count
+}
+
+// countArtifactEvents returns the number of artifact events of a task.
+func (f *fixture) countArtifactEvents(t *testing.T, taskID domain.TaskID) int {
+	t.Helper()
+	var count int
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM task_events
+		 WHERE task_id = $1 AND type LIKE 'artifact.%'`, taskID).Scan(&count); err != nil {
+		t.Fatalf("count artifact events: %v", err)
+	}
+	return count
+}
+
+// countStoredFiles returns the number of stored content files.
+func (f *fixture) countStoredFiles(t *testing.T) int {
+	t.Helper()
+	count := 0
+	err := filepath.WalkDir(f.storage, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type().IsRegular() {
+			count++
+		}
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("walk storage: %v", err)
+	}
+	return count
+}
+
+// The request key stays mandatory: without it the artifact must not be
+// created, and the error stays invalid_request (SPEC IDEM-001, ART-001).
+func TestArtifactPutWithoutRequestKeyIsRejected(t *testing.T) {
+	f := newFixture(t)
+	task, run := f.claimedRun(t, "artifact without key", "claim-1")
+
+	cases := map[string]map[string]any{
+		"missing": artifactPutArgs(run.ID, "", "report.txt", []byte("the report")),
+		"blank":   artifactPutArgs(run.ID, "   ", "report.txt", []byte("the report")),
+	}
+	for name, args := range cases {
+		t.Run(name, func(t *testing.T) {
+			args := args
+			delete(args, "request_key")
+			if name == "blank" {
+				args["request_key"] = "   "
+			}
+
+			result := f.call(t, "artifact_put", args)
+			if code := f.errorCode(t, result); code != string(domain.CodeInvalidRequest) {
+				t.Fatalf("code = %q, want invalid_request", code)
+			}
+			if count := f.countArtifacts(t, run.ID); count != 0 {
+				t.Fatalf("artifacts = %d, want 0", count)
+			}
+			if count := f.countArtifactEvents(t, task.ID); count != 0 {
+				t.Fatalf("artifact events = %d, want 0", count)
+			}
+			if count := f.countStoredFiles(t); count != 0 {
+				t.Fatalf("stored files = %d, want 0", count)
+			}
+		})
+	}
+}
+
+// A replay with the same key and the same payload returns the same finalized
+// artifact and the same response; no second artifact, file or event appears
+// (SPEC IDEM-002, ACC-023).
+func TestArtifactPutReplaysTheSameResponse(t *testing.T) {
+	f := newFixture(t)
+	task, run := f.claimedRun(t, "artifact replay", "claim-1")
+	content := []byte("the report")
+
+	first := f.callOK(t, "artifact_put", artifactPutArgs(run.ID, "artifact-1", "report.txt", content))
+	var artifact domain.Artifact
+	if err := json.Unmarshal([]byte(first), &artifact); err != nil {
+		t.Fatalf("decode artifact: %v", err)
+	}
+	if artifact.State != domain.ArtifactStateFinalized {
+		t.Fatalf("state = %q, want finalized", artifact.State)
+	}
+	if artifact.SHA256 != sha256Hex(content) {
+		t.Fatalf("sha256 = %q, want %q", artifact.SHA256, sha256Hex(content))
+	}
+
+	replay := f.callOK(t, "artifact_put", artifactPutArgs(run.ID, "artifact-1", "report.txt", content))
+	if replay != first {
+		t.Fatalf("the replay returned another response:\nfirst:  %s\nreplay: %s", first, replay)
+	}
+
+	if count := f.countArtifacts(t, run.ID); count != 1 {
+		t.Fatalf("artifacts = %d, want 1", count)
+	}
+	if count := f.countArtifactEvents(t, task.ID); count != 2 {
+		t.Fatalf("artifact events = %d, want 2 (staged and finalized)", count)
+	}
+	if count := f.countStoredFiles(t); count != 1 {
+		t.Fatalf("stored files = %d, want 1", count)
+	}
+
+	var downloaded struct {
+		Artifact domain.Artifact `json:"artifact"`
+		Content  string          `json:"content"`
+	}
+	if err := json.Unmarshal([]byte(f.callOK(t, "artifact_get", map[string]any{
+		"artifact_id": string(artifact.ID),
+	})), &downloaded); err != nil {
+		t.Fatalf("decode artifact: %v", err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(downloaded.Content)
+	if err != nil {
+		t.Fatalf("decode content: %v", err)
+	}
+	if string(decoded) != string(content) {
+		t.Fatalf("content = %q, want %q", decoded, content)
+	}
+	if downloaded.Artifact.SHA256 != sha256Hex(content) {
+		t.Fatalf("sha256 = %q, want %q", downloaded.Artifact.SHA256, sha256Hex(content))
+	}
+}
+
+// The replay stays valid after the run left the active state: the stored
+// response is returned before the active/fencing checks (SPEC IDEM-002).
+func TestArtifactPutReplayAfterTheRunCompleted(t *testing.T) {
+	f := newFixture(t)
+	_, run := f.claimedRun(t, "artifact replay after completion", "claim-1")
+	content := []byte("the report")
+
+	first := f.callOK(t, "artifact_put", artifactPutArgs(run.ID, "artifact-1", "report.txt", content))
+
+	f.callOK(t, "task_complete", map[string]any{
+		"run_id":        string(run.ID),
+		"fencing_token": run.FencingToken,
+		"result":        map[string]any{"outcome": "success"},
+	})
+
+	result := f.call(t, "artifact_put", artifactPutArgs(run.ID, "artifact-1", "report.txt", content))
+	if result.IsError {
+		t.Fatalf("the replay must return the stored response after the run completed: %s", textOf(result))
+	}
+	if textOf(result) != first {
+		t.Fatalf("the replay returned another response:\nfirst:  %s\nreplay: %s", first, textOf(result))
+	}
+}
+
+// The same key with another payload is a conflict, not a replay.
+func TestArtifactPutRejectsAKeyReusedWithAnotherPayload(t *testing.T) {
+	f := newFixture(t)
+	task, run := f.claimedRun(t, "artifact conflict payload", "claim-1")
+	content := []byte("the report")
+
+	f.callOK(t, "artifact_put", artifactPutArgs(run.ID, "artifact-1", "report.txt", content))
+
+	for name, args := range map[string]map[string]any{
+		"other content": artifactPutArgs(run.ID, "artifact-1", "report.txt", []byte("another report")),
+		"other name":    artifactPutArgs(run.ID, "artifact-1", "other.txt", content),
+	} {
+		t.Run(name, func(t *testing.T) {
+			result := f.call(t, "artifact_put", args)
+			if code := f.errorCode(t, result); code != string(domain.CodeIdempotencyConflict) {
+				t.Fatalf("code = %q, want idempotency_conflict", code)
+			}
+		})
+	}
+
+	if count := f.countArtifacts(t, run.ID); count != 1 {
+		t.Fatalf("artifacts = %d, want 1", count)
+	}
+	if count := f.countArtifactEvents(t, task.ID); count != 2 {
+		t.Fatalf("artifact events = %d, want 2", count)
+	}
+	if count := f.countStoredFiles(t); count != 1 {
+		t.Fatalf("stored files = %d, want 1", count)
+	}
+}
+
+// The same key and payload against another run is a conflict, so the stored
+// response of the first run is never replayed for a foreign target
+// (SPEC IDEM-001).
+func TestArtifactPutRejectsAKeyReusedForAnotherRun(t *testing.T) {
+	f := newFixture(t)
+	_, firstRun := f.claimedRun(t, "artifact conflict target", "claim-1")
+	secondTask, secondRun := f.claimedRun(t, "another artifact conflict target", "claim-2")
+	content := []byte("the report")
+
+	f.callOK(t, "artifact_put", artifactPutArgs(firstRun.ID, "artifact-1", "report.txt", content))
+
+	result := f.call(t, "artifact_put", artifactPutArgs(secondRun.ID, "artifact-1", "report.txt", content))
+	if code := f.errorCode(t, result); code != string(domain.CodeIdempotencyConflict) {
+		t.Fatalf("code = %q, want idempotency_conflict", code)
+	}
+
+	if count := f.countArtifacts(t, secondRun.ID); count != 0 {
+		t.Fatalf("artifacts of the second run = %d, want 0", count)
+	}
+	if count := f.countArtifactEvents(t, secondTask.ID); count != 0 {
+		t.Fatalf("artifact events of the second task = %d, want 0", count)
+	}
+	if count := f.countStoredFiles(t); count != 1 {
+		t.Fatalf("stored files = %d, want 1", count)
 	}
 }
