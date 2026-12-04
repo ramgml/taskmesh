@@ -589,6 +589,11 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 					Content:      bytes.NewReader(content),
 					RequestKey:   domain.RequestKey(key),
 					Small:        true,
+					// The fingerprint of an MCP upload uses the tool name,
+					// not the REST route (SPEC IDEM-001), so the same key
+					// over another transport is a conflict.
+					Transport: artifacts.TransportMCP,
+					Tool:      artifacts.MCPTool,
 				})
 				if err != nil {
 					return nil, err
@@ -597,6 +602,10 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 				finalized, err := deps.Artifacts.Finalize(ctx, principal, artifacts.FinalizeRequest{
 					ArtifactID: artifact.ID,
 					SHA256:     textArg(args, "sha256"),
+					// The whole tool call is the one-shot operation: the
+					// request key also covers the finalization, so a replay
+					// returns the finalized artifact.
+					RequestKey: domain.RequestKey(key),
 				})
 				if err != nil {
 					// A replay of the same request key finds the
