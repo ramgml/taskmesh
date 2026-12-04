@@ -18,8 +18,6 @@ type Config struct {
 	HTTP HTTPConfig
 	// Database holds the PostgreSQL connection settings.
 	Database DatabaseConfig
-	// Auth holds the authentication settings.
-	Auth AuthConfig
 	// Artifacts holds the artifact storage settings.
 	Artifacts ArtifactConfig
 	// Limits holds the request, event and rate limits.
@@ -40,10 +38,6 @@ type HTTPConfig struct {
 	IdleTimeout time.Duration
 	// ShutdownTimeout bounds graceful shutdown.
 	ShutdownTimeout time.Duration
-	// CORSAllowedOrigins lists allowed browser origins. Empty disables CORS.
-	CORSAllowedOrigins []string
-	// TrustedProxies lists proxies whose forwarded headers are trusted.
-	TrustedProxies []string
 	// MCPDisableLocalhostProtection turns off the DNS rebinding protection
 	// of the MCP transport. The protection rejects a request whose Host is
 	// not a loopback address while the server listens on the loopback: it
@@ -67,18 +61,6 @@ type DatabaseConfig struct {
 	HealthCheckPeriod time.Duration
 	// MaxConnLifetime bounds the lifetime of a pooled connection.
 	MaxConnLifetime time.Duration
-}
-
-// AuthConfig configures authentication.
-type AuthConfig struct {
-	// TokenBytes is the entropy of a generated bearer token.
-	TokenBytes int
-	// TokenPrefix is prepended to generated tokens.
-	TokenPrefix string
-	// TokenTTL is the lifetime of an issued token. Zero means unlimited.
-	TokenTTL time.Duration
-	// BearerRealm is used in WWW-Authenticate challenges.
-	BearerRealm string
 }
 
 // ArtifactConfig configures artifact storage.
@@ -139,11 +121,6 @@ func Default() Config {
 			ConnectTimeout:    10 * time.Second,
 			HealthCheckPeriod: 30 * time.Second,
 			MaxConnLifetime:   time.Hour,
-		},
-		Auth: AuthConfig{
-			TokenBytes:  32,
-			TokenPrefix: "tm_",
-			BearerRealm: "taskmesh",
 		},
 		Artifacts: ArtifactConfig{
 			RootDir:          "/var/lib/taskmesh/artifacts",
@@ -246,21 +223,12 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 		}
 		*target = parsed
 	}
-	list := func(name string, target *[]string) {
-		value, ok := lookup("TASKMESH_" + name)
-		if !ok {
-			return
-		}
-		*target = splitList(value)
-	}
 
 	str("HTTP_ADDR", &cfg.HTTP.Addr)
 	dur("HTTP_READ_TIMEOUT", &cfg.HTTP.ReadTimeout)
 	dur("HTTP_WRITE_TIMEOUT", &cfg.HTTP.WriteTimeout)
 	dur("HTTP_IDLE_TIMEOUT", &cfg.HTTP.IdleTimeout)
 	dur("HTTP_SHUTDOWN_TIMEOUT", &cfg.HTTP.ShutdownTimeout)
-	list("HTTP_CORS_ALLOWED_ORIGINS", &cfg.HTTP.CORSAllowedOrigins)
-	list("HTTP_TRUSTED_PROXIES", &cfg.HTTP.TrustedProxies)
 	flag("HTTP_MCP_DISABLE_LOCALHOST_PROTECTION", &cfg.HTTP.MCPDisableLocalhostProtection)
 
 	str("DATABASE_DSN", &cfg.Database.DSN)
@@ -269,11 +237,6 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 	dur("DATABASE_CONNECT_TIMEOUT", &cfg.Database.ConnectTimeout)
 	dur("DATABASE_HEALTH_CHECK_PERIOD", &cfg.Database.HealthCheckPeriod)
 	dur("DATABASE_MAX_CONN_LIFETIME", &cfg.Database.MaxConnLifetime)
-
-	num("AUTH_TOKEN_BYTES", &cfg.Auth.TokenBytes)
-	str("AUTH_TOKEN_PREFIX", &cfg.Auth.TokenPrefix)
-	dur("AUTH_TOKEN_TTL", &cfg.Auth.TokenTTL)
-	str("AUTH_BEARER_REALM", &cfg.Auth.BearerRealm)
 
 	str("ARTIFACTS_ROOT_DIR", &cfg.Artifacts.RootDir)
 	num64("ARTIFACTS_MAX_REQUEST_BYTES", &cfg.Artifacts.MaxRequestBytes)
@@ -314,9 +277,6 @@ func (c Config) Validate() error {
 	}
 	if c.Database.MinConns < 0 || c.Database.MinConns > c.Database.MaxConns {
 		errs = append(errs, errors.New("DATABASE_MIN_CONNS must be between 0 and DATABASE_MAX_CONNS"))
-	}
-	if c.Auth.TokenBytes < 16 {
-		errs = append(errs, errors.New("AUTH_TOKEN_BYTES must be at least 16"))
 	}
 	if strings.TrimSpace(c.Artifacts.RootDir) == "" {
 		errs = append(errs, errors.New("ARTIFACTS_ROOT_DIR must not be empty"))
@@ -362,16 +322,4 @@ func validLogLevel(level string) bool {
 	default:
 		return false
 	}
-}
-
-func splitList(value string) []string {
-	parts := strings.Split(value, ",")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		trimmed := strings.TrimSpace(part)
-		if trimmed != "" {
-			out = append(out, trimmed)
-		}
-	}
-	return out
 }
