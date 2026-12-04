@@ -1,0 +1,28 @@
+# Periodic staged artifact maintenance of TaskMesh.
+#
+# The command removes the expired staged artifacts of terminal runs. It is
+# not part of the correctness of the API: stopping the timer leaves orphans
+# behind but never affects claims, takeovers or idempotent replay.
+#
+# The service needs the database AND the artifact volume: the content lives
+# on the same path as for taskmesh.service. Without the volume the metadata
+# is still cleaned, but the content stays until the volume is mounted.
+#
+# Do not start it together with scripts/backup.sh: the backup is a sequential
+# dump of the database and tar of the volume, not an atomic snapshot.
+[Unit]
+Description=TaskMesh staged artifact maintenance
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=taskmesh
+Group=taskmesh
+WorkingDirectory=/var/lib/taskmesh
+EnvironmentFile=/etc/taskmesh/taskmesh.env
+ExecStart=/opt/taskmesh/bin/taskmesh-admin maintenance staged --limit 500
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/taskmesh

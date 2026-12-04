@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,9 +16,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/taskmesh/taskmesh/internal/admin"
 	"github.com/taskmesh/taskmesh/internal/buildinfo"
+	"github.com/taskmesh/taskmesh/internal/config"
 	"github.com/taskmesh/taskmesh/internal/domain"
+	"github.com/taskmesh/taskmesh/internal/maintenance"
 	"github.com/taskmesh/taskmesh/internal/store/postgres"
 	pgauth "github.com/taskmesh/taskmesh/internal/store/postgres/auth"
 )
@@ -40,6 +45,7 @@ Usage:
   taskmesh-admin events      TASK_ID [--project NAME]
   taskmesh-admin requeue     --project NAME TASK_ID [--additional-attempts N]
   taskmesh-admin cancel      --project NAME TASK_ID --reason TEXT
+  taskmesh-admin maintenance staged [--ttl DURATION] [--limit N] [--dry-run]
   taskmesh-admin version
 
 Common flags:
@@ -56,6 +62,21 @@ func main() {
 		fmt.Fprintf(os.Stderr, "taskmesh-admin: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// commandArgs normalizes the arguments of a command.
+//
+// The standard flag package stops parsing at the first non-flag argument, so
+// the subcommand of the maintenance command is moved behind the flags. Both
+// "maintenance staged --dsn URL" and "maintenance --dsn URL staged" work.
+func commandArgs(args []string) []string {
+	if len(args) == 0 || args[0] != "maintenance" {
+		return args[1:]
+	}
+	if len(args) > 1 && args[1] == "staged" {
+		return append(append([]string{}, args[2:]...), args[1])
+	}
+	return args[1:]
 }
 
 // run executes the command and writes its output to out.
@@ -104,8 +125,10 @@ func run(args []string, out io.Writer) error {
 	baseCommit := flags.String("base-commit", "", "the base commit of the task")
 	maxAttempts := flags.Int("max-attempts", 3, "the failure budget of the task")
 	priority := flags.Int("priority", 0, "the priority of the task")
+	ttl := flags.Duration("ttl", 0, "the retention of staged artifacts (default: TASKMESH_ARTIFACTS_STAGED_TTL)")
+	dryRun := flags.Bool("dry-run", false, "report the planned maintenance without changing anything")
 
-	if err := flags.Parse(args[1:]); err != nil {
+	if err := flags.Parse(commandArgs(args)); err != nil {
 		return err
 	}
 	// The connection string comes from the flag or from the environment.
@@ -194,6 +217,14 @@ func run(args []string, out io.Writer) error {
 			return errors.New("the identifier of the task is required")
 		}
 		return listEvents(ctx, out, pool, flags.Args()[0], *limit, *asJSON)
+	case "maintenance":
+		if len(flags.Args()) < 1 {
+			return errors.New("the maintenance command is required")
+		}
+		if flags.Args()[0] != "staged" {
+			return fmt.Errorf("unknown maintenance command %q", flags.Args()[0])
+		}
+		return maintenanceStaged(ctx, out, pool, *dsn, *ttl, *limit, *dryRun, *asJSON)
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return fmt.Errorf("unknown command %q", args[0])
@@ -505,6 +536,84 @@ func parseCapabilities(value string) []domain.Capability {
 	return capabilities
 }
 
+// maintenanceStaged removes the expired staged artifacts of terminal runs.
+//
+// The command does not create task or run mutations and writes no audit
+// events: it only deletes artifact metadata and the content below the
+// artifact root. The artifact root comes from TASKMESH_ARTIFACTS_ROOT_DIR,
+// because the content lives on the same volume as the API.
+func maintenanceStaged(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
+	dsn string, ttl time.Duration, limit int, dryRun, asJSON bool) error {
+
+	root, configuredTTL, err := maintenanceSettings(dsn)
+	if err != nil {
+		return err
+	}
+	if ttl <= 0 {
+		ttl = configuredTTL
+	}
+	if ttl <= 0 {
+		return errors.New("the staged TTL must be positive")
+	}
+	if limit <= 0 {
+		limit = maintenance.DefaultBatchSize
+	}
+
+	service, err := maintenance.New(pool, maintenance.Config{
+		Root:      root,
+		TTL:       ttl,
+		BatchSize: limit,
+		DryRun:    dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	stats, err := service.Run(ctx)
+
+	if asJSON {
+		encoded, encodeErr := json.MarshalIndent(stats, "", "  ")
+		if encodeErr != nil {
+			return encodeErr
+		}
+		if _, printErr := fmt.Fprintln(out, string(encoded)); printErr != nil {
+			return printErr
+		}
+	} else {
+		fmt.Fprintf(out,
+			"staged artifacts: scanned=%d deleted=%d content_removed=%d skipped=%d orphans_removed=%d bytes_freed=%d\n",
+			stats.Scanned, stats.Deleted, stats.ContentRemoved, stats.Skipped,
+			stats.OrphansRemoved, stats.BytesFreed)
+		if dryRun {
+			fmt.Fprintln(out, "dry run: nothing was deleted")
+		}
+	}
+	return err
+}
+
+// maintenanceSettings resolves the artifact root and the staged TTL from the
+// server configuration.
+//
+// Only the artifact settings and the connection string are read: the CLI
+// must not require a full server environment, but it must honour the same
+// TASKMESH_ARTIFACTS_STAGED_TTL value as the API.
+func maintenanceSettings(dsn string) (root string, ttl time.Duration, err error) {
+	cfg, err := config.LoadFrom(func(name string) (string, bool) {
+		switch name {
+		case "TASKMESH_DATABASE_DSN":
+			return dsn, dsn != ""
+		case "TASKMESH_ARTIFACTS_ROOT_DIR", "TASKMESH_ARTIFACTS_STAGED_TTL":
+			return os.LookupEnv(name)
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		return "", 0, err
+	}
+	return cfg.Artifacts.RootDir, cfg.Artifacts.StagedTTL, nil
+}
+
+// splitList splits a comma separated list of values.
 func splitList(value string) []string {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
