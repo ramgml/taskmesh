@@ -1160,6 +1160,26 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 		return
 	}
 
+	// The request key is mandatory for an artifact upload: the operation is
+	// one-shot, so a retry is recognized by its key instead of creating a
+	// second artifact (SPEC §19 IDEM-001, §25 ART-001).
+	key := requestKey(r, "")
+	if key == "" {
+		writeError(w, errorf(domain.CodeInvalidRequest,
+			"the header X-Request-Key is required"))
+		return
+	}
+	// The transport repeats the service limit early, before the body is
+	// read, and uses the very same value and wording: a key that is too long
+	// is rejected here instead of being uploaded and rejected by the service
+	// (artifacts.MaxRequestKeyBytes).
+	if len(key) > artifacts.MaxRequestKeyBytes {
+		writeError(w, domain.NewError(domain.CodeInvalidRequest,
+			"the request key must not exceed %d bytes", artifacts.MaxRequestKeyBytes).
+			WithDetail("limit", artifacts.MaxRequestKeyBytes))
+		return
+	}
+
 	// The upload body is bounded by the transport limit of an artifact
 	// upload: a bigger body is rejected before it is read.
 	if h.deps.Limits.MaxArtifactRequestBytes > 0 && r.Body != nil {
@@ -1258,6 +1278,7 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 		Name:         fileName,
 		MediaType:    fileType,
 		Content:      bytes.NewReader(content),
+		RequestKey:   key,
 	})
 	if err != nil {
 		writeError(w, err)
@@ -1267,6 +1288,12 @@ func (h *handler) uploadArtifact(w http.ResponseWriter, r *http.Request, princip
 	finalized, err := h.deps.Artifacts.Finalize(r.Context(), principal, artifacts.FinalizeRequest{
 		ArtifactID: artifact.ID,
 		SHA256:     sha256,
+		// The request key ties the finalization to the same one-shot
+		// operation. An idempotent finalization of an already finalized
+		// artifact uses it to check that the key belongs to the
+		// idempotency record of this artifact and fails with forbidden
+		// otherwise.
+		RequestKey: key,
 	})
 	if err != nil {
 		writeError(w, err)

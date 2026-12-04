@@ -541,6 +541,7 @@ paths:
   /v1/runs/{id}/artifacts:
     parameters:
       - $ref: "#/components/parameters/RunID"
+      - $ref: "#/components/parameters/RequestKeyRequired"
     post:
       tags: [artifacts]
       summary: Upload an artifact
@@ -571,6 +572,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Artifact"
+        "400":
+          description: |
+            The request is invalid; the error code is `invalid_request`. It
+            covers a missing `X-Request-Key`, a request key longer than 200
+            bytes, a body that is not a multipart upload, a missing multipart
+            boundary, a malformed multipart body or file part, a missing
+            `file` part, an empty artifact name, and a request body or
+            artifact that exceeds the configured size limit. An artifact that
+            is too large is currently reported as `invalid_request` as well,
+            although `artifact_too_large` names the same domain condition.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "409":
           $ref: "#/components/responses/Error"
 
@@ -685,6 +700,27 @@ components:
       in: header
       required: false
       description: The idempotency key of the command.
+      schema:
+        type: string
+        maxLength: 200
+    # The artifact upload is a one-shot operation: its request key is
+    # mandatory, so a retry replays the finalized artifact instead of
+    # creating a second one. The shared RequestKey parameter stays optional
+    # for the other operations, and OpenAPI 3.1 does not allow a $ref to be
+    # overridden with a different required flag.
+    RequestKeyRequired:
+      name: X-Request-Key
+      in: header
+      required: true
+      description: |
+        The idempotency key of the artifact upload. It is mandatory: a retry
+        with the same key and payload returns the finalized artifact, a
+        different payload or Run returns `idempotency_conflict`.
+
+        The actual limit is 200 bytes, not code points. `maxLength` bounds the
+        key in code points and matches the byte limit for ASCII keys, but a
+        key with multi-byte characters can be rejected before it reaches
+        `maxLength`.
       schema:
         type: string
         maxLength: 200

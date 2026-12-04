@@ -633,6 +633,8 @@ Review доступен через REST и MCP identity со scope `review`. Rev
 
 Create, update, claim, complete, fail, block, release, cancel, resolve, requeue, review и artifact creation MUST принимать request key. Ключ уникален в scope `agent identity + operation + key`; сервер сохраняет canonical request fingerprint и полный response.
 
+Для artifact creation request key обязателен во всех транспортах: REST upload `POST /v1/runs/{id}/artifacts` без заголовка `X-Request-Key` отклоняется с `invalid_request` и не создаёт artifact; MCP `artifact_put` без `request_key` отклоняется так же. Сохранённый response содержит снимок артефакта в состоянии на момент создания (staged): one-shot операция финализирует этот артефакт в рамках того же запроса, поэтому повтор возвращает текущее состояние того же артефакта по его `artifact_id` — после успешной one-shot операции это finalized-артефакт (порядок replay — IDEM-002). Повтор не создаёт вторую мутацию: транспорт MAY снова вызвать `Finalize`, который для уже финализированного артефакта завершается идемпотентно (IDEM-002). Если артефакт удалён retention'ом (ART-005), `Create` возвращает сохранённые метаданные создания, но публичная one-shot операция завершается `not_found` на шаге `Finalize`; доступность content не гарантируется.
+
 Fingerprint включает transport-independent operation, все target resource IDs (`task_id`, `run_id`, `artifact_id`), HTTP method/normalized route для REST либо tool name для MCP и canonical payload. Одинаковые key/body для другого Task/Run/Artifact имеют другой fingerprint и возвращают `idempotency_conflict`, а не сохранённый ответ чужого ресурса.
 
 ### IDEM-002. Порядок replay
@@ -646,6 +648,8 @@ Fingerprint включает transport-independent operation, все target reso
 5. только при отсутствии record выполнять обычные active/fencing/state checks.
 
 Поэтому повтор успешного complete возвращает сохранённый ответ даже после перехода Run из `active`, а повтор claim не захватывает другую Task. Replay работает после API restart и одинаково для REST/MCP.
+
+Повтор one-shot artifact upload после потери ответа доходит до `Finalize` артефакта, созданного исходным запросом. Для уже финализированного артефакта `Finalize` идемпотентен: он не меняет состояние и не добавляет событий, проверяет принадлежность артефакта project агента, авторизует вызов и сверяет checksum. С переданным `FinalizeRequest.RequestKey` ключ должен соответствовать завершённой записи идемпотентности `artifact.create` этого агента и указывать на тот же `artifact_id`; без ключа требуется, чтобы агент был текущим владельцем run артефакта (`run.AgentID`), а не создателем артефакта. Иначе возвращается `forbidden`. Если сохранённый артефакт остался staged, `Finalize` выполняет обычные проверки: принадлежность run текущему агенту (иначе `forbidden`), активность Run (иначе `invalid_state`) и checksum; fencing-проверка исходного создания остаётся в силе с момента создания артефакта. При неактивном Run повтор завершается `invalid_state` и не возвращает staged-метаданные; finalized-ответ публичной one-shot операции возвращается только если финализация возможна.
 
 Idempotency records в baseline не имеют автоматического TTL и не удаляются обслуживанием. Срок гарантий replay в этой спецификации не ограничен, поэтому удаление записи меняет протокол, а не освобождает место: повтор create может создать вторую Task, повтор claim — захватить другую, а повтор complete — не вернуть исторический ответ. Запись с `response IS NULL` считается признаком дефекта, а не мусором для периодической очистки.
 
@@ -911,11 +915,13 @@ Rate limit общий для REST и MCP в пределах одного про
 
 ### ART-001. Создание
 
-REST принимает one-shot multipart upload с metadata, binary content и request key. MCP `artifact_put` принимает base64 content в пределах отдельного small-artifact limit. Chunked/resumable upload не входит в MVP.
+REST принимает one-shot multipart upload с metadata, binary content и обязательным request key в заголовке `X-Request-Key`; upload без ключа отклоняется с `invalid_request` и не создаёт artifact. Сохранённый response этой операции содержит артефакт в состоянии на момент создания (staged, SPEC IDEM-001): повтор с тем же ключом и тем же содержимым возвращает текущее состояние того же артефакта — finalized-артефакт после успешной one-shot операции — и не создаёт второй. MCP `artifact_put` принимает base64 content в пределах отдельного small-artifact limit. Chunked/resumable upload не входит в MVP.
 
 ### ART-002. Integrity
 
 Клиент передаёт SHA-256; сервер независимо вычисляет checksum content. Несовпадение отклоняется с `artifact_checksum_mismatch`. Artifact становится видимым как `finalized` только после полной проверки и финальной ownership/fencing transaction; неполный upload не виден в Run result. File I/O SHOULD NOT удерживать task row lock: временный content хранится вне видимого Run state до finalize.
+
+Текущая реализация осознанно отступает от этого SHOULD: хэширующее копирование выполняется вне транзакции, но публикация контента в artifact root идёт под `FOR UPDATE` локом Run. Так загрузка удерживает одно соединение пула вместо двух и не создаёт взаимной блокировки пула; цена — heartbeat, progress, complete и освобождение того же Run ждут копирования, а соединение занято файловым I/O. Взаимных блокировок при этом нет: порядок «резервация ключа → лок Run» одинаков во всех путях, а проверка quota и чтение проекта идут обычными `SELECT` без локов.
 
 ### ART-003. Ownership и limits
 

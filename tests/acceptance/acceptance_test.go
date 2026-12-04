@@ -465,7 +465,8 @@ func TestArtifactLifecycle(t *testing.T) {
 	artifact, err := s.artifacts.Create(ctx, s.principal, artifacts.CreateRequest{
 		RunID: claimed.Run.ID, FencingToken: claimed.Run.FencingToken,
 		Name: "report.txt", MediaType: "text/plain",
-		Content: bytes.NewReader(content),
+		Content:    bytes.NewReader(content),
+		RequestKey: domain.RequestKey("artifact-lifecycle"),
 	})
 	if err != nil {
 		t.Fatalf("Create artifact: %v", err)
