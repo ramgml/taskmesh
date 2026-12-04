@@ -49,6 +49,16 @@ const (
 	MaxSmallArtifactBytes int64 = 256 * 1024
 )
 
+// MaxRequestKeyBytes bounds the request key of an artifact upload.
+//
+// The bound is the number of bytes of the key as it is stored in
+// idempotency_records.request_key, so a key on the boundary is accepted and
+// one byte more is rejected. A transport may repeat the check early, before
+// the body is read; such a check must use this very value, so the transport
+// and the service never accept different keys (internal/httpapi keeps its own
+// constant of 200 bytes to reject before the body, and it must stay equal).
+const MaxRequestKeyBytes = 200
+
 // Limits are the limits of the artifact service.
 //
 // MaxArtifactBytes is the single maximum of an artifact for every
@@ -301,6 +311,14 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 		return domain.Artifact{}, domain.NewError(domain.CodeInvalidRequest,
 			"the request key is required for an artifact upload")
 	}
+	// The key is bounded in bytes: every transport stores the same value in
+	// idempotency_records.request_key, so the limit belongs to the service
+	// and not to a single transport.
+	if len(req.RequestKey) > MaxRequestKeyBytes {
+		return domain.Artifact{}, domain.NewError(domain.CodeInvalidRequest,
+			"the request key must not exceed %d bytes", MaxRequestKeyBytes).
+			WithDetail("limit", MaxRequestKeyBytes)
+	}
 	if strings.TrimSpace(req.Name) == "" {
 		return domain.Artifact{}, domain.NewError(domain.CodeInvalidRequest,
 			"the artifact name must not be empty")
@@ -355,10 +373,21 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 	}
 	if record != nil {
 		if !record.Completed {
+			// Unreachable with the current reservation: the reservation
+			// inserts the row inside the mutation transaction and the
+			// conflict blocks until that transaction commits, so a
+			// concurrent retry either sees a completed record or waits.
+			// The branch stays as a guard; a retry that met an unfinished
+			// record would be a defect, and answering idempotency_conflict
+			// would contradict IDEM-003, which requires a concurrent retry
+			// to receive the stored response of the same mutation.
 			return domain.Artifact{}, domain.NewError(domain.CodeIdempotencyConflict,
 				"request key %q is already in progress", req.RequestKey)
 		}
-		return s.replayedArtifact(ctx, record)
+		// The replay reads the current row in the same transaction: a pool
+		// read here would need a second connection while the transaction of
+		// the replay holds one.
+		return s.replayedArtifact(ctx, tx, record)
 	}
 
 	run, err := s.runs.GetTx(ctx, tx, req.RunID)
@@ -383,9 +412,11 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 	// The run, the project and the quotas are read inside the reservation
 	// transaction: a second pool connection taken while the transaction is
 	// open would let MaxConns concurrent uploads deadlock on the pool. The
-	// content is written while this transaction is open, so a request with
-	// the same key waits on the unique index of the reservation; it waits
-	// with its own single connection and never needs a second one.
+	// same rule holds for the replay path of an existing key, which reads
+	// the current row in this transaction. The content is written while
+	// this transaction is open, so a request with the same key waits on the
+	// unique index of the reservation; it waits with its own single
+	// connection and never needs a second one.
 	projectID, err := s.checkQuota(ctx, tx, run, staged.size)
 	if err != nil {
 		return domain.Artifact{}, err
@@ -459,14 +490,18 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 // one-shot upload finalizes it afterwards, so the replay reads the current
 // record: the same artifact with the finalized state and the same JSON that
 // the first request returned (SPEC §19 IDEM-001, IDEM-002).
-func (s *Service) replayedArtifact(ctx context.Context,
+//
+// The current row is read in the transaction of the caller: the replay runs
+// while the reservation transaction is open, and a pool read would take a
+// second connection and deadlock the pool under MaxConns concurrent retries.
+func (s *Service) replayedArtifact(ctx context.Context, tx pgx.Tx,
 	record *postgres.Record) (domain.Artifact, error) {
 
 	var stored domain.Artifact
 	if err := json.Unmarshal(record.Response, &stored); err != nil {
 		return domain.Artifact{}, fmt.Errorf("artifacts: decode replayed artifact: %w", err)
 	}
-	current, err := s.artifacts.ByID(ctx, stored.ID)
+	current, err := artifactByIDTx(ctx, tx, stored.ID)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			return stored, nil

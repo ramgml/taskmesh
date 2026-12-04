@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1047,5 +1048,93 @@ func TestConcurrentUploadsWithASmallPoolDoNotBlock(t *testing.T) {
 	}
 	if files := f.storedFiles(t); files != workers {
 		t.Fatalf("stored files = %d, want %d", files, workers)
+	}
+}
+
+// TestConcurrentReplaysWithASmallPoolDoNotBlock runs the retry path of a
+// single request key on a pool that cannot give a second connection to a
+// held transaction.
+//
+// Every replay reads the current row inside its reservation transaction: a
+// pool read there would need a second connection and MaxConns concurrent
+// retries would lock the pool up (SPEC §19 IDEM-003).
+func TestConcurrentReplaysWithASmallPoolDoNotBlock(t *testing.T) {
+	f := newFixtureWithConns(t, 3)
+	run := f.claimTask(t)
+
+	first := f.upload(t, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "log.txt", Content: bytes.NewReader([]byte("hello")),
+		RequestKey: "upload-1",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const workers = 6
+	var wg sync.WaitGroup
+	ids := make([]domain.ArtifactID, workers)
+	errs := make([]error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			artifact, err := f.service.Create(ctx, f.principal, artifacts.CreateRequest{
+				RunID: run.ID, FencingToken: run.FencingToken,
+				Name: "log.txt", Content: bytes.NewReader([]byte("hello")),
+				RequestKey: "upload-1",
+			})
+			ids[i], errs[i] = artifact.ID, err
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("replay %d: %v", i, err)
+		}
+		if ids[i] != first.ID {
+			t.Fatalf("artifact %d = %s, want %s", i, ids[i], first.ID)
+		}
+	}
+	if rows := f.artifactRows(t, run.ID); rows != 1 {
+		t.Fatalf("artifacts = %d, want 1", rows)
+	}
+}
+
+func TestCreateBoundsTheRequestKeyLength(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run := f.claimTask(t)
+
+	long := strings.Repeat("k", artifacts.MaxRequestKeyBytes+1)
+	_, err := f.service.Create(ctx, f.principal, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "log.txt", Content: bytes.NewReader([]byte("hello")),
+		RequestKey: domain.RequestKey(long),
+	})
+	if domain.CodeOf(err) != domain.CodeInvalidRequest {
+		t.Fatalf("code = %q, want invalid_request", domain.CodeOf(err))
+	}
+	if rows := f.artifactRows(t, run.ID); rows != 0 {
+		t.Fatalf("artifacts = %d, want 0", rows)
+	}
+	if files := f.storedFiles(t); files != 0 {
+		t.Fatalf("stored files = %d, want 0", files)
+	}
+
+	// The key on the boundary itself is accepted.
+	edge := strings.Repeat("k", artifacts.MaxRequestKeyBytes)
+	artifact, err := f.service.Create(ctx, f.principal, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "log.txt", Content: bytes.NewReader([]byte("hello")),
+		RequestKey: domain.RequestKey(edge),
+	})
+	if err != nil {
+		t.Fatalf("Create with the boundary key: %v", err)
+	}
+	if artifact.ID == "" {
+		t.Fatal("the boundary key must create an artifact")
 	}
 }
