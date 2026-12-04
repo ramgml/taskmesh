@@ -141,6 +141,12 @@ taskmesh-admin create-task --dsn "$DSN" --project alpha \
   --git-profile sourcecraft --base-commit <sha исходного коммита>
 ```
 
+Задачам с кодом, результат которых принимает reviewer, ставится
+`--review-policy required`: успешный Run переводит задачу в `review`, а в
+`done` её переводит отдельное review action (SPEC §18). Чтобы ревью было кому
+провести, в проекте нужен identity со scope `review`. По умолчанию действует
+`--review-policy none` — поведение прежнее.
+
 `base_commit` — состояние, от которого стартует задача: сервер сверяет его с
 ответом прогона, а ancestry проверяет уже reviewer (SPEC §26 GIT-003).
 Credentials Git живут на узле исполнителя, в TaskMesh их нет (GIT-005);

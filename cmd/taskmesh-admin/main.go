@@ -39,7 +39,8 @@ Usage:
   taskmesh-admin grants      --agent NAME --project NAME --scope LIST --capability LIST
   taskmesh-admin list        [--project NAME]
   taskmesh-admin migrate
-  taskmesh-admin create-task --project NAME --title TEXT --instructions TEXT [flags]
+  taskmesh-admin create-task --project NAME --title TEXT --instructions TEXT \
+                             [--review-policy none|required] [flags]
   taskmesh-admin tasks       [--project NAME] [--status STATUS]
   taskmesh-admin stale       [--project NAME]
   taskmesh-admin events      TASK_ID [--project NAME]
@@ -55,6 +56,10 @@ Bootstrap and agent flags:
   --scope LIST         Comma separated scopes (tasks:read,tasks:create,tasks:execute,review,administration)
   --capability LIST    Comma separated capabilities (managed_execution,http)
   --rotate             Issue a new token for an existing agent
+
+Create-task flags:
+  --review-policy VALUE
+                       The review policy of the task: none or required (default: none)
 `
 
 func main() {
@@ -120,6 +125,7 @@ func run(args []string, out io.Writer) error {
 	instructions := flags.String("instructions", "", "the brief of the task")
 	criteria := flags.String("accept", "", "comma separated acceptance criteria")
 	policy := flags.String("policy", "any", "the execution policy of the task")
+	reviewPolicy := flags.String("review-policy", "", "the review policy of the task")
 	dependsOn := flags.String("depends-on", "", "comma separated identifiers of the dependencies")
 	gitProfile := flags.String("git-profile", "", "the Git remote profile of the task")
 	baseCommit := flags.String("base-commit", "", "the base commit of the task")
@@ -204,8 +210,9 @@ func run(args []string, out io.Writer) error {
 			flags.Args()[0], *reason, *requestKey, *additionalAttempts, *asJSON)
 	case "create-task":
 		return createTask(ctx, out, pool, service, *projectName, *agentName,
-			*title, *instructions, *criteria, *policy, *capabilities, *dependsOn,
-			*requestKey, *maxAttempts, *priority, *gitProfile, *baseCommit, *asJSON)
+			*title, *instructions, *criteria, *policy, *reviewPolicy, *capabilities,
+			*dependsOn, *requestKey, *maxAttempts, *priority, *gitProfile,
+			*baseCommit, *asJSON)
 	case "cancel":
 		if len(flags.Args()) < 1 {
 			return errors.New("the identifier of the task is required")

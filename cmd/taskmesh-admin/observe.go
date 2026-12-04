@@ -349,7 +349,7 @@ func resolveGitProfile(ctx context.Context, service *admin.Service, project,
 // createTask puts a task into the queue of a project.
 func createTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 	service *admin.Service, project, agentName, title, instructions, criteria,
-	policy, capabilities, dependsOn, requestKey string, maxAttempts, priority int,
+	policy, reviewPolicy, capabilities, dependsOn, requestKey string, maxAttempts, priority int,
 	gitProfile, baseCommit string, asJSON bool) error {
 
 	if project == "" {
@@ -357,6 +357,10 @@ func createTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 	}
 	if strings.TrimSpace(title) == "" {
 		return errors.New("--title is required")
+	}
+	review, err := parseReviewPolicy(reviewPolicy)
+	if err != nil {
+		return err
 	}
 	principal, err := operatorPrincipal(ctx, service, project, agentName, domain.ScopeTasksCreate)
 	if err != nil {
@@ -367,6 +371,7 @@ func createTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 		Instructions:         instructions,
 		AcceptanceCriteria:   splitList(criteria),
 		ExecutionPolicy:      domain.ExecutionPolicy(policy),
+		ReviewPolicy:         review,
 		RequiredCapabilities: parseCapabilities(capabilities),
 		MaxAttempts:          maxAttempts,
 		Priority:             priority,
@@ -397,6 +402,20 @@ func createTask(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 	}
 	fmt.Fprintf(out, "the task %s is created with the status %s\n", task.ID, task.Status)
 	return nil
+}
+
+// parseReviewPolicy validates the --review-policy flag. An empty value leaves
+// the field unset, so the service applies its default and an old request keeps
+// the same idempotency fingerprint.
+func parseReviewPolicy(value string) (domain.ReviewPolicy, error) {
+	if value == "" {
+		return "", nil
+	}
+	policy := domain.ReviewPolicy(value)
+	if !policy.Valid() {
+		return "", fmt.Errorf("unknown review policy %q: the allowed values are none and required", value)
+	}
+	return policy, nil
 }
 
 // operatorPrincipal builds the principal of an agent of the project. The
