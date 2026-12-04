@@ -96,49 +96,18 @@ func run() error {
 	artifactLimits = artifactLimits.Normalize()
 	artifactService := artifacts.NewService(pool, storage, artifacts.WithLimits(artifactLimits))
 
-	restHandler := httpapi.New(httpapi.Dependencies{
-		Tasks:     taskService,
-		Claims:    claimService,
-		Runs:      runService,
-		Commands:  commandService,
-		Artifacts: artifactService,
-		Auth:      authenticator,
-		Health:    health,
-		Limits: httpapi.Limits{
-			MaxRequestBytes:         cfg.Limits.MaxRequestBytes,
-			Timeout:                 cfg.HTTP.WriteTimeout,
-			RateLimitPerMinute:      cfg.Limits.RateLimitPerMinute,
-			RateBurst:               cfg.Limits.RateBurst,
-			MaxArtifactBytes:        artifactLimits.MaxArtifactBytes,
-			MaxArtifactRequestBytes: cfg.Artifacts.MaxRequestBytes,
-		},
-		RateLimiter: ratelimit.New(cfg.Limits.RateLimitPerMinute, cfg.Limits.RateBurst),
+	restHandler, mcpHandler := newHandlers(cfg, sharedDeps{
+		tasks:          taskService,
+		claims:         claimService,
+		runs:           runService,
+		commands:       commandService,
+		artifacts:      artifactService,
+		auth:           authenticator,
+		health:         health,
+		artifactLimits: artifactLimits,
 	})
 
-	mcpHandler := mcpserver.Handler(mcpserver.Dependencies{
-		Tasks:     taskService,
-		Claims:    claimService,
-		Runs:      runService,
-		Commands:  commandService,
-		Artifacts: artifactService,
-		Auth:      authenticator,
-		Limits: mcpserver.Limits{
-			MaxRequestBytes:    cfg.Limits.MaxRequestBytes,
-			RateLimitPerMinute: cfg.Limits.RateLimitPerMinute,
-			RateBurst:          cfg.Limits.RateBurst,
-			MaxArtifactBytes:   artifactLimits.MaxSmallArtifactBytes,
-		},
-		RateLimiter:                ratelimit.New(cfg.Limits.RateLimitPerMinute, cfg.Limits.RateBurst),
-		DisableLocalhostProtection: cfg.HTTP.MCPDisableLocalhostProtection,
-	})
-
-	mux := http.NewServeMux()
-	mux.Handle("/mcp", mcpHandler)
-	mux.Handle("/v1/", restHandler)
-	mux.Handle("/healthz", restHandler)
-	mux.Handle("/readyz", restHandler)
-
-	handler := mux
+	handler := apiMux(restHandler, mcpHandler)
 
 	server := &app.Server{
 		ListenAddr:      cfg.HTTP.Addr,
@@ -165,4 +134,80 @@ func run() error {
 	}
 	logger.Info("taskmesh-server stopped")
 	return nil
+}
+
+// sharedDeps are the services and middleware shared by the API profiles.
+type sharedDeps struct {
+	tasks          *tasks.Service
+	claims         *claim.Service
+	runs           *runs.Service
+	commands       *commands.Service
+	artifacts      *artifacts.Service
+	auth           *auth.Authenticator
+	health         *app.HealthHandler
+	artifactLimits artifacts.Limits
+}
+
+// newHandlers builds the REST and the MCP handlers of the API.
+//
+// Both profiles receive the same rate limiter: the budget belongs to the
+// identity, not to the transport, so the configured rate and burst bound the
+// requests of an identity across REST and MCP instead of granting it two
+// independent budgets.
+//
+// The limiter lives in the memory of the process: the configured rate applies
+// to one API process, and several replicas each enforce their own budget, so a
+// strict global limit is not promised. This is deliberate — the limiter only
+// protects the server and never takes part in the ownership protocol (see
+// internal/ratelimit).
+func newHandlers(cfg config.Config, deps sharedDeps) (rest, mcp http.Handler) {
+	limiter := ratelimit.New(cfg.Limits.RateLimitPerMinute, cfg.Limits.RateBurst)
+
+	rest = httpapi.New(httpapi.Dependencies{
+		Tasks:     deps.tasks,
+		Claims:    deps.claims,
+		Runs:      deps.runs,
+		Commands:  deps.commands,
+		Artifacts: deps.artifacts,
+		Auth:      deps.auth,
+		Health:    deps.health,
+		Limits: httpapi.Limits{
+			MaxRequestBytes:         cfg.Limits.MaxRequestBytes,
+			Timeout:                 cfg.HTTP.WriteTimeout,
+			RateLimitPerMinute:      cfg.Limits.RateLimitPerMinute,
+			RateBurst:               cfg.Limits.RateBurst,
+			MaxArtifactBytes:        deps.artifactLimits.MaxArtifactBytes,
+			MaxArtifactRequestBytes: cfg.Artifacts.MaxRequestBytes,
+		},
+		RateLimiter: limiter,
+	})
+
+	mcp = mcpserver.Handler(mcpserver.Dependencies{
+		Tasks:     deps.tasks,
+		Claims:    deps.claims,
+		Runs:      deps.runs,
+		Commands:  deps.commands,
+		Artifacts: deps.artifacts,
+		Auth:      deps.auth,
+		Limits: mcpserver.Limits{
+			MaxRequestBytes:    cfg.Limits.MaxRequestBytes,
+			RateLimitPerMinute: cfg.Limits.RateLimitPerMinute,
+			RateBurst:          cfg.Limits.RateBurst,
+			MaxArtifactBytes:   deps.artifactLimits.MaxSmallArtifactBytes,
+		},
+		RateLimiter:                limiter,
+		DisableLocalhostProtection: cfg.HTTP.MCPDisableLocalhostProtection,
+	})
+
+	return rest, mcp
+}
+
+// apiMux routes the requests to the REST and MCP profiles.
+func apiMux(rest, mcp http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", mcp)
+	mux.Handle("/v1/", rest)
+	mux.Handle("/healthz", rest)
+	mux.Handle("/readyz", rest)
+	return mux
 }
