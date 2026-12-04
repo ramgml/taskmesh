@@ -8,7 +8,6 @@
 #   make build       build all binaries into bin/
 #   make smoke       build + print the version of each binary
 #   make check       fmt check, vet, unit tests, race tests
-#   make integration-all  full integration suite (see scripts/integration.sh)
 #   make docker           build the API image
 #   make docker-runner    build the managed runner image
 #   make backup           back up the database and the artifacts
