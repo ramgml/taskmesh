@@ -578,10 +578,10 @@ paths:
             covers a missing `X-Request-Key`, a request key longer than 200
             bytes, a body that is not a multipart upload, a missing multipart
             boundary, a malformed multipart body or file part, a missing
-            `file` part, and a request body or artifact that exceeds the
-            configured size limit. An artifact that is too large is currently
-            reported as `invalid_request` as well, although
-            `artifact_too_large` names the same domain condition.
+            `file` part, an empty artifact name, and a request body or
+            artifact that exceeds the configured size limit. An artifact that
+            is too large is currently reported as `invalid_request` as well,
+            although `artifact_too_large` names the same domain condition.
           content:
             application/json:
               schema:
