@@ -118,8 +118,12 @@ if [[ "$(json "${PROGRESS_REPLAY}" .cursor)" == "${CURSOR}" ]]; then ok "the rep
 section "the artifacts of a run"
 printf 'the content of the artifact\n' > /tmp/live-check.txt
 CHECKSUM="$(sha256sum /tmp/live-check.txt | cut -d' ' -f1)"
+# The key of an artifact upload is mandatory and must be unique for the
+# script run: the idempotency scope is (agent, operation, key), so a fixed key
+# would conflict with the run of an earlier check.
 UPLOAD="$(curl -sS -m 20 -X POST "${URL}/v1/runs/${RUN_ID}/artifacts" \
   -H "Authorization: Bearer ${TOKEN}" \
+  -H "X-Request-Key: ${KEY}-artifact-1" \
   -F "file=@/tmp/live-check.txt" -F "name=live-check.txt" \
   -F "media_type=text/plain" -F "sha256=${CHECKSUM}" \
   -F "fencing_token=${FENCE}" -w $'\n%{http_code}')"
