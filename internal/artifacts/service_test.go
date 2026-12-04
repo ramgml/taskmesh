@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/taskmesh/taskmesh/internal/artifacts"
 	"github.com/taskmesh/taskmesh/internal/auth"
@@ -35,8 +37,16 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureWithConns(t, 0)
+}
+
+// newFixtureWithConns creates the fixture on a pool of the given size. A zero
+// size keeps the default of the test harness.
+func newFixtureWithConns(t *testing.T, maxConns int32) *fixture {
+	t.Helper()
 	h := testkit.New(t, testkit.Options{
 		Migrations: testkit.MigrationSource{FS: migrations.FS, Dir: migrations.Dir},
+		MaxConns:   maxConns,
 	})
 	ctx := context.Background()
 
@@ -77,6 +87,28 @@ func newFixture(t *testing.T) *fixture {
 		},
 		storage: storage,
 		root:    root,
+	}
+}
+
+// newAgent creates an executor agent of the given project and its principal.
+func newAgent(t *testing.T, f *fixture, projectID domain.ProjectID, name,
+	tokenHash string) *auth.Principal {
+	t.Helper()
+	var agentID domain.AgentID
+	if err := f.harness.Pool.QueryRow(context.Background(),
+		`INSERT INTO agents (project_id, name, scopes, token_hash)
+		 VALUES ($1, $2, '{tasks_read,tasks_create,tasks_execute}', $3)
+		 RETURNING id`, projectID, name, tokenHash).Scan(&agentID); err != nil {
+		t.Fatalf("create agent %s: %v", name, err)
+	}
+	return &auth.Principal{
+		AgentID:   agentID,
+		ProjectID: projectID,
+		Name:      name,
+		Scopes: []domain.Scope{
+			domain.ScopeTasksRead, domain.ScopeTasksCreate,
+			domain.ScopeTasksExecute,
+		},
 	}
 }
 
@@ -351,6 +383,7 @@ func (f *fixture) upload(t *testing.T, req artifacts.CreateRequest) domain.Artif
 	finalized, err := f.service.Finalize(ctx, f.principal, artifacts.FinalizeRequest{
 		ArtifactID: artifact.ID,
 		SHA256:     artifact.SHA256,
+		RequestKey: req.RequestKey,
 	})
 	if err != nil {
 		t.Fatalf("Finalize: %v", err)
@@ -758,5 +791,261 @@ func TestCreateUsesTheToolNameInTheMCPFingerprint(t *testing.T) {
 	})
 	if replay.ID != first.ID || !sameJSON(t, first, replay) {
 		t.Fatalf("replayed artifact = %+v, want %+v", replay, first)
+	}
+}
+
+func TestFinalizeRejectsAFinalizedArtifactOfAnotherProject(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run := f.claimTask(t)
+
+	artifact := f.upload(t, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "log.txt", Content: bytes.NewReader([]byte("hello")),
+		RequestKey: "upload-1",
+	})
+
+	store := pgauth.NewStore(f.harness.Pool)
+	project, err := store.CreateProject(ctx, "beta")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	stranger := newAgent(t, f, project.ID, "stranger", "stranger-token-hash")
+
+	// Neither the keyless replay nor the key of the owning upload opens the
+	// metadata of another project. The reported checksum is wrong on
+	// purpose: the authorization must answer before it is compared.
+	for _, key := range []domain.RequestKey{"", "upload-1"} {
+		_, err := f.service.Finalize(ctx, stranger, artifacts.FinalizeRequest{
+			ArtifactID: artifact.ID, SHA256: "0000", RequestKey: key,
+		})
+		if domain.CodeOf(err) != domain.CodeProjectForbidden {
+			t.Fatalf("key %q: code = %q, want project_forbidden", key, domain.CodeOf(err))
+		}
+	}
+}
+
+func TestFinalizeRejectsAFinalizedArtifactOfAnotherAgent(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run := f.claimTask(t)
+
+	artifact := f.upload(t, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "log.txt", Content: bytes.NewReader([]byte("hello")),
+		RequestKey: "upload-1",
+	})
+
+	other := newAgent(t, f, f.principal.ProjectID, "other", "other-token-hash")
+
+	// The other agent of the same project knows the artifact identifier and
+	// the request key of the upload, and still gets no metadata.
+	for _, key := range []domain.RequestKey{"", "upload-1"} {
+		_, err := f.service.Finalize(ctx, other, artifacts.FinalizeRequest{
+			ArtifactID: artifact.ID, RequestKey: key,
+		})
+		if domain.CodeOf(err) != domain.CodeForbidden {
+			t.Fatalf("key %q: code = %q, want forbidden", key, domain.CodeOf(err))
+		}
+	}
+
+	// The owner itself cannot use a key that did not create the artifact.
+	_, err := f.service.Finalize(ctx, f.principal, artifacts.FinalizeRequest{
+		ArtifactID: artifact.ID, RequestKey: "another-upload",
+	})
+	if domain.CodeOf(err) != domain.CodeForbidden {
+		t.Fatalf("code = %q, want forbidden", domain.CodeOf(err))
+	}
+}
+
+func TestFinalizeReplaysAFinalizedArtifactWithTheOwnerKey(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run := f.claimTask(t)
+
+	finalized := f.upload(t, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "log.txt", Content: bytes.NewReader([]byte("hello")),
+		RequestKey: "upload-1",
+	})
+
+	replayed, err := f.service.Finalize(ctx, f.principal, artifacts.FinalizeRequest{
+		ArtifactID: finalized.ID, SHA256: finalized.SHA256,
+		RequestKey: "upload-1",
+	})
+	if err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	if replayed != finalized {
+		t.Fatalf("replayed artifact = %+v, want %+v", replayed, finalized)
+	}
+}
+
+func TestFinalizeRejectsAKeylessReplayAfterTakeover(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run := f.claimTask(t)
+
+	finalized := f.upload(t, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "log.txt", Content: bytes.NewReader([]byte("hello")),
+		RequestKey: "upload-1",
+	})
+
+	taker := newAgent(t, f, f.principal.ProjectID, "taker", "taker-token-hash")
+	if _, err := f.harness.Pool.Exec(ctx,
+		`UPDATE task_runs SET status = 'expired', agent_id = $2, finished_at = now()
+		 WHERE id = $1`, run.ID, taker.AgentID); err != nil {
+		t.Fatalf("take the run over: %v", err)
+	}
+
+	// Without the request key the replay relies on the current owner of the
+	// run, and the run now belongs to another agent.
+	_, err := f.service.Finalize(ctx, f.principal, artifacts.FinalizeRequest{
+		ArtifactID: finalized.ID,
+	})
+	if domain.CodeOf(err) != domain.CodeForbidden {
+		t.Fatalf("code = %q, want forbidden", domain.CodeOf(err))
+	}
+
+	// The explicit key of the original upload still identifies the author.
+	replayed, err := f.service.Finalize(ctx, f.principal, artifacts.FinalizeRequest{
+		ArtifactID: finalized.ID, RequestKey: "upload-1",
+	})
+	if err != nil {
+		t.Fatalf("Finalize with the owner key: %v", err)
+	}
+	if replayed != finalized {
+		t.Fatalf("replayed artifact = %+v, want %+v", replayed, finalized)
+	}
+}
+
+func TestCreateRejectsAnUnknownTransport(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run := f.claimTask(t)
+
+	_, err := f.service.Create(ctx, f.principal, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "log.txt", Content: bytes.NewReader([]byte("hello")),
+		RequestKey: "upload-1", Transport: artifacts.Transport("grpc"),
+	})
+	if domain.CodeOf(err) != domain.CodeInvalidRequest {
+		t.Fatalf("code = %q, want invalid_request", domain.CodeOf(err))
+	}
+	if rows := f.artifactRows(t, run.ID); rows != 0 {
+		t.Fatalf("artifacts = %d, want 0", rows)
+	}
+}
+
+// TestCreateRemovesTheStagedContentOnEveryRefusal checks that a refused
+// upload leaves nothing in the temporary directory.
+func TestCreateRemovesTheStagedContentOnEveryRefusal(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run := f.claimTask(t)
+
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+
+	assertNoTemporaryContent := func(step string) {
+		t.Helper()
+		entries, err := os.ReadDir(tmp)
+		if err != nil {
+			t.Fatalf("%s: read TMPDIR: %v", step, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("%s: TMPDIR entries = %d, want 0", step, len(entries))
+		}
+	}
+
+	// The oversized content is refused by the staging step itself.
+	large := bytes.Repeat([]byte("a"), int(artifacts.MaxSmallArtifactBytes)+1)
+	_, err := f.service.Create(ctx, f.principal, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "big.bin", Content: bytes.NewReader(large), Small: true,
+		RequestKey: "big-1",
+	})
+	if domain.CodeOf(err) != domain.CodeArtifactTooLarge {
+		t.Fatalf("code = %q, want artifact_too_large", domain.CodeOf(err))
+	}
+	assertNoTemporaryContent("oversized")
+
+	// The run does not exist.
+	_, err = f.service.Create(ctx, f.principal, artifacts.CreateRequest{
+		RunID: domain.NewRunID(), Name: "log.txt",
+		Content: bytes.NewReader([]byte("hello")), RequestKey: "missing-run-1",
+	})
+	if domain.CodeOf(err) != domain.CodeNotFound {
+		t.Fatalf("code = %q, want not_found", domain.CodeOf(err))
+	}
+	assertNoTemporaryContent("missing run")
+
+	// The request key was already used with another payload.
+	f.upload(t, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "log.txt", Content: bytes.NewReader([]byte("hello")),
+		RequestKey: "upload-1",
+	})
+	_, err = f.service.Create(ctx, f.principal, artifacts.CreateRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Name: "log.txt", Content: bytes.NewReader([]byte("another content")),
+		RequestKey: "upload-1",
+	})
+	if domain.CodeOf(err) != domain.CodeIdempotencyConflict {
+		t.Fatalf("code = %q, want idempotency_conflict", domain.CodeOf(err))
+	}
+	assertNoTemporaryContent("conflict")
+}
+
+// TestConcurrentUploadsWithASmallPoolDoNotBlock reproduces the pool deadlock
+// of an upload that reads the run, the quota or the project through the pool
+// while its reservation transaction holds one connection.
+//
+// Every upload must use a single connection, so a pool of a few connections
+// serves more concurrent uploads than its size.
+func TestConcurrentUploadsWithASmallPoolDoNotBlock(t *testing.T) {
+	f := newFixtureWithConns(t, 3)
+	run := f.claimTask(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const workers = 6
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			key := domain.RequestKey(fmt.Sprintf("upload-%d", i))
+			artifact, err := f.service.Create(ctx, f.principal, artifacts.CreateRequest{
+				RunID: run.ID, FencingToken: run.FencingToken,
+				Name:       fmt.Sprintf("log-%d.txt", i),
+				Content:    bytes.NewReader([]byte("hello")),
+				RequestKey: key,
+			})
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			_, errs[i] = f.service.Finalize(ctx, f.principal, artifacts.FinalizeRequest{
+				ArtifactID: artifact.ID, SHA256: artifact.SHA256, RequestKey: key,
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("upload %d: %v", i, err)
+		}
+	}
+	if rows := f.artifactRows(t, run.ID); rows != workers {
+		t.Fatalf("artifacts = %d, want %d", rows, workers)
+	}
+	if files := f.storedFiles(t); files != workers {
+		t.Fatalf("stored files = %d, want %d", files, workers)
 	}
 }
