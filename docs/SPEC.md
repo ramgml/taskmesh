@@ -647,6 +647,8 @@ Fingerprint включает transport-independent operation, все target reso
 
 Поэтому повтор успешного complete возвращает сохранённый ответ даже после перехода Run из `active`, а повтор claim не захватывает другую Task. Replay работает после API restart и одинаково для REST/MCP.
 
+Idempotency records в baseline не имеют автоматического TTL и не удаляются обслуживанием. Срок гарантий replay в этой спецификации не ограничен, поэтому удаление записи меняет протокол, а не освобождает место: повтор create может создать вторую Task, повтор claim — захватить другую, а повтор complete — не вернуть исторический ответ. Запись с `response IS NULL` считается признаком дефекта, а не мусором для периодической очистки.
+
 ### IDEM-003. Конкурентный одинаковый key
 
 Одновременные requests с одним key MUST быть сериализованы reservation/unique constraint; только один request выполняет domain mutation. Одновременный retry получает тот же response после готовности record либо documented transient retry, но не вторую мутацию.
@@ -869,6 +871,8 @@ Task instructions, внешний контент и fetched code считают�
 
 MVP включает request size limits, artifact limits, event quotas и базовый rate limiting.
 
+Rate limit общий для REST и MCP в пределах одного процесса API: бюджет принадлежит идентичности, а не транспорту, поэтому запросы по обоим профилям расходуют один настроенный rate/burst. Лимитер хранится в памяти процесса; при нескольких процессах API бюджет считается каждым процессом отдельно, и строгий глобальный лимит не обещается. Лимит тела запроса применяется к обоим профилям: превышение отклоняется до декодирования.
+
 ### SEC-008
 
 Поддержка дополнительных стандартных MCP authorization flows MAY быть добавлена для совместимости с конкретными stock clients без harness-specific логики. Базовый bearer flow не должен зависеть от этой работы.
@@ -903,6 +907,7 @@ MVP включает request size limits, artifact limits, event quotas и ба�
 - Прогресс events ограничены по размеру и частоте.
 - Большие logs хранятся как artifacts, а не как неограниченные JSONB records.
 - Artifact paths уникальны для Run и immutable после создания.
+- События не удаляются обслуживанием в baseline. Audit и cursor-чтение опираются на полный диапазон: удаление диапазона создало бы разрыв, который клиент не отличит от потери событий, а удаление progress events активного Run сбросило бы фактические quotas. Ограничение объёма требует отдельной политики архивации с проверяемым archive, manifest и явным признаком усечённого диапазона в API.
 
 ### ART-001. Создание
 
@@ -923,6 +928,8 @@ Artifact reference содержит `artifact_id`, `run_id`, `name`, `media_type
 ### ART-005. Retention и backup
 
 Retention и garbage collection не должны удалять данные активного Run или artifacts, необходимые для pending review. Backup включает и PostgreSQL, и artifact volume. Restore считается успешным только после проверки DB references, наличия content и SHA-256 samples.
+
+Retention staged-артефактов выполняется внешней командой обслуживания (`taskmesh-admin maintenance staged`), а не фоновым процессом API. Удаляются только staged-артефакты, чей owning Run не активен, Task не находится в `review` и на артефакт нет ссылки из `run_git_results`; finalized-артефакты не удаляются. Активный Run защищён независимо от `lease_expires_at`: истёкшая аренда не является признаком живости, а очистка не выполняет takeover. Replay сохранённого ответа по request key не гарантирует доступность staged content после истечения его retention и не создаёт замену. Очистка не является условием корректности claim, takeover или recovery: её можно остановить без влияния на API.
 
 В MVP artifacts находятся в persistent VPS volume; S3 MAY быть добавлен позже через storage interface.
 
