@@ -473,6 +473,47 @@ func TestArtifactUploadRequiresTheRequestKey(t *testing.T) {
 	}
 }
 
+// The documented limit of X-Request-Key is 200 characters: a longer key is a
+// validation failure and creates no artifact, while a key at the limit is
+// accepted.
+func TestArtifactUploadRequestKeyLengthIsEnforced(t *testing.T) {
+	f := newFixture(t)
+	content := []byte("the content of the artifact")
+
+	tooLong := f.startRun(t, "too long request key")
+	status, raw := f.uploadArtifact(t, string(tooLong.ID),
+		artifactFields(tooLong, content, "result.txt"), content,
+		strings.Repeat("k", 201))
+	if status != http.StatusBadRequest {
+		t.Fatalf("upload status = %d, want 400: %s", status, raw)
+	}
+	var failure struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	decode(t, raw, &failure)
+	if failure.Code != string(domain.CodeInvalidRequest) {
+		t.Fatalf("code = %q, want %q", failure.Code, domain.CodeInvalidRequest)
+	}
+	if !strings.Contains(failure.Message, "X-Request-Key") {
+		t.Fatalf("message = %q, want the header named", failure.Message)
+	}
+	if count := f.artifactCount(t, tooLong.ID); count != 0 {
+		t.Fatalf("artifacts = %d, want 0", count)
+	}
+
+	atLimit := f.startRun(t, "request key at the limit")
+	status, raw = f.uploadArtifact(t, string(atLimit.ID),
+		artifactFields(atLimit, content, "result.txt"), content,
+		strings.Repeat("k", 200))
+	if status != http.StatusCreated {
+		t.Fatalf("upload status = %d, want 201: %s", status, raw)
+	}
+	if count := f.artifactCount(t, atLimit.ID); count != 1 {
+		t.Fatalf("artifacts = %d, want 1", count)
+	}
+}
+
 // A retry with the same key and payload returns the finalized artifact of the
 // first upload and does not create a second one (SPEC §19 IDEM-001/002).
 func TestArtifactUploadReplaysTheFinalizedArtifact(t *testing.T) {
@@ -551,8 +592,8 @@ func TestArtifactUploadWithSameKeyOnAnotherRunConflicts(t *testing.T) {
 	}
 }
 
-// Concurrent uploads with one key create at most one artifact (SPEC §19
-// IDEM-003).
+// Concurrent uploads with one key create one artifact and every retry gets
+// the same response once its record is ready (SPEC §19 IDEM-003).
 func TestConcurrentArtifactUploadsWithOneKeyCreateOneArtifact(t *testing.T) {
 	f := newFixture(t)
 	run := f.startRun(t, "concurrent uploads")
@@ -582,16 +623,12 @@ func TestConcurrentArtifactUploadsWithOneKeyCreateOneArtifact(t *testing.T) {
 		if item.err != nil {
 			t.Fatalf("upload failed: %v", item.err)
 		}
-		switch item.status {
-		case http.StatusCreated:
-			var artifact domain.Artifact
-			decode(t, item.body, &artifact)
-			created[artifact.ID] = true
-		case http.StatusConflict:
-			assertConflict(t, item.status, item.body)
-		default:
-			t.Fatalf("upload status = %d: %s", item.status, item.body)
+		if item.status != http.StatusCreated {
+			t.Fatalf("upload status = %d, want 201: %s", item.status, item.body)
 		}
+		var artifact domain.Artifact
+		decode(t, item.body, &artifact)
+		created[artifact.ID] = true
 	}
 	if len(created) != 1 {
 		t.Fatalf("created artifacts = %d, want 1: %v", len(created), created)
