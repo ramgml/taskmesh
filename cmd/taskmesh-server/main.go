@@ -91,7 +91,10 @@ func run() error {
 		MaxEventsPerMinute: cfg.Limits.EventRatePerMinute,
 	})
 	commandService := commands.NewService(pool)
-	artifactService := artifacts.NewService(pool, storage)
+	artifactLimits := artifacts.DefaultLimits()
+	artifactLimits.MaxArtifactBytes = cfg.Artifacts.MaxArtifactBytes
+	artifactLimits = artifactLimits.Normalize()
+	artifactService := artifacts.NewService(pool, storage, artifacts.WithLimits(artifactLimits))
 
 	restHandler := httpapi.New(httpapi.Dependencies{
 		Tasks:     taskService,
@@ -102,11 +105,12 @@ func run() error {
 		Auth:      authenticator,
 		Health:    health,
 		Limits: httpapi.Limits{
-			MaxRequestBytes:    cfg.Limits.MaxRequestBytes,
-			Timeout:            cfg.HTTP.WriteTimeout,
-			RateLimitPerMinute: cfg.Limits.RateLimitPerMinute,
-			RateBurst:          cfg.Limits.RateBurst,
-			MaxArtifactBytes:   cfg.Artifacts.MaxRequestBytes,
+			MaxRequestBytes:         cfg.Limits.MaxRequestBytes,
+			Timeout:                 cfg.HTTP.WriteTimeout,
+			RateLimitPerMinute:      cfg.Limits.RateLimitPerMinute,
+			RateBurst:               cfg.Limits.RateBurst,
+			MaxArtifactBytes:        artifactLimits.MaxArtifactBytes,
+			MaxArtifactRequestBytes: cfg.Artifacts.MaxRequestBytes,
 		},
 		RateLimiter: ratelimit.New(cfg.Limits.RateLimitPerMinute, cfg.Limits.RateBurst),
 	})
@@ -122,7 +126,7 @@ func run() error {
 			MaxRequestBytes:    cfg.Limits.MaxRequestBytes,
 			RateLimitPerMinute: cfg.Limits.RateLimitPerMinute,
 			RateBurst:          cfg.Limits.RateBurst,
-			MaxArtifactBytes:   artifacts.MaxSmallArtifactBytes,
+			MaxArtifactBytes:   artifactLimits.MaxSmallArtifactBytes,
 		},
 		RateLimiter:                ratelimit.New(cfg.Limits.RateLimitPerMinute, cfg.Limits.RateBurst),
 		DisableLocalhostProtection: cfg.HTTP.MCPDisableLocalhostProtection,
