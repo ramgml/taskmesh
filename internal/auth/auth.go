@@ -16,7 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/taskmesh/taskmesh/internal/domain"
 )
@@ -167,9 +166,6 @@ type IdentityStore interface {
 type Authenticator struct {
 	// Store loads the identities.
 	Store IdentityStore
-	// TokenTTL bounds the lifetime of an issued token. Zero means that
-	// the token lives until it is revoked.
-	TokenTTL time.Duration
 }
 
 // Authenticate resolves the identity of a request.

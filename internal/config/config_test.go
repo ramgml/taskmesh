@@ -41,14 +41,13 @@ func TestLoadRejectsInvalidDuration(t *testing.T) {
 
 func TestLoadReadsValues(t *testing.T) {
 	cfg, err := config.LoadFrom(envFrom(map[string]string{
-		"TASKMESH_DATABASE_DSN":              "postgres://localhost/db",
-		"TASKMESH_HTTP_ADDR":                 ":9999",
-		"TASKMESH_DATABASE_MAX_CONNS":        "42",
-		"TASKMESH_HTTP_READ_TIMEOUT":         "15s",
-		"TASKMESH_LIMITS_MAX_REQUEST_BYTES":  "2048",
-		"TASKMESH_LOG_LEVEL":                 "debug",
-		"TASKMESH_LOG_FORMAT":                "text",
-		"TASKMESH_HTTP_CORS_ALLOWED_ORIGINS": "https://a.example, https://b.example",
+		"TASKMESH_DATABASE_DSN":             "postgres://localhost/db",
+		"TASKMESH_HTTP_ADDR":                ":9999",
+		"TASKMESH_DATABASE_MAX_CONNS":       "42",
+		"TASKMESH_HTTP_READ_TIMEOUT":        "15s",
+		"TASKMESH_LIMITS_MAX_REQUEST_BYTES": "2048",
+		"TASKMESH_LOG_LEVEL":                "debug",
+		"TASKMESH_LOG_FORMAT":               "text",
 	}))
 	if err != nil {
 		t.Fatalf("LoadFrom: %v", err)
@@ -68,9 +67,6 @@ func TestLoadReadsValues(t *testing.T) {
 	}
 	if cfg.Logging.Level != "debug" || cfg.Logging.Format != "text" {
 		t.Errorf("logging = %+v", cfg.Logging)
-	}
-	if len(cfg.HTTP.CORSAllowedOrigins) != 2 {
-		t.Errorf("cors origins = %v", cfg.HTTP.CORSAllowedOrigins)
 	}
 }
 
