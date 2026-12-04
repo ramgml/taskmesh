@@ -6,10 +6,11 @@
 #   make race        unit tests with the race detector
 #   make integration PostgreSQL integration tests (requires TEST_DATABASE_URL)
 #   make build       build all binaries into bin/
-#   make smoke       build + run each binary with -version
+#   make smoke       build + print the version of each binary
 #   make check       fmt check, vet, unit tests, race tests
 #   make integration-all  full integration suite (see scripts/integration.sh)
 #   make docker           build the API image
+#   make docker-runner    build the managed runner image
 #   make backup           back up the database and the artifacts
 
 GO ?= go
@@ -19,7 +20,7 @@ LDFLAGS ?= -X github.com/taskmesh/taskmesh/internal/buildinfo.Commit=$(shell git
 
 GO_FILES := $(shell find . -name '*.go' -not -path './bin/*')
 
-.PHONY: all fmt fmt-check vet test race integration build smoke check tidy clean docker backup restore
+.PHONY: all fmt fmt-check vet test race integration build smoke check tidy clean docker docker-runner backup restore
 
 all: check
 
@@ -48,11 +49,13 @@ build:
 	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-server ./cmd/taskmesh-server
 	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-mcp ./cmd/taskmesh-mcp
 	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-admin ./cmd/taskmesh-admin
+	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-runner ./cmd/taskmesh-runner
 
 smoke: build
 	./$(BIN_DIR)/taskmesh-server -version
 	./$(BIN_DIR)/taskmesh-mcp -version
-	./$(BIN_DIR)/taskmesh-admin -version
+	./$(BIN_DIR)/taskmesh-admin version
+	./$(BIN_DIR)/taskmesh-runner -version
 
 check: fmt-check vet test race
 
@@ -61,6 +64,9 @@ tidy:
 
 docker:
 	docker build -f deploy/Dockerfile -t taskmesh:local .
+
+docker-runner:
+	docker build --target runner -f deploy/Dockerfile -t taskmesh-runner:local .
 
 backup:
 	./scripts/backup.sh
