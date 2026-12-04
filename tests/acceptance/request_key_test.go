@@ -326,8 +326,10 @@ func TestRequestKeyMatrix(t *testing.T) {
 //
 // Публичная one-shot операция — REST multipart upload
 // POST /v1/runs/{id}/artifacts, поэтому сценарий идёт через HTTP: ключ
-// передаётся заголовком X-Request-Key, а сохранённым ответом считается
-// finalized-артефакт (SPEC IDEM-001, ART-001, ACC-023).
+// передаётся заголовком X-Request-Key. Сохранённый ответ — снимок создания
+// (staged), а replay возвращает текущее состояние того же артефакта, то
+// есть finalized-артефакт после успешной one-shot операции
+// (SPEC IDEM-001, ART-001, ACC-023).
 //
 // Для replay и обоих конфликтов проверяется не только код ответа, но и
 // отсутствие мутаций: второй artifact, второй файл в storage и новые
