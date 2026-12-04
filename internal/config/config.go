@@ -1,0 +1,377 @@
+// Package config loads and validates the TaskMesh server configuration.
+//
+// Invalid configuration MUST fail before the listener is opened.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config is the validated server configuration.
+type Config struct {
+	// HTTP holds the listener and middleware settings.
+	HTTP HTTPConfig
+	// Database holds the PostgreSQL connection settings.
+	Database DatabaseConfig
+	// Auth holds the authentication settings.
+	Auth AuthConfig
+	// Artifacts holds the artifact storage settings.
+	Artifacts ArtifactConfig
+	// Limits holds the request, event and rate limits.
+	Limits LimitsConfig
+	// Logging holds the structured logging settings.
+	Logging LoggingConfig
+}
+
+// HTTPConfig configures the HTTP listener.
+type HTTPConfig struct {
+	// Addr is the listen address, for example ":8080".
+	Addr string
+	// ReadTimeout bounds reading a request.
+	ReadTimeout time.Duration
+	// WriteTimeout bounds writing a response.
+	WriteTimeout time.Duration
+	// IdleTimeout bounds keep-alive connections.
+	IdleTimeout time.Duration
+	// ShutdownTimeout bounds graceful shutdown.
+	ShutdownTimeout time.Duration
+	// CORSAllowedOrigins lists allowed browser origins. Empty disables CORS.
+	CORSAllowedOrigins []string
+	// TrustedProxies lists proxies whose forwarded headers are trusted.
+	TrustedProxies []string
+	// MCPDisableLocalhostProtection turns off the DNS rebinding protection
+	// of the MCP transport. The protection rejects a request whose Host is
+	// not a loopback address while the server listens on the loopback: it
+	// is meant for a local server only. A published server behind a reverse
+	// proxy has to turn it off, otherwise the MCP profile rejects every
+	// request with a public host name.
+	MCPDisableLocalhostProtection bool
+}
+
+// DatabaseConfig configures the PostgreSQL connection.
+type DatabaseConfig struct {
+	// DSN is the connection string.
+	DSN string
+	// MaxConns bounds the pool size.
+	MaxConns int32
+	// MinConns is the minimum pooled connection count.
+	MinConns int32
+	// ConnectTimeout bounds the initial connection attempt.
+	ConnectTimeout time.Duration
+	// HealthCheckPeriod is the pool health check interval.
+	HealthCheckPeriod time.Duration
+	// MaxConnLifetime bounds the lifetime of a pooled connection.
+	MaxConnLifetime time.Duration
+}
+
+// AuthConfig configures authentication.
+type AuthConfig struct {
+	// TokenBytes is the entropy of a generated bearer token.
+	TokenBytes int
+	// TokenPrefix is prepended to generated tokens.
+	TokenPrefix string
+	// TokenTTL is the lifetime of an issued token. Zero means unlimited.
+	TokenTTL time.Duration
+	// BearerRealm is used in WWW-Authenticate challenges.
+	BearerRealm string
+}
+
+// ArtifactConfig configures artifact storage.
+type ArtifactConfig struct {
+	// RootDir is the directory holding artifact content.
+	RootDir string
+	// MaxRequestBytes bounds a single upload request.
+	MaxRequestBytes int64
+	// MaxArtifactBytes bounds a single artifact.
+	MaxArtifactBytes int64
+	// MaxRunBytes bounds the total size of artifacts of one run.
+	MaxRunBytes int64
+	// MaxProjectBytes bounds the total size of artifacts of one project.
+	MaxProjectBytes int64
+	// MaxDownloadBytes bounds a single MCP download.
+	MaxDownloadBytes int64
+	// StagedTTL is the retention of staged, not finalized content.
+	StagedTTL time.Duration
+}
+
+// LimitsConfig configures the request, event and rate limits.
+type LimitsConfig struct {
+	// MaxRequestBytes bounds the body of a single request.
+	MaxRequestBytes int64
+	// MaxEventBytes bounds a single progress event.
+	MaxEventBytes int64
+	// MaxEventsPerRun bounds the number of progress events of one run.
+	MaxEventsPerRun int
+	// EventRatePerMinute bounds the progress event rate of one run.
+	EventRatePerMinute int
+	// RateLimitPerMinute bounds the requests of one agent identity.
+	RateLimitPerMinute int
+	// RateBurst is the burst size of the rate limiter.
+	RateBurst int
+}
+
+// LoggingConfig configures structured logging.
+type LoggingConfig struct {
+	// Level is the minimum log level: debug, info, warn or error.
+	Level string
+	// Format is "json" or "text".
+	Format string
+}
+
+// Default returns the default configuration.
+func Default() Config {
+	return Config{
+		HTTP: HTTPConfig{
+			Addr:            ":8080",
+			ReadTimeout:     30 * time.Second,
+			WriteTimeout:    60 * time.Second,
+			IdleTimeout:     120 * time.Second,
+			ShutdownTimeout: 20 * time.Second,
+		},
+		Database: DatabaseConfig{
+			MaxConns:          20,
+			MinConns:          2,
+			ConnectTimeout:    10 * time.Second,
+			HealthCheckPeriod: 30 * time.Second,
+			MaxConnLifetime:   time.Hour,
+		},
+		Auth: AuthConfig{
+			TokenBytes:  32,
+			TokenPrefix: "tm_",
+			BearerRealm: "taskmesh",
+		},
+		Artifacts: ArtifactConfig{
+			RootDir:          "/var/lib/taskmesh/artifacts",
+			MaxRequestBytes:  32 << 20,
+			MaxArtifactBytes: 16 << 20,
+			MaxRunBytes:      64 << 20,
+			MaxProjectBytes:  1024 << 20,
+			MaxDownloadBytes: 4 << 20,
+			StagedTTL:        24 * time.Hour,
+		},
+		Limits: LimitsConfig{
+			MaxRequestBytes:    1 << 20,
+			MaxEventBytes:      64 << 10,
+			MaxEventsPerRun:    1000,
+			EventRatePerMinute: 120,
+			RateLimitPerMinute: 600,
+			RateBurst:          60,
+		},
+		Logging: LoggingConfig{Level: "info", Format: "json"},
+	}
+}
+
+// Load reads the configuration from the environment and validates it.
+//
+// Environment variables use the TASKMESH_ prefix.
+func Load() (Config, error) {
+	return LoadFrom(os.LookupEnv)
+}
+
+// LookupFunc reads an environment variable.
+type LookupFunc func(string) (string, bool)
+
+// LoadFrom reads the configuration from the given lookup function.
+func LoadFrom(lookup LookupFunc) (Config, error) {
+	cfg := Default()
+	var errs []error
+
+	str := func(name string, target *string) {
+		if value, ok := lookup("TASKMESH_" + name); ok {
+			*target = value
+		}
+	}
+	dur := func(name string, target *time.Duration) {
+		value, ok := lookup("TASKMESH_" + name)
+		if !ok {
+			return
+		}
+		parsed, err := time.ParseDuration(value)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("TASKMESH_%s: %w", name, err))
+			return
+		}
+		*target = parsed
+	}
+	num := func(name string, target *int) {
+		value, ok := lookup("TASKMESH_" + name)
+		if !ok {
+			return
+		}
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("TASKMESH_%s: %w", name, err))
+			return
+		}
+		*target = parsed
+	}
+	num32 := func(name string, target *int32) {
+		value, ok := lookup("TASKMESH_" + name)
+		if !ok {
+			return
+		}
+		parsed, err := strconv.ParseInt(value, 10, 32)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("TASKMESH_%s: %w", name, err))
+			return
+		}
+		*target = int32(parsed)
+	}
+	num64 := func(name string, target *int64) {
+		value, ok := lookup("TASKMESH_" + name)
+		if !ok {
+			return
+		}
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("TASKMESH_%s: %w", name, err))
+			return
+		}
+		*target = parsed
+	}
+	flag := func(name string, target *bool) {
+		value, ok := lookup("TASKMESH_" + name)
+		if !ok {
+			return
+		}
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("TASKMESH_%s: %w", name, err))
+			return
+		}
+		*target = parsed
+	}
+	list := func(name string, target *[]string) {
+		value, ok := lookup("TASKMESH_" + name)
+		if !ok {
+			return
+		}
+		*target = splitList(value)
+	}
+
+	str("HTTP_ADDR", &cfg.HTTP.Addr)
+	dur("HTTP_READ_TIMEOUT", &cfg.HTTP.ReadTimeout)
+	dur("HTTP_WRITE_TIMEOUT", &cfg.HTTP.WriteTimeout)
+	dur("HTTP_IDLE_TIMEOUT", &cfg.HTTP.IdleTimeout)
+	dur("HTTP_SHUTDOWN_TIMEOUT", &cfg.HTTP.ShutdownTimeout)
+	list("HTTP_CORS_ALLOWED_ORIGINS", &cfg.HTTP.CORSAllowedOrigins)
+	list("HTTP_TRUSTED_PROXIES", &cfg.HTTP.TrustedProxies)
+	flag("HTTP_MCP_DISABLE_LOCALHOST_PROTECTION", &cfg.HTTP.MCPDisableLocalhostProtection)
+
+	str("DATABASE_DSN", &cfg.Database.DSN)
+	num32("DATABASE_MAX_CONNS", &cfg.Database.MaxConns)
+	num32("DATABASE_MIN_CONNS", &cfg.Database.MinConns)
+	dur("DATABASE_CONNECT_TIMEOUT", &cfg.Database.ConnectTimeout)
+	dur("DATABASE_HEALTH_CHECK_PERIOD", &cfg.Database.HealthCheckPeriod)
+	dur("DATABASE_MAX_CONN_LIFETIME", &cfg.Database.MaxConnLifetime)
+
+	num("AUTH_TOKEN_BYTES", &cfg.Auth.TokenBytes)
+	str("AUTH_TOKEN_PREFIX", &cfg.Auth.TokenPrefix)
+	dur("AUTH_TOKEN_TTL", &cfg.Auth.TokenTTL)
+	str("AUTH_BEARER_REALM", &cfg.Auth.BearerRealm)
+
+	str("ARTIFACTS_ROOT_DIR", &cfg.Artifacts.RootDir)
+	num64("ARTIFACTS_MAX_REQUEST_BYTES", &cfg.Artifacts.MaxRequestBytes)
+	num64("ARTIFACTS_MAX_ARTIFACT_BYTES", &cfg.Artifacts.MaxArtifactBytes)
+	num64("ARTIFACTS_MAX_RUN_BYTES", &cfg.Artifacts.MaxRunBytes)
+	num64("ARTIFACTS_MAX_PROJECT_BYTES", &cfg.Artifacts.MaxProjectBytes)
+	num64("ARTIFACTS_MAX_DOWNLOAD_BYTES", &cfg.Artifacts.MaxDownloadBytes)
+	dur("ARTIFACTS_STAGED_TTL", &cfg.Artifacts.StagedTTL)
+
+	num64("LIMITS_MAX_REQUEST_BYTES", &cfg.Limits.MaxRequestBytes)
+	num64("LIMITS_MAX_EVENT_BYTES", &cfg.Limits.MaxEventBytes)
+	num("LIMITS_MAX_EVENTS_PER_RUN", &cfg.Limits.MaxEventsPerRun)
+	num("LIMITS_EVENT_RATE_PER_MINUTE", &cfg.Limits.EventRatePerMinute)
+	num("LIMITS_RATE_LIMIT_PER_MINUTE", &cfg.Limits.RateLimitPerMinute)
+	num("LIMITS_RATE_BURST", &cfg.Limits.RateBurst)
+
+	str("LOG_LEVEL", &cfg.Logging.Level)
+	str("LOG_FORMAT", &cfg.Logging.Format)
+
+	if err := cfg.Validate(); err != nil {
+		errs = append(errs, err)
+	}
+	return cfg, errors.Join(errs...)
+}
+
+// Validate checks the configuration for consistency.
+func (c Config) Validate() error {
+	var errs []error
+
+	if strings.TrimSpace(c.HTTP.Addr) == "" {
+		errs = append(errs, errors.New("HTTP_ADDR must not be empty"))
+	}
+	if strings.TrimSpace(c.Database.DSN) == "" {
+		errs = append(errs, errors.New("DATABASE_DSN must not be empty"))
+	}
+	if c.Database.MaxConns < 1 {
+		errs = append(errs, errors.New("DATABASE_MAX_CONNS must be at least 1"))
+	}
+	if c.Database.MinConns < 0 || c.Database.MinConns > c.Database.MaxConns {
+		errs = append(errs, errors.New("DATABASE_MIN_CONNS must be between 0 and DATABASE_MAX_CONNS"))
+	}
+	if c.Auth.TokenBytes < 16 {
+		errs = append(errs, errors.New("AUTH_TOKEN_BYTES must be at least 16"))
+	}
+	if strings.TrimSpace(c.Artifacts.RootDir) == "" {
+		errs = append(errs, errors.New("ARTIFACTS_ROOT_DIR must not be empty"))
+	}
+	if c.Artifacts.MaxArtifactBytes > c.Artifacts.MaxRequestBytes {
+		errs = append(errs, errors.New("ARTIFACTS_MAX_ARTIFACT_BYTES must not exceed ARTIFACTS_MAX_REQUEST_BYTES"))
+	}
+	if c.Artifacts.MaxRunBytes < c.Artifacts.MaxArtifactBytes {
+		errs = append(errs, errors.New("ARTIFACTS_MAX_RUN_BYTES must not be smaller than ARTIFACTS_MAX_ARTIFACT_BYTES"))
+	}
+	if c.Limits.MaxRequestBytes < 1 {
+		errs = append(errs, errors.New("LIMITS_MAX_REQUEST_BYTES must be positive"))
+	}
+	if c.Limits.MaxEventBytes < 1 {
+		errs = append(errs, errors.New("LIMITS_MAX_EVENT_BYTES must be positive"))
+	}
+	if c.Limits.MaxEventsPerRun < 1 {
+		errs = append(errs, errors.New("LIMITS_MAX_EVENTS_PER_RUN must be positive"))
+	}
+	if c.Limits.EventRatePerMinute < 1 {
+		errs = append(errs, errors.New("LIMITS_EVENT_RATE_PER_MINUTE must be positive"))
+	}
+	if c.Limits.RateLimitPerMinute < 1 {
+		errs = append(errs, errors.New("LIMITS_RATE_LIMIT_PER_MINUTE must be positive"))
+	}
+	if c.Limits.RateBurst < 1 {
+		errs = append(errs, errors.New("LIMITS_RATE_BURST must be positive"))
+	}
+	if !validLogLevel(c.Logging.Level) {
+		errs = append(errs, fmt.Errorf("LOG_LEVEL %q is not supported", c.Logging.Level))
+	}
+	if c.Logging.Format != "json" && c.Logging.Format != "text" {
+		errs = append(errs, fmt.Errorf("LOG_FORMAT %q is not supported", c.Logging.Format))
+	}
+
+	return errors.Join(errs...)
+}
+
+func validLogLevel(level string) bool {
+	switch strings.ToLower(level) {
+	case "debug", "info", "warn", "error":
+		return true
+	default:
+		return false
+	}
+}
+
+func splitList(value string) []string {
+	parts := strings.Split(value, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}

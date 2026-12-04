@@ -1,0 +1,26 @@
+# Systemd unit of the TaskMesh API server on a VPS.
+#
+# The PostgreSQL runs in Docker and is published on the loopback only, so the
+# service depends on Docker. The environment file holds the secrets and must
+# not be readable by everyone.
+[Unit]
+Description=TaskMesh API server
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=taskmesh
+Group=taskmesh
+WorkingDirectory=/var/lib/taskmesh
+EnvironmentFile=/etc/taskmesh/taskmesh.env
+ExecStart=/opt/taskmesh/bin/taskmesh-server
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/taskmesh
+
+[Install]
+WantedBy=multi-user.target

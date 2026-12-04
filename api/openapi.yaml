@@ -1,0 +1,1373 @@
+openapi: 3.1.0
+info:
+  title: TaskMesh API
+  version: "1.0.0"
+  description: |
+    Harness-neutral task server of TaskMesh.
+
+    The API is versioned and transports the same model as the Remote MCP
+    profile. Every command accepts a request key that makes the command
+    idempotent, and every error carries a stable machine readable code.
+servers:
+  - url: https://taskmesh.example.com
+    description: Production deployment
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: tasks
+  - name: runs
+  - name: artifacts
+  - name: events
+  - name: health
+
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: The process is alive.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+
+  /readyz:
+    get:
+      tags: [health]
+      summary: Readiness probe
+      security: []
+      responses:
+        "200":
+          description: The service is ready.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+        "503":
+          description: The service is not ready.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+
+  /v1/tasks:
+    post:
+      tags: [tasks]
+      summary: Create a task
+      parameters:
+        - $ref: "#/components/parameters/RequestKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TaskCreateRequest"
+      responses:
+        "201":
+          description: The created task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "409":
+          $ref: "#/components/responses/Error"
+    get:
+      tags: [tasks]
+      summary: List the tasks of the project
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: array
+            items:
+              $ref: "#/components/schemas/TaskStatus"
+        - name: parent_task_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: only_subtasks
+          in: query
+          schema:
+            type: boolean
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: A page of tasks.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskList"
+
+  /v1/tasks/{id}:
+    parameters:
+      - $ref: "#/components/parameters/TaskID"
+    get:
+      tags: [tasks]
+      summary: Get a task with its scheduling diagnostics
+      responses:
+        "200":
+          description: The task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskDetail"
+        "404":
+          $ref: "#/components/responses/Error"
+    patch:
+      tags: [tasks]
+      summary: Create a new revision of a task
+      parameters:
+        - $ref: "#/components/parameters/RequestKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TaskUpdateRequest"
+      responses:
+        "200":
+          description: The updated task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/tasks/{id}/subtasks:
+    parameters:
+      - $ref: "#/components/parameters/TaskID"
+    post:
+      tags: [tasks]
+      summary: Create a subtask
+      parameters:
+        - $ref: "#/components/parameters/RequestKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TaskCreateRequest"
+      responses:
+        "201":
+          description: The created subtask.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/tasks/{id}/dependencies:
+    parameters:
+      - $ref: "#/components/parameters/TaskID"
+    post:
+      tags: [tasks]
+      summary: Add a dependency of a task
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [depends_on_id]
+              properties:
+                depends_on_id:
+                  type: string
+                  format: uuid
+      responses:
+        "200":
+          description: The updated task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "409":
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [tasks]
+      summary: Remove a dependency of a task
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [depends_on_id]
+              properties:
+                depends_on_id:
+                  type: string
+                  format: uuid
+      responses:
+        "200":
+          description: The updated task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+
+  /v1/tasks/{id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/TaskID"
+      - $ref: "#/components/parameters/RequestKey"
+    post:
+      tags: [tasks]
+      summary: Cancel a task
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+      responses:
+        "200":
+          description: The cancelled task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/tasks/{id}/resolve:
+    parameters:
+      - $ref: "#/components/parameters/TaskID"
+      - $ref: "#/components/parameters/RequestKey"
+    post:
+      tags: [tasks]
+      summary: Resolve a blocked task
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                decision:
+                  type: string
+      responses:
+        "200":
+          description: The resolved task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/tasks/{id}/requeue:
+    parameters:
+      - $ref: "#/components/parameters/TaskID"
+      - $ref: "#/components/parameters/RequestKey"
+    post:
+      tags: [tasks]
+      summary: Requeue a failed, cancelled or blocked task
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                additional_attempts:
+                  type: integer
+                  minimum: 0
+                reason:
+                  type: string
+      responses:
+        "200":
+          description: The requeued task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/tasks/{id}/review:
+    parameters:
+      - $ref: "#/components/parameters/TaskID"
+      - $ref: "#/components/parameters/RequestKey"
+    post:
+      tags: [tasks]
+      summary: Approve a result or request changes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReviewRequest"
+      responses:
+        "200":
+          description: The review result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReviewResult"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/claims:
+    post:
+      tags: [runs]
+      summary: Claim a task
+      parameters:
+        - $ref: "#/components/parameters/RequestKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClaimRequest"
+      responses:
+        "200":
+          description: The claimed run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClaimResult"
+        "204":
+          description: No task was available.
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/runs/{id}/heartbeat:
+    parameters:
+      - $ref: "#/components/parameters/RunID"
+      - $ref: "#/components/parameters/RequestKey"
+    post:
+      tags: [runs]
+      summary: Extend the lease of a run
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                fencing_token:
+                  type: integer
+                  format: int64
+                lease_seconds:
+                  type: integer
+                  minimum: 1
+      responses:
+        "200":
+          description: The run with its new lease.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HeartbeatResult"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/runs/{id}/events:
+    parameters:
+      - $ref: "#/components/parameters/RunID"
+    post:
+      tags: [runs]
+      summary: Add a progress event
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                fencing_token:
+                  type: integer
+                  format: int64
+                client_event_id:
+                  type: string
+                message:
+                  type: string
+                data:
+                  type: object
+                  additionalProperties: true
+                renew_lease:
+                  type: boolean
+                lease_seconds:
+                  type: integer
+                  minimum: 1
+      responses:
+        "201":
+          description: The stored event.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Event"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/runs/{id}/complete:
+    parameters:
+      - $ref: "#/components/parameters/RunID"
+      - $ref: "#/components/parameters/RequestKey"
+    post:
+      tags: [runs]
+      summary: Complete a run
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompleteRequest"
+      responses:
+        "200":
+          description: The terminal state of the task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TerminalResult"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/runs/{id}/fail:
+    parameters:
+      - $ref: "#/components/parameters/RunID"
+      - $ref: "#/components/parameters/RequestKey"
+    post:
+      tags: [runs]
+      summary: Report a failure of a run
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [error]
+              properties:
+                fencing_token:
+                  type: integer
+                  format: int64
+                error:
+                  $ref: "#/components/schemas/RunError"
+      responses:
+        "200":
+          description: The terminal state of the task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TerminalResult"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/runs/{id}/block:
+    parameters:
+      - $ref: "#/components/parameters/RunID"
+      - $ref: "#/components/parameters/RequestKey"
+    post:
+      tags: [runs]
+      summary: Ask for an intervention
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                fencing_token:
+                  type: integer
+                  format: int64
+                reason:
+                  type: string
+      responses:
+        "200":
+          description: The terminal state of the task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TerminalResult"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/runs/{id}/release:
+    parameters:
+      - $ref: "#/components/parameters/RunID"
+      - $ref: "#/components/parameters/RequestKey"
+    post:
+      tags: [runs]
+      summary: Return a task to the queue
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                fencing_token:
+                  type: integer
+                  format: int64
+                reason:
+                  type: string
+      responses:
+        "200":
+          description: The terminal state of the task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TerminalResult"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/runs/{id}/git-handoff:
+    parameters:
+      - $ref: "#/components/parameters/RunID"
+    get:
+      tags: [runs]
+      summary: Get the Git handoff of a run
+      responses:
+        "200":
+          description: The handoff without credentials.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitHandoff"
+        "404":
+          $ref: "#/components/responses/Error"
+
+  /v1/runs/{id}/artifacts:
+    parameters:
+      - $ref: "#/components/parameters/RunID"
+    post:
+      tags: [artifacts]
+      summary: Upload an artifact
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                name:
+                  type: string
+                media_type:
+                  type: string
+                sha256:
+                  type: string
+                fencing_token:
+                  type: integer
+                  format: int64
+      responses:
+        "201":
+          description: The finalized artifact.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Artifact"
+        "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/artifacts/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      tags: [artifacts]
+      summary: Get the metadata of an artifact
+      responses:
+        "200":
+          description: The artifact metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Artifact"
+        "404":
+          $ref: "#/components/responses/Error"
+
+  /v1/artifacts/{id}/content:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      tags: [artifacts]
+      summary: Download the content of an artifact
+      responses:
+        "200":
+          description: The immutable content.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "404":
+          $ref: "#/components/responses/Error"
+
+  /v1/events:
+    get:
+      tags: [events]
+      summary: Read the events of the project incrementally
+      parameters:
+        - name: after
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: task_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: run_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+      responses:
+        "200":
+          description: A page of events.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Event"
+                  next_cursor:
+                    type: integer
+                    format: int64
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+
+  parameters:
+    TaskID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RunID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RequestKey:
+      name: X-Request-Key
+      in: header
+      required: false
+      description: The idempotency key of the command.
+      schema:
+        type: string
+        maxLength: 200
+
+  responses:
+    Error:
+      description: The command failed.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+  schemas:
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        checks:
+          type: object
+          additionalProperties:
+            type: string
+
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: The stable machine readable error code.
+          example: task_not_claimable
+        message:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+
+    TaskStatus:
+      type: string
+      enum: [pending, ready, running, blocked, review, done, failed, cancelled]
+
+    ExecutionPolicy:
+      type: string
+      enum: [any, managed]
+
+    ReviewPolicy:
+      type: string
+      enum: [none, required]
+
+    WorkspaceMode:
+      type: string
+      enum: [none, read, write]
+
+    AssignmentPolicy:
+      type: string
+      enum: [any, prefer_original, original_only]
+
+    Capability:
+      type: string
+      enum: [managed_execution, http]
+
+    Task:
+      type: object
+      required: [id, revision, project_id, title, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        revision:
+          type: integer
+          format: int64
+        project_id:
+          type: string
+          format: uuid
+        parent_task_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        instructions:
+          type: string
+        acceptance_criteria:
+          type: array
+          items:
+            type: string
+        status:
+          $ref: "#/components/schemas/TaskStatus"
+        priority:
+          type: integer
+        required_capabilities:
+          type: array
+          items:
+            $ref: "#/components/schemas/Capability"
+        execution_policy:
+          $ref: "#/components/schemas/ExecutionPolicy"
+        review_policy:
+          $ref: "#/components/schemas/ReviewPolicy"
+        workspace_mode:
+          $ref: "#/components/schemas/WorkspaceMode"
+        exclusive_resources:
+          type: array
+          items:
+            type: string
+        max_attempts:
+          type: integer
+        failed_attempts:
+          type: integer
+        lease_seconds:
+          type: integer
+        available_at:
+          type: string
+          format: date-time
+        current_run_id:
+          type: string
+          format: uuid
+        fencing_seq:
+          type: integer
+          format: int64
+        assignment_policy:
+          $ref: "#/components/schemas/AssignmentPolicy"
+        preferred_agent_id:
+          type: string
+          format: uuid
+        preferred_until:
+          type: string
+          format: date-time
+        git_profile_id:
+          type: string
+          format: uuid
+        base_commit:
+          type: string
+        created_by:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    TaskDetail:
+      type: object
+      required: [task]
+      properties:
+        task:
+          $ref: "#/components/schemas/Task"
+        diagnostics:
+          $ref: "#/components/schemas/SchedulingDiagnostics"
+        dependencies:
+          type: array
+          items:
+            type: string
+            format: uuid
+        subtasks:
+          type: array
+          items:
+            type: string
+            format: uuid
+
+    SchedulingDiagnostics:
+      type: object
+      properties:
+        ready:
+          type: boolean
+        managed_only:
+          type: boolean
+        blocked_by:
+          type: array
+          items:
+            type: string
+            format: uuid
+        unmet_capabilities:
+          type: array
+          items:
+            $ref: "#/components/schemas/Capability"
+        available_at:
+          type: string
+          format: date-time
+
+    TaskList:
+      type: object
+      properties:
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/Task"
+        next_cursor:
+          type: string
+
+    TaskCreateRequest:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+        instructions:
+          type: string
+        acceptance_criteria:
+          type: array
+          items:
+            type: string
+        depends_on:
+          type: array
+          items:
+            type: string
+            format: uuid
+        priority:
+          type: integer
+        required_capabilities:
+          type: array
+          items:
+            $ref: "#/components/schemas/Capability"
+        execution_policy:
+          $ref: "#/components/schemas/ExecutionPolicy"
+        review_policy:
+          $ref: "#/components/schemas/ReviewPolicy"
+        workspace_mode:
+          $ref: "#/components/schemas/WorkspaceMode"
+        exclusive_resources:
+          type: array
+          items:
+            type: string
+        max_attempts:
+          type: integer
+        lease_seconds:
+          type: integer
+        available_at:
+          type: string
+          format: date-time
+        context:
+          type: object
+          additionalProperties: true
+        git_profile_id:
+          type: string
+          format: uuid
+        base_commit:
+          type: string
+        assignment_policy:
+          $ref: "#/components/schemas/AssignmentPolicy"
+        preferred_agent_id:
+          type: string
+          format: uuid
+        preferred_until:
+          type: string
+          format: date-time
+        integration_manifest:
+          $ref: "#/components/schemas/IntegrationManifest"
+        request_key:
+          type: string
+
+    TaskUpdateRequest:
+      type: object
+      required: [expected_revision]
+      properties:
+        expected_revision:
+          type: integer
+          format: int64
+        title:
+          type: string
+        instructions:
+          type: string
+        acceptance_criteria:
+          type: array
+          items:
+            type: string
+        priority:
+          type: integer
+        required_capabilities:
+          type: array
+          items:
+            $ref: "#/components/schemas/Capability"
+        execution_policy:
+          $ref: "#/components/schemas/ExecutionPolicy"
+        review_policy:
+          $ref: "#/components/schemas/ReviewPolicy"
+        workspace_mode:
+          $ref: "#/components/schemas/WorkspaceMode"
+        exclusive_resources:
+          type: array
+          items:
+            type: string
+        max_attempts:
+          type: integer
+        available_at:
+          type: string
+          format: date-time
+        context:
+          type: object
+          additionalProperties: true
+        git_profile_id:
+          type: string
+          format: uuid
+        base_commit:
+          type: string
+        assignment_policy:
+          $ref: "#/components/schemas/AssignmentPolicy"
+        preferred_agent_id:
+          type: string
+          format: uuid
+        preferred_until:
+          type: string
+          format: date-time
+        integration_manifest:
+          $ref: "#/components/schemas/IntegrationManifest"
+        request_key:
+          type: string
+
+    IntegrationManifest:
+      type: object
+      description: |
+        The self reported manifest of a multi-input integration commit. The
+        server checks the composition of the manifest, the ancestry and the
+        checks stay the responsibility of the reviewer or the CI.
+      required: [input_results, target_base_commit, integration_commit]
+      properties:
+        input_results:
+          type: array
+          items:
+            type: object
+            required: [run_id, head_commit]
+            properties:
+              run_id:
+                type: string
+                format: uuid
+              head_commit:
+                type: string
+        target_base_commit:
+          type: string
+        integration_commit:
+          type: string
+        checks:
+          type: array
+          items:
+            type: string
+        verification:
+          type: string
+          enum: [self_reported, runner_attested]
+
+    WorkspaceBinding:
+      type: object
+      required: [host_id, workspace_id]
+      properties:
+        host_id:
+          type: string
+        workspace_id:
+          type: string
+        client_instance_id:
+          type: string
+
+    ClaimRequest:
+      type: object
+      properties:
+        task_id:
+          type: string
+          format: uuid
+        workspace:
+          $ref: "#/components/schemas/WorkspaceBinding"
+        client_instance_id:
+          type: string
+        required_capabilities:
+          type: array
+          items:
+            $ref: "#/components/schemas/Capability"
+        execution_policies:
+          type: array
+          description: |
+            Narrows the claim to the tasks of the given execution policies. A
+            managed runner asks for the managed tasks only.
+          items:
+            $ref: "#/components/schemas/ExecutionPolicy"
+        request_key:
+          type: string
+
+    ClaimResult:
+      type: object
+      required: [claimed]
+      properties:
+        claimed:
+          type: boolean
+        reason:
+          type: string
+        task:
+          $ref: "#/components/schemas/Task"
+        run:
+          $ref: "#/components/schemas/Run"
+        handoff:
+          $ref: "#/components/schemas/GitHandoff"
+
+    Run:
+      type: object
+      required: [id, task_id, attempt, fencing_token, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        task_id:
+          type: string
+          format: uuid
+        task_revision:
+          type: integer
+          format: int64
+        agent_id:
+          type: string
+          format: uuid
+        attempt:
+          type: integer
+        fencing_token:
+          type: integer
+          format: int64
+        status:
+          type: string
+          enum: [active, succeeded, failed, blocked, released, expired, cancelled]
+        lease_expires_at:
+          type: string
+          format: date-time
+        continuation_of:
+          type: string
+          format: uuid
+        review_id:
+          type: string
+          format: uuid
+        verification_level:
+          type: string
+          enum: [self_reported, runner_attested]
+        handoff:
+          $ref: "#/components/schemas/GitHandoff"
+
+    GitHandoff:
+      type: object
+      properties:
+        git_profile_id:
+          type: string
+          format: uuid
+        source_remote:
+          type: string
+        result_remote:
+          type: string
+        target_branch:
+          type: string
+        result_ref:
+          type: string
+        base_commit:
+          type: string
+        delivery:
+          type: string
+          enum: [remote, bundle]
+
+    GitResult:
+      type: object
+      required: [git_profile_id, base_commit, head_commit, result_ref, target_branch]
+      properties:
+        kind:
+          type: string
+        delivery:
+          type: string
+          enum: [remote, bundle]
+        git_profile_id:
+          type: string
+          format: uuid
+        base_commit:
+          type: string
+        head_commit:
+          type: string
+        result_ref:
+          type: string
+        target_branch:
+          type: string
+        bundle_artifact_id:
+          type: string
+          format: uuid
+        input_results:
+          type: array
+          items:
+            type: object
+            properties:
+              run_id:
+                type: string
+                format: uuid
+              head_commit:
+                type: string
+        integration:
+          type: object
+          additionalProperties: true
+        checks:
+          type: array
+          items:
+            type: string
+        verification:
+          type: string
+          enum: [self_reported, runner_attested]
+
+    ArtifactRef:
+      type: object
+      required: [artifact_id, run_id, name]
+      properties:
+        artifact_id:
+          type: string
+          format: uuid
+        run_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        media_type:
+          type: string
+        size:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+
+    Check:
+      type: object
+      properties:
+        name:
+          type: string
+        status:
+          type: string
+        details:
+          type: string
+
+    RunResult:
+      type: object
+      properties:
+        outcome:
+          type: string
+        summary:
+          type: string
+        checks:
+          type: array
+          items:
+            $ref: "#/components/schemas/Check"
+        artifacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArtifactRef"
+        git:
+          $ref: "#/components/schemas/GitResult"
+
+    RunError:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        retryable:
+          type: boolean
+
+    CompleteRequest:
+      type: object
+      properties:
+        fencing_token:
+          type: integer
+          format: int64
+        result:
+          $ref: "#/components/schemas/RunResult"
+        request_key:
+          type: string
+
+    TerminalResult:
+      type: object
+      properties:
+        run:
+          $ref: "#/components/schemas/Run"
+        task:
+          $ref: "#/components/schemas/Task"
+        status:
+          $ref: "#/components/schemas/TaskStatus"
+
+    HeartbeatResult:
+      type: object
+      properties:
+        run:
+          $ref: "#/components/schemas/Run"
+        lease_expires_at:
+          type: string
+          format: date-time
+
+    Event:
+      type: object
+      properties:
+        cursor:
+          type: integer
+          format: int64
+        task_id:
+          type: string
+          format: uuid
+        run_id:
+          type: string
+          format: uuid
+        agent_id:
+          type: string
+          format: uuid
+        type:
+          type: string
+        data:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+
+    ReviewFinding:
+      type: object
+      required: [id, severity, body]
+      properties:
+        id:
+          type: string
+          format: uuid
+        severity:
+          type: string
+        path:
+          type: string
+        line:
+          type: integer
+        body:
+          type: string
+        required:
+          type: boolean
+
+    ReviewRequest:
+      type: object
+      required: [run_id, decision]
+      properties:
+        run_id:
+          type: string
+          format: uuid
+        task_revision:
+          type: integer
+          format: int64
+        head_commit:
+          type: string
+        decision:
+          type: string
+          enum: [approved, changes_requested]
+        summary:
+          type: string
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReviewFinding"
+        request_key:
+          type: string
+
+    ReviewResult:
+      type: object
+      properties:
+        task:
+          $ref: "#/components/schemas/Task"
+        review:
+          type: object
+          additionalProperties: true
+
+    Artifact:
+      type: object
+      required: [id, run_id, name, size, sha256, state]
+      properties:
+        id:
+          type: string
+          format: uuid
+        run_id:
+          type: string
+          format: uuid
+        project_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        media_type:
+          type: string
+        size:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+        state:
+          type: string
+          enum: [staged, finalized]
+        created_at:
+          type: string
+          format: date-time

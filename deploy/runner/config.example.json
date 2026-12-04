@@ -1,0 +1,22 @@
+{
+  "server_url": "https://taskmesh.example.com",
+  "workspace_root": "/opt/taskmesh-runner/workspaces",
+  "executor": "/opt/taskmesh-runner/executor.sh",
+  "isolation": "bubblewrap",
+  "heartbeat_interval": "20s",
+  "lease_seconds": 300,
+  "poll_interval": "5s",
+  "timeout": "1800s",
+  "report_timeout": "120s",
+  "sandbox_mount_root": "/taskmesh-workspace",
+  "sandbox_home": "/root",
+  "sandbox_writable_mounts": [
+    "/root/.pi"
+  ],
+  "sandbox_share_network": true,
+  "executor_env": {
+    "TASKMESH_PI_PROVIDER": "minimax",
+    "TASKMESH_PI_MODEL": "MiniMax-M3.1-Flash",
+    "TASKMESH_EXECUTOR_TIMEOUT": "600"
+  }
+}
