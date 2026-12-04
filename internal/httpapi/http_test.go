@@ -694,12 +694,34 @@ func TestArtifactUploadReplaySurvivesATakeover(t *testing.T) {
 	var first domain.Artifact
 	decode(t, raw, &first)
 
-	// A takeover leaves the run with another agent, so the uploader no
-	// longer owns the current run of the artifact.
+	// A takeover hands the run to another agent of the project. The uploader
+	// is the agent behind f.token, so the run of a taken over task must not
+	// point at the agent that created it.
+	taker, err := pgauth.NewStore(f.harness.Pool).CreateAgent(context.Background(),
+		domain.Agent{
+			ProjectID: f.principal.ProjectID,
+			Name:      "taker",
+			Scopes:    []domain.Scope{domain.ScopeTasksRead, domain.ScopeTasksExecute},
+			TokenHash: "taker-token-hash",
+		})
+	if err != nil {
+		t.Fatalf("create the takeover agent: %v", err)
+	}
 	if _, err := f.harness.Pool.Exec(context.Background(),
 		`UPDATE task_runs SET status = 'expired', agent_id = $2, finished_at = now()
-		 WHERE id = $1`, run.ID, f.principal.AgentID); err != nil {
+		 WHERE id = $1`, run.ID, taker.ID); err != nil {
 		t.Fatalf("take the run over: %v", err)
+	}
+	var owner domain.AgentID
+	if err := f.harness.QueryRow(
+		`SELECT agent_id FROM task_runs WHERE id = $1`, run.ID).Scan(&owner); err != nil {
+		t.Fatalf("read the run owner: %v", err)
+	}
+	if owner != taker.ID {
+		t.Fatalf("run owner = %q, want the takeover agent %q", owner, taker.ID)
+	}
+	if owner == run.AgentID {
+		t.Fatalf("run owner = %q, want an agent other than the uploader", owner)
 	}
 
 	status, raw = f.uploadArtifact(t, string(run.ID), fields, content,
