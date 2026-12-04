@@ -589,6 +589,11 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 					Content:      bytes.NewReader(content),
 					RequestKey:   domain.RequestKey(key),
 					Small:        true,
+					// The fingerprint of an MCP upload uses the tool name,
+					// not the REST route (SPEC IDEM-001), so the same key
+					// over another transport is a conflict.
+					Transport: artifacts.TransportMCP,
+					Tool:      artifacts.MCPTool,
 				})
 				if err != nil {
 					return nil, err

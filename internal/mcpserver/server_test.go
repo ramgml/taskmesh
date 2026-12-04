@@ -3,6 +3,7 @@
 package mcpserver_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -786,4 +787,80 @@ func TestArtifactPutRejectsAKeyReusedForAnotherRun(t *testing.T) {
 	if count := f.countStoredFiles(t); count != 1 {
 		t.Fatalf("stored files = %d, want 1", count)
 	}
+}
+
+// createOverREST uploads the artifact through the service with the REST
+// transport identity. The adapter of the HTTP API is not needed: the
+// fingerprint only depends on the transport, the target and the payload.
+func (f *fixture) createOverREST(t *testing.T, runID domain.RunID,
+	key, name string, content []byte) error {
+
+	t.Helper()
+	principal, err := f.deps.Auth.Authenticate(context.Background(), "Bearer "+f.token)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	_, err = f.deps.Artifacts.Create(context.Background(), principal, artifacts.CreateRequest{
+		RunID:      runID,
+		Name:       name,
+		MediaType:  "text/plain",
+		Content:    bytes.NewReader(content),
+		RequestKey: domain.RequestKey(key),
+		Transport:  artifacts.TransportREST,
+	})
+	return err
+}
+
+// The fingerprint of an MCP upload uses the tool name and the fingerprint of
+// a REST upload the normalized route (SPEC IDEM-001): the same key with the
+// same payload over another transport is a conflict, not a replay (ACC-023).
+func TestArtifactFingerprintSeparatesTheMCPTransportFromTheRESTTransport(t *testing.T) {
+	content := []byte("the report")
+
+	t.Run("MCP then REST", func(t *testing.T) {
+		f := newFixture(t)
+		task, run := f.claimedRun(t, "artifact cross transport", "claim-1")
+
+		f.callOK(t, "artifact_put", artifactPutArgs(run.ID, "artifact-1", "report.txt", content))
+
+		err := f.createOverREST(t, run.ID, "artifact-1", "report.txt", content)
+		if err == nil {
+			t.Fatal("the REST upload must not replay the MCP response")
+		}
+		if code := domain.CodeOf(err); code != domain.CodeIdempotencyConflict {
+			t.Fatalf("code = %q, want idempotency_conflict", code)
+		}
+		if count := f.countArtifacts(t, run.ID); count != 1 {
+			t.Fatalf("artifacts = %d, want 1", count)
+		}
+		if count := f.countArtifactEvents(t, task.ID); count != 2 {
+			t.Fatalf("artifact events = %d, want 2", count)
+		}
+		if count := f.countStoredFiles(t); count != 1 {
+			t.Fatalf("stored files = %d, want 1", count)
+		}
+	})
+
+	t.Run("REST then MCP", func(t *testing.T) {
+		f := newFixture(t)
+		task, run := f.claimedRun(t, "artifact cross transport", "claim-1")
+
+		if err := f.createOverREST(t, run.ID, "artifact-1", "report.txt", content); err != nil {
+			t.Fatalf("Create over REST: %v", err)
+		}
+
+		result := f.call(t, "artifact_put", artifactPutArgs(run.ID, "artifact-1", "report.txt", content))
+		if code := f.errorCode(t, result); code != string(domain.CodeIdempotencyConflict) {
+			t.Fatalf("code = %q, want idempotency_conflict", code)
+		}
+		if count := f.countArtifacts(t, run.ID); count != 1 {
+			t.Fatalf("artifacts = %d, want 1", count)
+		}
+		if count := f.countArtifactEvents(t, task.ID); count != 1 {
+			t.Fatalf("artifact events = %d, want 1 (staged only)", count)
+		}
+		if count := f.countStoredFiles(t); count != 1 {
+			t.Fatalf("stored files = %d, want 1", count)
+		}
+	})
 }
