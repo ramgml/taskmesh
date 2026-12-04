@@ -18,6 +18,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/taskmesh/taskmesh/internal/app"
 	"github.com/taskmesh/taskmesh/internal/artifacts"
 	"github.com/taskmesh/taskmesh/internal/auth"
 	"github.com/taskmesh/taskmesh/internal/domain"
@@ -82,7 +83,7 @@ func Handler(deps Dependencies) http.Handler {
 	if deps.Limits.MaxArtifactBytes <= 0 {
 		deps.Limits.MaxArtifactBytes = artifacts.MaxSmallArtifactBytes
 	}
-	return mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+	var handler http.Handler = mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		principal, err := deps.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
 		if err != nil {
 			// An unauthenticated request gets a server without tools: the
@@ -93,6 +94,12 @@ func Handler(deps Dependencies) http.Handler {
 	}, &mcp.StreamableHTTPOptions{
 		DisableLocalhostProtection: deps.DisableLocalhostProtection,
 	})
+	// The body of an MCP request is bounded by the same middleware as the
+	// REST profile: an oversized request is rejected before it is decoded.
+	if deps.Limits.MaxRequestBytes > 0 {
+		handler = app.BodyLimitMiddleware(deps.Limits.MaxRequestBytes)(handler)
+	}
+	return handler
 }
 
 // newServer builds an MCP server for a single identity.
