@@ -602,14 +602,19 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 				finalized, err := deps.Artifacts.Finalize(ctx, principal, artifacts.FinalizeRequest{
 					ArtifactID: artifact.ID,
 					SHA256:     textArg(args, "sha256"),
-					// The whole tool call is the one-shot operation: the
-					// request key also covers the finalization, so a replay
-					// returns the finalized artifact.
+					// The request key ties the finalization to the same
+					// one-shot operation. An idempotent finalization of an
+					// already finalized artifact uses it to check that the
+					// key belongs to the idempotency record of this
+					// artifact and fails with forbidden otherwise.
 					RequestKey: domain.RequestKey(key),
 				})
 				if err != nil {
-					// A replay of the same request key finds the
-					// artifact already finalized.
+					// The artifact was created by this call, so an already
+					// finalized artifact is returned by Finalize itself.
+					// invalid_state here means the run left the active state
+					// between the creation and the finalization: the stored
+					// metadata is returned instead of the race error.
 					if domain.CodeOf(err) == domain.CodeInvalidState {
 						existing, metaErr := deps.Artifacts.Metadata(ctx, principal, artifact.ID)
 						if metaErr != nil {
