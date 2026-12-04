@@ -677,6 +677,46 @@ func TestArtifactUploadReplaySurvivesARestart(t *testing.T) {
 	}
 }
 
+// A replay with the key of the original upload survives a takeover of the run
+// (SPEC §19 IDEM-002): the key, not the current owner of the run, authorizes
+// the already finalized artifact.
+func TestArtifactUploadReplaySurvivesATakeover(t *testing.T) {
+	f := newFixture(t)
+	run := f.startRun(t, "replay after a takeover")
+	content := []byte("the content of the artifact")
+	fields := artifactFields(run, content, "result.txt")
+
+	status, raw := f.uploadArtifact(t, string(run.ID), fields, content,
+		"artifact-takeover-1")
+	if status != http.StatusCreated {
+		t.Fatalf("first upload status = %d: %s", status, raw)
+	}
+	var first domain.Artifact
+	decode(t, raw, &first)
+
+	// A takeover leaves the run with another agent, so the uploader no
+	// longer owns the current run of the artifact.
+	if _, err := f.harness.Pool.Exec(context.Background(),
+		`UPDATE task_runs SET status = 'expired', agent_id = $2, finished_at = now()
+		 WHERE id = $1`, run.ID, f.principal.AgentID); err != nil {
+		t.Fatalf("take the run over: %v", err)
+	}
+
+	status, raw = f.uploadArtifact(t, string(run.ID), fields, content,
+		"artifact-takeover-1")
+	if status != http.StatusCreated {
+		t.Fatalf("replayed upload status = %d, want 201: %s", status, raw)
+	}
+	var replayed domain.Artifact
+	decode(t, raw, &replayed)
+	if replayed.ID != first.ID {
+		t.Fatalf("replayed artifact = %q, want %q", replayed.ID, first.ID)
+	}
+	if count := f.artifactCount(t, run.ID); count != 1 {
+		t.Fatalf("artifacts = %d, want 1", count)
+	}
+}
+
 // startRun creates a task and claims it, so the fixture identity owns an
 // active Run.
 func (f *fixture) startRun(t *testing.T, title string) domain.Run {
