@@ -36,6 +36,7 @@ import (
 
 type fixture struct {
 	session *mcp.ClientSession
+	server  *httptest.Server
 	token   string
 	deps    mcpserver.Dependencies
 	// pool reads the persisted state directly: a replay must not leave a
@@ -76,44 +77,65 @@ func newFixture(t *testing.T) *fixture {
 	}
 
 	storageRoot := t.TempDir()
-	storage, err := artifacts.NewLocalStorage(storageRoot)
+
+	f := &fixture{
+		token:   raw,
+		pool:    h.Pool,
+		storage: storageRoot,
+	}
+	f.start(t)
+	return f
+}
+
+// start builds the services, the handler and the client session over the same
+// pool and the same artifact storage root. A test calls it again to model a
+// restart of the MCP server with a new client session.
+func (f *fixture) start(t *testing.T) {
+	t.Helper()
+
+	// Stop the previous server before the new one starts. The client session
+	// goes first: its long-lived SSE stream keeps the handler of the old
+	// server alive, so closing the server alone would wait for it.
+	if f.session != nil {
+		_ = f.session.Close()
+	}
+	if f.server != nil {
+		f.server.Close()
+	}
+
+	storage, err := artifacts.NewLocalStorage(f.storage)
 	if err != nil {
 		t.Fatalf("NewLocalStorage: %v", err)
 	}
 
-	authenticator := &auth.Authenticator{Store: store}
 	deps := mcpserver.Dependencies{
-		Tasks:     tasks.NewService(h.Pool),
-		Claims:    claim.NewService(h.Pool),
-		Runs:      runs.NewService(h.Pool, runs.DefaultLimits()),
-		Commands:  commands.NewService(h.Pool),
-		Artifacts: artifacts.NewService(h.Pool, storage),
-		Auth:      authenticator,
+		Tasks:     tasks.NewService(f.pool),
+		Claims:    claim.NewService(f.pool),
+		Runs:      runs.NewService(f.pool, runs.DefaultLimits()),
+		Commands:  commands.NewService(f.pool),
+		Artifacts: artifacts.NewService(f.pool, storage),
+		Auth:      &auth.Authenticator{Store: pgauth.NewStore(f.pool)},
 	}
-	handler := mcpserver.Handler(deps)
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(mcpserver.Handler(deps))
 	t.Cleanup(server.Close)
 
 	transport := &mcp.StreamableClientTransport{
 		Endpoint:   server.URL,
 		HTTPClient: server.Client(),
 	}
-	transport.HTTPClient.Transport = authTransport{token: raw}
+	transport.HTTPClient.Transport = authTransport{token: f.token}
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
-	session, err := client.Connect(ctx, transport, nil)
+	session, err := client.Connect(context.Background(), transport, nil)
 	if err != nil {
+		server.Close()
 		t.Fatalf("Connect: %v", err)
 	}
 	t.Cleanup(func() { _ = session.Close() })
 
-	return &fixture{
-		session: session,
-		token:   raw,
-		deps:    deps,
-		pool:    h.Pool,
-		storage: storageRoot,
-	}
+	f.server = server
+	f.session = session
+	f.deps = deps
 }
 
 // authTransport adds the bearer token to every request.
