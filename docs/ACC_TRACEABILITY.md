@@ -41,6 +41,19 @@ TaskMesh. Статусы:
 | ACC-027 | `internal/service/githandoff`, `internal/artifacts` | `internal/service/githandoff/service_test.go` | автоматизировано для валидации bundle; фактический fetch в чистый repository требует внешнего контура |
 | ACC-028 | `internal/service/githandoff` | `internal/service/githandoff/service_test.go` | автоматизировано для server-side проверок; ancestry и allowlist на реальном host — внешний контур |
 
+## Обслуживание и лимиты
+
+Эти проверки не являются acceptance-критериями: очистка и лимиты не участвуют
+в гарантиях claim, takeover и recovery. Таблица фиксирует фактическое покрытие,
+не завышая статус критериев приёмки.
+
+| Что | Реализация | Проверка | Статус |
+|---|---|---|---|
+| Retention staged-артефактов | `internal/maintenance`, `cmd/taskmesh-admin` | `internal/maintenance/maintenance_integration_test.go`, `internal/maintenance/maintenance_test.go`, `cmd/taskmesh-admin/main_test.go` | автоматизировано на реальном PostgreSQL: границы (finalized, активный Run с истёкшей арендой, review, ссылка из `run_git_results`), идемпотентность повторного и параллельного запуска, fault-injection, миграция `00002` на пустой и существующей схеме |
+| Rate limit: общий бюджет идентичности | `cmd/taskmesh-server` | `cmd/taskmesh-server/main_test.go` | автоматизировано: REST и MCP расходуют один бюджет, идентичности изолированы |
+| Rate limit: выгрузка неактивных bucket'ов | `internal/ratelimit` | `internal/ratelimit/ratelimit_test.go` | автоматизировано: выгружаются только полностью восполнившиеся bucket'ы, поведение `Allow` и `Retry-After` эквивалентно, фоновых goroutine нет |
+| Лимит тела запроса в MCP | `internal/mcpserver` | `internal/mcpserver/limit_test.go` | автоматизировано: превышение лимита отклоняется до декодирования, тело в пределах лимита проходит |
+
 ## Как запустить проверки
 
 ```text

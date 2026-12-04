@@ -120,3 +120,23 @@ ps aux | grep [t]askmesh-runner
 ```
 
 В логе видно claim, heartbeat, прогресс и завершение каждой задачи.
+
+## 7. Обслуживание артефактов
+
+Staged-артефакты — загруженные, но не финализированные — очищаются отдельной
+командой:
+
+```bash
+taskmesh-admin maintenance staged --dsn "$TASKMESH_DATABASE_DSN" --dry-run
+taskmesh-admin maintenance staged --dsn "$TASKMESH_DATABASE_DSN"
+```
+
+Команда удаляет только staged-артефакты неактивных Run. Активный Run защищён
+даже с истёкшей арендой: очистка не выполняет takeover и не определяет
+живость по TTL. Finalized-артефакты, события и idempotency records не
+удаляются.
+
+Команде нужен доступ к тому же artifact volume, что и у API; одного DSN
+недостаточно. Запуск по расписанию описан в [DEPLOYMENT.md](DEPLOYMENT.md).
+Очистка не является условием корректности API: её можно остановить без
+влияния на claim, takeover и recovery.
