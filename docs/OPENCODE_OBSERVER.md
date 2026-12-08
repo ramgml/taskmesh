@@ -301,7 +301,7 @@ MUST NOT приниматься API TaskMesh, MCP, Git remote или review acti
 | `head_commit` | string или null | да | Полный Git SHA результата, если известен |
 | `result_ref` | string или null | да | Server-issued result ref, если известна |
 | `created_at` | RFC 3339 | да | Время создания события observer'ом |
-| `updated_at` | RFC 3339 | да | `updated_at` задачи TaskMesh, на основании которого построено событие |
+| `task_updated_at` | RFC 3339 или null | нет | `tasks.updated_at` для отображения; metadata, **не входит** в `event_key` |
 
 **EVT-001a.** Для `review_ready` `run_id` MUST быть canonical reviewed run
 (OBS-012c), `run_task_revision` MUST браться из `task_runs.task_revision` этого
@@ -319,31 +319,42 @@ run. `tasks.base_commit` **MUST NOT** использоваться для соб
 - `done` — `task.status = done` и только при явно включённой опции
   (по умолчанию выключено).
 
-**EVT-003.** `event_key` MUST быть стабильной строкой, построенной как
-минимум из:
+**EVT-003.** `event_key` MUST быть стабильным fingerprint'ом состояния,
+построенным как:
 
 ```text
-task_id + run_id + status + head_commit + updated_at + optional run_task_revision
+task_id + run_id + status + head_commit + run_task_revision
 ```
 
-где `updated_at` — `tasks.updated_at` (детерминированный transition
-discriminator), отсутствующие значения кодируются канонически, а
-`head_commit` — полным SHA без сокращений. `run_task_revision` добавляется,
-если применим. `source_cursor` **MUST NOT** входить в `event_key`: это только
-provenance metadata. Один и тот же переход, обнаруженный через audit event
-или через snapshot, MUST давать один и тот же `event_key`. Уникальность в
-`observer_events` MUST обеспечиваться по
-`(task_id, run_id, status, head_commit, updated_at, run_task_revision)`.
-`event_key` — каноническое строковое представление этого tuple. Эквивалентная
-стабильная форма допускается только если она сохраняет те же свойства
-уникальности и дедупликации.
+Отсутствующие значения кодируются канонически (canonical empty); `head_commit` —
+полным SHA без сокращений; `run_task_revision` — целочисленный снимок
+`task_runs.task_revision` Run'а, к которому относится событие (OBS-012d).
+`tasks.updated_at` **MUST NOT**
+входить в `event_key`: это технический timestamp, который меняется на любом
+UPDATE задачи и не является transition discriminator. `created_at`/`updated_at`
+observer-строки, `attempt` и `source_cursor` также **MUST NOT** входить в
+`event_key`; `source_cursor` — только provenance metadata. Один и тот же state
+fingerprint, обнаруженный через audit event или через snapshot, MUST давать один
+и тот же `event_key`. Уникальность в `observer_events` MUST обеспечиваться
+**только** по `event_key`; отдельный UNIQUE-кортеж по полям события (включая
+`updated_at`) **MUST NOT** создаваться. `event_key` — каноническое строковое
+представление fingerprint'а. Эквивалентная стабильная форма допускается только
+если она сохраняет те же свойства уникальности и дедупликации.
 
-**EVT-004.** Повторный poll, рестарт observer'а, повторная доставка или
-повторный snapshot **MUST NOT** создавать второе событие с тем же
-`event_key` или тем же tuple `(task_id, run_id, status, head_commit,
-updated_at, run_task_revision)`. Один и тот же переход через audit и snapshot
-идемпотентен и даёт один `event_key`; `source_cursor` может отличаться и не
-влияет на уникальность.
+**EVT-004.** Один и тот же state fingerprint (EVT-003) **MUST** всегда давать
+один `event_key`, одно событие `observer_events` и одну delivery на consumer.
+Повторный poll, рестарт observer'а, повторная доставка, audit/snapshot
+reconciliation и изменение `tasks.updated_at` без изменения fingerprint
+**MUST NOT** создавать новое событие или delivery. Если состояние ушло и
+вернулось к тому же fingerprint (`task_id`, `run_id`, `status`, `head_commit`,
+`run_task_revision`), новое actionable-событие по умолчанию **MUST NOT**
+создаваться — это осознанное ограничение простой fingerprint-модели.
+
+**EVT-004a.** Новый actionable-переход обнаруживается сменой fingerprint'а или
+появлением нового Run: изменились `status`, `run_id`, `head_commit` или
+`run_task_revision`. `observer_state.read_cursor` и per-event `source_cursor`
+только ускоряют обнаружение изменения; они **MUST NOT** влиять на identity
+события и не заменяют сравнение fingerprint'а.
 
 **EVT-005.** `event_cursor` MUST быть непрозрачным для клиента и монотонно
 возрастающим в пределах observer'а. Клиент **MUST NOT** интерпретировать
@@ -382,7 +393,7 @@ delivery.
 {
   "event_id": "8d4f0f8e-7c1a-4b6d-9e7f-2f9d0c1a6b31",
   "event_cursor": "obs_evt_01J8Z9K3T4",
-  "event_key": "tsk_123|run_456|review|abcdef0123456789abcdef0123456789abcdef01|2026-12-08T10:15:28Z|7",
+  "event_key": "tsk_123|run_456|review|abcdef0123456789abcdef0123456789abcdef01|7",
   "event_type": "review_ready",
   "project_id": "prj_alpha",
   "project_name": "alpha",
@@ -397,7 +408,7 @@ delivery.
   "head_commit": "abcdef0123456789abcdef0123456789abcdef01",
   "result_ref": "refs/heads/taskmesh/tsk_123/run_456",
   "created_at": "2026-12-08T10:15:30Z",
-  "updated_at": "2026-12-08T10:15:28Z"
+  "task_updated_at": "2026-12-08T10:15:28Z"
 }
 ```
 
@@ -473,11 +484,15 @@ consumer, и subscription.
 | `payload` | JSONB только с полями EVT-001 |
 | `superseded_at` | nullable; событие больше не actionable |
 | `superseded_reason` | nullable; `state_changed`, `newer_event`, `run_changed` и т.п. |
-| `created_at`, `updated_at` | timestamps |
+| `task_updated_at` | nullable; `tasks.updated_at` для отображения, **не входит** в `event_key` |
+| `created_at`, `updated_at` | технические timestamps observer-строки; не являются ключом |
 
-Уникальность: `(task_id, run_id, status, head_commit, updated_at,
-run_task_revision)`. `event_key` — каноническое строковое представление этого
-tuple. `source_cursor` и `attempt` не входят в уникальность.
+Уникальность: **только** `event_key` (UNIQUE). Отдельный UNIQUE-кортеж по
+полям события, включая `(task_id, run_id, status, head_commit, updated_at,
+run_task_revision)`, **MUST NOT** создаваться: `updated_at` меняется на любом
+UPDATE и не является transition discriminator. `created_at`/`updated_at`
+observer-строки и `task_updated_at` — технические timestamps/metadata, не ключ.
+`source_cursor` и `attempt` не входят в уникальность.
 
 **STORE-004.** `observer_deliveries`:
 
@@ -543,8 +558,8 @@ tuple. `source_cursor` и `attempt` не входят в уникальност�
 `observer_state.read_cursor` — разные opaque-значения. Observer **MUST NOT**
 переиспользовать любой из них после рестарта или архивации. `event_cursor`
 монотонен по событиям, `delivery_cursor` — по deliveries, `snapshot_cursor`
-кодирует `(updated_at, task_id)`, `read_cursor` — позицию TaskMesh audit
-stream.
+кодирует `(updated_at, task_id)` только для пагинации snapshot'а (не identity
+события), `read_cursor` — позицию TaskMesh audit stream.
 
 **STORE-010.** Retention unacked deliveries — см. RET-001. Статус `expired`
 используется только при потере доступа consumer'а и не удаляет запись.
@@ -748,7 +763,7 @@ GET /v1/observer/tasks?status=review,failed&project_id=<uuid>&limit=50&snapshot_
   `forbidden`;
 - без `project_id` возвращаются только проекты из allowlist;
 - ответ содержит metadata-поля EVT-001, включая `event_id`, `event_key`,
-  `event_type`, `run_task_revision`, `updated_at`, `reviewed_run_id` и canonical
+  `event_type`, `run_task_revision`, `task_updated_at`, `reviewed_run_id` и canonical
   reviewed run metadata; для snapshot `event_cursor`/`source_cursor` MAY быть
   опущен, если `event_key` сохранён и достаточен для дедупликации;
 - пагинация — `snapshot_cursor`; ответ содержит `next_snapshot_cursor`
@@ -1401,8 +1416,11 @@ Coordinator в reconciliation observer API **MUST NOT** участвовать.
 **REC-005.** Snapshot reconciliation **MUST** быть обязательной при старте,
 reconnect, потере `delivery_cursor` и после длительного offline. Snapshot
 является авторитетным для текущего состояния задач, но **MUST NOT** сам
-создавать дубликаты событий: audit и snapshot одного перехода дают один
-`event_key`, `source_cursor` не влияет на уникальность.
+создавать дубликаты событий: reconciliation сравнивает state fingerprint
+(EVT-003) и создаёт событие только если такого `event_key` ещё нет. Audit и
+snapshot одного fingerprint'а дают один `event_key`; изменение
+`tasks.updated_at` без смены fingerprint'а и `source_cursor` не влияют на
+уникальность и не создают новое событие.
 
 **REC-006.** Observer и plugin **MUST NOT** использовать фоновый reaper как
 условие корректности. Истечение lease/claim проверяется лениво в транзакции
@@ -1598,9 +1616,11 @@ execution directory `/work/projects/verstak`; CWD `~/aero-admin` не влияе
 
 **ACC-OBS-004.** Рестарт plugin, рестарт observer и reconnect не теряют
 pending deliveries, не создают дубликатов `event_key` и восстанавливают inbox
-из durable `snapshot_cursor`/`delivery_cursor`/storage. Один и тот же переход,
-найденный через audit и через snapshot, даёт один `event_key`; `source_cursor`
-не влияет на дедупликацию.
+из durable `snapshot_cursor`/`delivery_cursor`/storage. Один и тот же state
+fingerprint (`task_id`, `run_id`, `status`, `head_commit`, `run_task_revision`),
+найденный через audit и через snapshot, даёт один `event_key`; изменение
+`tasks.updated_at` без смены fingerprint'а и `source_cursor` не создают новое
+событие и не влияют на дедупликацию.
 
 **ACC-OBS-005.** Потеря `delivery_cursor`: plugin вызывает snapshot,
 перечитывает unacked deliveries, дедуплицирует по `event_key`, не ack'ает
@@ -1666,7 +1686,8 @@ instructions, prompt, полного diff, artifact content и credentials; пр
 **ACC-OBS-016.** Snapshot reconciliation после потери `delivery_cursor` и
 рестарта восстанавливает inbox и текущие actionable задачи; observer
 продолжает с durable `observer_state.read_cursor`; повторный poll и snapshot
-не создают дубликаты по `event_key`; unacked deliveries сохраняются.
+не создают дубликаты по `event_key`, в том числе при изменении
+`tasks.updated_at` без смены fingerprint'а; unacked deliveries сохраняются.
 
 **ACC-OBS-017.** Restart/backup restore: observer tables восстанавливаются
 вместе с TaskMesh PostgreSQL; повторный poll не создаёт дубликаты; unacked
@@ -1678,13 +1699,16 @@ deliveries не потеряны.
 
 **ACC-OBS-019.** `review_ready` создаётся только при фактическом
 `task.status=review`; `task.completed` при `review_policy=none` не создаёт
-`review_ready`; `done` по умолчанию не доставляется. Один и тот же переход
-через audit и snapshot даёт один `event_key`; `source_cursor` не входит в
-`event_key`.
+`review_ready`; `done` по умолчанию не доставляется. Один и тот же state
+fingerprint через audit и snapshot даёт один `event_key`; `tasks.updated_at` и
+`source_cursor` не входят в `event_key` и не создают новое событие.
 
 **ACC-OBS-020.** `review_ready → changes_requested → новый Run`: старый
 `review_ready` помечается superseded и не переиспользуется для нового head;
-новый `review_ready` имеет новый `event_key`; claim старого результата
+новый Run даёт новый `run_id`/`run_task_revision`, поэтому меняется state
+fingerprint и новый `review_ready` имеет новый `event_key` (а не из-за
+`tasks.updated_at`; повторный возврат к тому же fingerprint'у нового события
+не создаёт, EVT-004); claim старого результата
 отклоняется с `stale_revision`/`task_not_reviewable`; live-сверка
 `task.status = review` и canonical reviewed run (OBS-012c) обязательна;
 `tasks.current_run_id` не используется. Rework проверяет, что
@@ -1745,10 +1769,12 @@ MUST проверяться по актуальной документации O
 Non-goals и будущие ограничения зафиксированы в
 [§15](#15-non-goals-и-будущее).
 
-1. Точный формат `event_key`, кодирование `null`-полей, `updated_at` и
-   optional `run_task_revision` фиксируется в implementation note Go
-   observer'а; `source_cursor`/`attempt` — provenance metadata и не входят в
-   ключ. Изменение не должно менять свойства уникальности tuple из EVT-003.
+1. Точный формат canonical-строки `event_key` (порядок и кодирование
+   отсутствующих значений) фиксируется в implementation note Go observer'а.
+   Набор полей fingerprint'а (`task_id`, `run_id`, `status`, `head_commit`,
+   `run_task_revision`) и запрет `tasks.updated_at`, `source_cursor`, `attempt`
+   и observer-timestamps в ключе нормативны (EVT-003). Изменение формата не
+   должно менять свойства уникальности по `event_key`.
 2. Имена и сигнатуры OpenCode V2 plugin SDK (`ctx.storage`, RPC registration,
    TUI events) проверяются при реализации; этот документ фиксирует поведение,
    а не SDK-сигнатуры.
