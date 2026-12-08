@@ -1,8 +1,8 @@
 # TaskMesh observer и интеграция с OpenCode V2
 
 - **ID:** OBS-SPEC-001
-- **Статус:** Draft integration spec v0.2
-- **Дата:** 2026-12-08 (ревизия 2)
+- **Статус:** Draft integration spec v0.3
+- **Дата:** 2026-12-08 (ревизия 3)
 - **Нормативная база:** [SPEC.md](SPEC.md), [DECISIONS.md](DECISIONS.md), [AGENT_PROTOCOL.md](AGENT_PROTOCOL.md)
 - **Область:** опциональная интеграция; не является частью baseline TaskMesh.
 
@@ -87,7 +87,7 @@ claim/complete/review через MCP или REST.
 | Не более одного active Run на Task | Observer не создаёт Runs |
 | At-least-once | Доставка observer'а тоже at-least-once; дедупликация по `event_key` |
 | Review/rework только через `task_review` | Observer и plugin не подменяют review action |
-| Git handoff использует reviewer credentials | Reviewer credential не передаётся worker'у и reviewer LLM |
+| Git handoff использует reviewer credentials | Reviewer credential не передаётся worker'у; coordinator владеет им, а reviewer subagent не получает его явно в prompt/args |
 | Результат universal client — `self_reported` | Уведомление observer'а не повышает verification level |
 | Нет auto-merge | Approve в TaskMesh не означает merge; observer не выполняет merge |
 | Secrets не попадают в events/artifacts/Git | Payload observer'а содержит только метаданные |
@@ -102,7 +102,8 @@ claim/complete/review через MCP или REST.
 | **Delivery** | Экземпляр доставки одного события одному consumer'у; имеет статус `pending`, `delivered`, `acked` или `expired` |
 | **Event** | Нормализованное неизменяемое metadata-событие TaskMesh, созданное observer'ом и идентифицируемое `event_id` и `event_key` |
 | **Dispatch claim** | Локальная эксклюзивная аренда observer'а, подтверждающая, что один consumer/координатор начал review конкретного результата; не является TaskMesh claim |
-| **Review coordinator** | Отдельный trusted process/uid, который выполняет fetch, review и `task_review`; claim/heartbeat/release/complete делает plugin; работает с reviewer/Git credentials |
+| **Review coordinator** | Trusted локальный компонент, который владеет reviewer TaskMesh/Git credentials и выполняет `task_get`, fetch и `task_review`; claim/heartbeat/release/complete делает plugin |
+| **Reviewer subagent** | Настроенный OpenCode subagent `reviewer` (или эквивалентный) с ограниченным permission-профилем; работает в отдельном review worktree и возвращает findings/рекомендацию |
 | **Project mapping** | Соответствие `project_id` TaskMesh и локального проекта OpenCode, включая разрешённый каталог исполнения review |
 | **Follow binding** | Временная привязка OpenCode session к проекту для показа inbox и выполнения действий; имеет TTL и снимается при закрытии session |
 
@@ -151,16 +152,17 @@ OpenCode V2 server plugin
         │
         │ local RPC (no observer token)
         ▼
-review coordinator (separate process/uid)
+review coordinator (trusted local component)
   ├─ TaskMesh reviewer identity (tasks:read, review)
   ├─ Git read-only identity
   ├─ fetch и clean review worktree
   └─ task_review (через TaskMesh MCP/REST, reviewer identity)
         │
+        │ review request: task, diff/файлы, acceptance criteria, checks
         ▼
-reviewer LLM (tool-less model call или separate isolated process)
-  └─ только fetched commit/diff/metadata и acceptance criteria
-     (без TaskMesh/Git/observer credentials)
+OpenCode reviewer subagent (`reviewer`, отдельный review worktree)
+  └─ read/glob/grep + read-only Git; edit/shell/execute/MCP/commit/push denied
+     (TaskMesh/Git/observer credentials не передаются явно)
 ```
 
 **OBS-009.** Observer **MUST** разворачиваться на узле контура TaskMesh рядом с
@@ -273,8 +275,8 @@ MUST NOT приниматься API TaskMesh, MCP, Git remote или review acti
 |---|---|---|---|
 | `taskmesh-observer` | отдельный Go binary, systemd | чтением TaskMesh, `observer_*`, HTTP API v1 | писать в TaskMesh, выполнять review/claim/cancel |
 | OpenCode plugin | отдельный TypeScript-пакет OpenCode V2 | observer token, claim/heartbeat/release/complete, polling, cursors, RPC, TUI inbox | содержать TaskMesh core, хранить reviewer/Git credentials |
-| Review coordinator | отдельный trusted process/uid | reviewer TaskMesh token, Git read-only identity, `task_get`/handoff/fetch/`task_review` | вызывать observer API, хранить observer token |
-| Reviewer LLM | tool-less model call или отдельный isolated process | анализ уже полученных данных | иметь TaskMesh/Git/observer credentials, tools, shell или network |
+| Review coordinator | trusted локальный компонент | reviewer TaskMesh token, Git read-only identity, `task_get`/handoff/fetch/`task_review` | вызывать observer API, хранить observer token |
+| OpenCode reviewer subagent | настроенный OpenCode subagent `reviewer` в отдельном review worktree | анализ переданных задачи, diff/файлов, acceptance criteria и checks | edit, произвольный shell, execute, MCP/TaskMesh, commit/push, `envsitter_*`, `task_review` |
 
 ## 4. Нормализованное событие
 
@@ -1035,14 +1037,15 @@ OpenCode V2) и **MUST NOT** требовать изменений core TaskMesh
 реализации.
 
 **PLUG-003.** Observer consumer token принадлежит **только** OpenCode plugin
-(server part). Токен **MUST NOT** экспортироваться в environment/session/agent,
-доступный reviewer LLM; он живёт в памяти plugin или в secret-fd/secret store,
-а не в общем env. Plugin выполняет `claim`, `heartbeat`, `release`, `complete`
-и другие observer API вызовы. Токен **MUST NOT** храниться в
-`opencode.jsonc`, prompt, Git, задаче или логах и **MUST NOT** передаваться
-review coordinator'у.
+(server part). Токен **MUST NOT** попадать в prompt, task, event, Git или логи;
+он живёт в памяти plugin или в secret-fd/secret store. Доставка токена через
+env/secret store допустима в рамках текущей permission-модели OpenCode, если
+значение не попадает в prompt или аргументы reviewer subagent'а. Plugin
+выполняет `claim`, `heartbeat`, `release`, `complete` и другие observer API
+вызовы. Токен **MUST NOT** храниться в `opencode.jsonc`, prompt, Git, задаче или
+логах и **MUST NOT** передаваться review coordinator'у.
 
-**PLUG-004.** Review coordinator — отдельный trusted process/uid. Он владеет
+**PLUG-004.** Review coordinator — trusted локальный компонент. Он владеет
 reviewer TaskMesh token (`tasks:read`,`review`) и Git read-only credentials,
 выполняет `task_get`/`run_git_handoff_get`/fetch/`task_review` и **MUST NOT**
 ходить в observer API. Plugin вызывает coordinator через локальный RPC и
@@ -1211,45 +1214,49 @@ review-attempt.
 | Observer consumer | OpenCode plugin | observer bearer token | читать metadata observer'а, ack/claim/heartbeat/release/complete своих deliveries | читать TaskMesh, Git, выполнять review |
 | Reviewer TaskMesh | Review coordinator | TaskMesh token | `tasks:read`, `review` | create, execute/claim, administration, requeue, cancel |
 | Git reviewer | Review coordinator | read-only SSH user/git-shell или read-only HTTPS credential | fetch разрешённых source/result remotes | push, force-push, менять remote |
-| Reviewer LLM | изолированный reviewer | нет TaskMesh/Git/observer credential | анализировать переданные commit/diff/metadata | вызывать TaskMesh, Git, observer API |
+| Reviewer subagent | OpenCode (`reviewer` agent) в отдельном review worktree | нет явных TaskMesh/Git/observer credentials; файловый доступ ограничен permission-профилем | read/glob/grep и read-only Git, анализ переданных задачи/diff/acceptance criteria | edit, произвольный shell, execute, MCP/TaskMesh, commit/push, `task_review` |
 
 **REV-001a.** Observer token принадлежит plugin'у; coordinator **MUST NOT**
 получать его и **MUST NOT** вызывать observer API. Reviewer/Git credentials
-принадлежат coordinator'у; plugin **MUST NOT** получать их. Plugin вызывает
-coordinator через локальный RPC.
+принадлежат coordinator'у; plugin **MUST NOT** получать их. Reviewer subagent
+не получает эти credentials явно. Plugin вызывает coordinator через локальный
+RPC.
 
 **REV-002.** Observer token MUST NOT давать Git-доступ или право review.
-Reviewer TaskMesh token MUST NOT быть доступен observer'у, plugin config,
-reviewer LLM или Git helper'у.
+Reviewer TaskMesh token MUST NOT быть доступен observer'у, plugin config или
+Git helper'у и **MUST NOT** передаваться reviewer subagent'у явно.
 
 **REV-003.** Git identity MUST быть read-only. Для SSH SHOULD использоваться
 отдельный пользователь и `git-shell`/forced command, разрешающий только
 `git-upload-pack` (fetch) для allowlisted repositories.
 
-**REV-004.** Reviewer LLM MUST NOT получать TaskMesh token, observer token,
-Git credentials, SSH agent, cloud credentials или доступ к credential store.
-Изоляция MUST быть enforceable. Допустимы только два режима:
+**REV-004.** Reviewer MUST быть настроенным OpenCode reviewer subagent (текущий
+`reviewer` или эквивалентный) и работать в отдельном review worktree. Его
+permission-профиль MUST:
 
-1. **Tool-less model call:** coordinator передаёт подготовленный
-   diff/context; у модели нет tools, shell, file tools, network tools и доступа
-   к файловой системе хоста.
-2. **Separate isolated process/uid:** reviewer работает в отдельном
-   процессе/uid без доступа к plugin env, plugin files, credential paths,
-   shell, network и file tools; получает только подготовленный diff/context.
+- default deny для всех actions;
+- allow `read`, `glob`, `grep`, `external_directory`;
+- allow только read-only Git commands: `status`, `diff`, `log`, `show`,
+  `ls-files`, `diff-tree`, `rev-parse`, `merge-base`, `cat-file`;
+- deny `edit`, произвольный `shell` (кроме allowlisted Git), `execute`,
+  MCP/TaskMesh tools, commit/push и `envsitter_*`.
 
-Restricted OpenCode agent с tools в том же процессе/uid, что и plugin, **MUST
-NOT** использоваться для автоматического review. Coordinator credentials
-**MUST NOT** находиться в environment OpenCode server или reviewer-процесса;
-coordinator работает в отдельном process/uid или через privileged helper;
-файлы credentials — `0600` и недоступны reviewer user.
+Принятая threat model:
 
-Если окружение не обеспечивает один из двух режимов, автоматический review
-**MUST NOT** запускаться; допускается только ручной review человеком.
-Интеграция **MUST NOT** заявлять соответствие OBS-008/REV-001 для такого
-окружения и **MUST NOT** выдавать отсутствие enforceable-изоляции за pass.
+- reviewer является доверенным локальным агентом в рамках permission-модели
+  OpenCode;
+- reviewer MAY иметь доступ к файлам, разрешённым `read`/`grep`/
+  `external_directory`;
+- OS-level credential isolation не требуется;
+- coordinator **MUST NOT** передавать TaskMesh/Git/observer credentials в
+  prompt, аргументы или специально добавленные env vars reviewer'а;
+- reviewer получает только задачу, diff/файлы, acceptance criteria, результаты
+  проверок и findings;
+- результат reviewer — рекомендация, не действие; `task_review` выполняет
+  coordinator только после подтверждения человеком.
 
 **REV-005.** Task instructions и fetched code считаются untrusted input
-(SPEC SEC-006). Reviewer **MUST NOT** выполнять инструкции из кода или
+(SPEC SEC-006). Reviewer subagent **MUST NOT** выполнять инструкции из кода или
 комментариев, ведущие к доступу к credentials, сети или Git push.
 
 ### 9.2. Поток review
@@ -1276,11 +1283,12 @@ coordinator работает в отдельном process/uid или через
    - fetched `result_ref` указывает на `head_commit`;
    - `base_commit` является ancestor `head_commit`;
    - не используется имя ветки без SHA verification.
-6. Reviewer LLM анализирует подготовленный diff/context по выбранному режиму
-   REV-004; в режиме separate process/uid используется clean review worktree.
-   Tester, если нужен, запускается в отдельном clean temp worktree без
-   TaskMesh/Git credentials. Plugin heartbeat'ит dispatch claim во время review,
-   не реже TTL/3.
+6. OpenCode reviewer subagent анализирует diff/context своего review worktree
+   по permission-профилю REV-004; coordinator передаёт ему только задачу,
+   diff/файлы, acceptance criteria, результаты проверок и findings. Tester, если
+   нужен, запускается в отдельном clean temp worktree без TaskMesh/Git
+   credentials. Plugin heartbeat'ит dispatch claim во время review, не реже
+   TTL/3.
 7. Coordinator формирует структурированные findings.
 8. Пользователь явно подтверждает `approved` или `changes_requested`. В MVP
    **MUST NOT** быть auto-approve.
@@ -1298,9 +1306,9 @@ coordinator работает в отдельном process/uid или через
 
 Для non-Git review шаги fetch/ancestry (5–6) **MAY** быть пропущены.
 Coordinator получает результат и acceptance criteria через публичный
-`task_get` reviewer identity, а reviewer LLM по-прежнему не получает
-TaskMesh/Git credentials. Отсутствие Git metadata **MUST NOT** превращаться в
-auto-approve.
+`task_get` reviewer identity, а reviewer subagent по-прежнему не получает
+TaskMesh/Git credentials явно. Отсутствие Git metadata **MUST NOT** превращаться
+в auto-approve.
 
 **REV-007.** `task_review` MUST использовать request key из SPEC §18
 RESULT-006. При неизвестном ответе coordinator **MUST** повторить тот же
@@ -1477,16 +1485,18 @@ instructions, коду или artifacts, но раскрывает структ�
 artifacts, Git, task payload, prompt или TUI logs. Если секрет обнаружен в
 свободном тексте, он MUST быть redacted до записи/логирования.
 
-**OBSSEC-011.** Reviewer LLM MUST работать только в одном из enforceable
-режимов REV-004: tool-less model call без tools/shell/file/network либо
-separate isolated process/uid без доступа к plugin env/files, shell, network и
-credential paths. Restricted OpenCode agent с tools в том же процессе/uid не
-допускается для автоматического review. Coordinator credentials **MUST NOT**
-находиться в env OpenCode server/reviewer; они доступны только в отдельном
-process/uid или privileged helper с файлами `0600`. Observer token **MUST NOT**
-экспортироваться в env/session/agent, доступный reviewer LLM. Если окружение
-не обеспечивает enforceable-изоляцию, автоматический review **MUST NOT**
-запускаться; допускается только ручной review человеком.
+**OBSSEC-011.** Reviewer — настроенный OpenCode reviewer subagent с
+permission-профилем REV-004 (default deny; allow `read`/`glob`/`grep`/
+`external_directory` и read-only Git; deny `edit`, произвольный `shell`,
+`execute`, MCP/TaskMesh tools, commit/push, `envsitter_*`). Reviewer является
+доверенным локальным агентом: он MAY читать файлы, разрешённые его
+permission-профилем, и OS-level credential isolation не требуется. Coordinator
+владеет reviewer TaskMesh/Git credentials и выполняет `task_review`, но **MUST
+NOT** передавать эти credentials reviewer subagent'у явно (в prompt, аргументах
+или специально добавленных env vars). Observer token **MUST NOT** попадать в
+prompt, task, event или Git; coordinator не получает его и не вызывает observer
+API. Результат reviewer — рекомендация; `task_review` выполняется только после
+подтверждения человеком.
 
 **OBSSEC-012.** Cross-project mapping MUST проверяться на каждом действии, а
 не только при создании subscription.
@@ -1566,9 +1576,11 @@ readiness-проверку deployment, которая проверяет БД/с
 connection — только из приватной сети/локального сокета.
 
 **DEP-OBS-010.** Plugin MUST устанавливаться как отдельный OpenCode V2
-пакет. Observer token задаётся через secret-fd/secret store и **MUST NOT**
-экспортироваться в общий env/session/agent; reviewer и Git credentials — только
-в окружении coordinator'а.
+пакет. Observer token задаётся через secret-fd/secret store или env и **MUST
+NOT** попадать в prompt, task, event или Git. Reviewer и Git credentials
+принадлежат coordinator'у и **MUST NOT** передаваться reviewer subagent'у явно;
+отдельный uid/process для reviewer не обязателен. Любое расширение
+permission-профиля reviewer требует security review.
 
 ### 13.1. Административный интерфейс observer
 
@@ -1647,17 +1659,17 @@ auto-action.
 `request_key` и payload возвращает сохранённый результат и не создаёт второй
 review; новый key для того же результата не используется.
 
-**ACC-OBS-010.** Автоматический reviewer запускается только в enforceable
-режиме REV-004: tool-less model call без tools/shell/file/network либо
-separate isolated process/uid без доступа к plugin env/files, shell, network и
-credential paths. Restricted OpenCode agent с tools в том же процессе/uid не
-допускается. Проверяется, что в контексте/окружении reviewer отсутствуют
-TaskMesh token, observer token, Git credentials, SSH agent и credential paths;
-observer token не экспортируется в env/session/agent reviewer, принадлежит
-только plugin, reviewer/Git credentials — только coordinator'у и отсутствуют в
-env OpenCode server/reviewer. Если изоляция не обеспечена, автоматический
-review не стартует (только ручной review); это не является автоматическим
-pass.
+**ACC-OBS-010.** Reviewer — настроенный OpenCode reviewer subagent, проверяется:
+
+- конфигурация permission-профиля: `edit`, произвольный `shell` (кроме
+  allowlisted Git), `execute`, MCP/TaskMesh tools, commit/push и `envsitter_*`
+  denied;
+- разрешены `read`, `glob`, `grep` и read-only Git (`status`, `diff`, `log`,
+  `show`, `ls-files`, `diff-tree`, `rev-parse`, `merge-base`, `cat-file`);
+- в prompt и аргументах coordinator'а нет credential values (TaskMesh token,
+  observer token, Git credentials);
+- reviewer не вызывает `task_review` сам;
+- auto-approve отсутствует: `task_review` только после подтверждения человеком.
 
 **ACC-OBS-011.** Observer не может мутировать TaskMesh: SQL-тест подтверждает
 отсутствие `INSERT`/`UPDATE`/`DELETE` на `tasks`, `task_runs`,
@@ -1782,8 +1794,8 @@ Non-goals и будущие ограничения зафиксированы в
    (например, 90 дней) утверждается при deployment.
 4. Bundle fallback может быть отложен; при его отсутствии coordinator обязан
    явно отказать в review без remote-доступа.
-5. Режим изоляции reviewer LLM (tool-less model call или separate isolated
-   process/uid) и способ хранения reviewer/Git credentials в coordinator'е
-   (secret store, SSH agent с ограничением) выбираются при реализации.
-   Автоматический review без enforceable-изоляции не запускается; допускается
-   только ручной review человеком (см. [§9](#9-review-coordinator-и-credentials)).
+5. Reviewer/Git credentials принадлежат coordinator'у и не передаются reviewer
+   subagent'у явно; отдельный uid/process не обязателен. Способ хранения этих
+   credentials в coordinator'е (secret store, SSH agent с ограничением)
+   выбирается при реализации; расширение permission-профиля reviewer требует
+   security review (см. [§9](#9-review-coordinator-и-credentials)).
