@@ -878,3 +878,105 @@ func assertConflict(t *testing.T, status int, body []byte) {
 		t.Fatalf("code = %q, want %q", failure.Code, domain.CodeIdempotencyConflict)
 	}
 }
+
+// TestFailureCarriesTheSalvagedWorkOverREST checks the failed-run read model:
+// a plain failure stores no salvage, and a valid block is stored apart from
+// the result (SPEC §26 GIT-011).
+func TestFailureCarriesTheSalvagedWorkOverREST(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	profileID := domain.NewGitProfileID()
+	if _, err := f.harness.Pool.Exec(ctx,
+		`INSERT INTO project_git_profiles (id, project_id, name, source_remote,
+		    result_remote, target_branch, result_ref_prefix, allowed_hosts)
+		 VALUES ($1, $2, $3, 'git@example.com:src.git',
+		    'git@example.com:res.git', 'main', 'refs/heads/taskmesh/', ARRAY['example.com'])`,
+		profileID, f.principal.ProjectID, profileID.String()); err != nil {
+		t.Fatalf("insert profile: %v", err)
+	}
+	base := strings.Repeat("a", 40)
+
+	createTask := func(title string) domain.Task {
+		status, data := f.do(t, http.MethodPost, "/v1/tasks", map[string]any{
+			"title": title, "git_profile_id": string(profileID), "base_commit": base,
+		})
+		if status != http.StatusCreated {
+			t.Fatalf("create status = %d: %s", status, data)
+		}
+		var task domain.Task
+		decode(t, data, &task)
+		return task
+	}
+	claim := func(task domain.Task) (domain.Run, *domain.GitHandoff) {
+		status, data := f.do(t, http.MethodPost, "/v1/claims", map[string]any{
+			"task_id": string(task.ID), "request_key": "claim-" + string(task.ID),
+		})
+		if status != http.StatusOK {
+			t.Fatalf("claim status = %d: %s", status, data)
+		}
+		var result struct {
+			Run     domain.Run         `json:"run"`
+			Handoff *domain.GitHandoff `json:"handoff"`
+		}
+		decode(t, data, &result)
+		if result.Handoff == nil {
+			t.Fatalf("the run has no Git handoff: %s", data)
+		}
+		return result.Run, result.Handoff
+	}
+	fail := func(run domain.Run, salvaged map[string]any) {
+		body := map[string]any{
+			"fencing_token": run.FencingToken,
+			"error": map[string]any{
+				"code": "temporary", "message": "boom", "retryable": true,
+			},
+		}
+		if salvaged != nil {
+			body["salvaged"] = salvaged
+		}
+		status, data := f.do(t, http.MethodPost,
+			fmt.Sprintf("/v1/runs/%s/fail", run.ID), body)
+		if status != http.StatusOK {
+			t.Fatalf("fail status = %d: %s", status, data)
+		}
+	}
+	runs := func(task domain.Task) []domain.Run {
+		status, data := f.do(t, http.MethodGet, "/v1/tasks/"+string(task.ID), nil)
+		if status != http.StatusOK {
+			t.Fatalf("get status = %d: %s", status, data)
+		}
+		var detail struct {
+			Runs []domain.Run `json:"runs"`
+		}
+		decode(t, data, &detail)
+		return detail.Runs
+	}
+
+	plainTask := createTask("plain failure")
+	plainRun, _ := claim(plainTask)
+	fail(plainRun, nil)
+	plainRuns := runs(plainTask)
+	if len(plainRuns) != 1 || plainRuns[0].Salvaged != nil {
+		t.Fatalf("a plain failure carries a salvage: %+v", plainRuns)
+	}
+
+	gitTask := createTask("salvaged failure")
+	gitRun, handoff := claim(gitTask)
+	fail(gitRun, map[string]any{
+		"base_commit": handoff.BaseCommit,
+		"head_commit": strings.Repeat("b", 40),
+		"result_ref":  handoff.ResultRef,
+		"delivery":    "remote",
+	})
+	gitRuns := runs(gitTask)
+	if len(gitRuns) != 1 {
+		t.Fatalf("runs = %d, want 1", len(gitRuns))
+	}
+	if gitRuns[0].Salvaged == nil || gitRuns[0].Salvaged.ResultRef != handoff.ResultRef {
+		t.Fatalf("salvage = %+v", gitRuns[0].Salvaged)
+	}
+	if gitRuns[0].Result != nil {
+		t.Fatalf("the salvage is stored as the result: %+v", gitRuns[0].Result)
+	}
+}

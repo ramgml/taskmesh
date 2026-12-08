@@ -130,14 +130,14 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 	if err != nil {
 		reportCtx, cancelReport := a.reportContext(ctx)
 		defer cancelReport()
-		return a.reportFailure(reportCtx, claim, err)
+		return a.reportFailure(reportCtx, claim, err, nil)
 	}
 
 	// A task with a Git profile works on a clone of the source repository.
 	if err := a.prepareRepository(workspace, claim); err != nil {
 		reportCtx, cancelReport := a.reportContext(ctx)
 		defer cancelReport()
-		return a.reportFailure(reportCtx, claim, err)
+		return a.reportFailure(reportCtx, claim, err, nil)
 	}
 	// The workspace of a failed task is kept for the diagnostics; the
 	// workspace of a finished task is removed.
@@ -223,17 +223,29 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 				slog.String("run_id", claim.Run.ID))
 			return nil
 		}
+		// The failure of the executor is not lost: the report names both
+		// reasons, and the work of the attempt is salvaged like on a plain
+		// failure (SPEC §26 GIT-011).
+		cause := heartbeatFailure
+		if runErr != nil {
+			cause = fmt.Errorf("%w; the executor also failed: %v",
+				heartbeatFailure, runErr)
+		}
+		salvaged := a.salvageGit(reportCtx, claim, workspace)
 		// The files of the task are stored before the report: the work of a
 		// failed run is the result of the attempt.
 		a.uploadArchive(reportCtx, claim, workspace)
-		return a.reportFailure(reportCtx, claim, heartbeatFailure)
+		return a.reportFailure(reportCtx, claim, cause, salvaged)
 	}
 	if runErr != nil {
 		// The work of a failed run is not lost: the files of the workspace
 		// are stored as artifacts of the run, so the next attempt of the
-		// task can build on them.
+		// task can build on them. A Git task also publishes its commit
+		// under the result ref of the run: the archive holds no history,
+		// and the next attempt would start from the base commit.
+		salvaged := a.salvageGit(reportCtx, claim, workspace)
 		a.uploadArchive(reportCtx, claim, workspace)
-		return a.reportFailure(reportCtx, claim, runErr)
+		return a.reportFailure(reportCtx, claim, runErr, salvaged)
 	}
 
 	// The files of the task are uploaded before the report: the workspace is
@@ -248,7 +260,7 @@ func (a *Agent) execute(ctx context.Context, claim claimResult) error {
 		// workspace is the fallback of the delivery, so the result of the
 		// work is not lost.
 		a.uploadArchive(reportCtx, claim, workspace)
-		return a.reportFailure(reportCtx, claim, err)
+		return a.reportFailure(reportCtx, claim, err, nil)
 	}
 
 	// The files that are not a part of the commit are stored as artifacts:
@@ -365,13 +377,19 @@ func (a *Agent) runIsFinished(ctx context.Context, claim claimResult) bool {
 }
 
 // reportFailure reports a failed run to the server.
-func (a *Agent) reportFailure(ctx context.Context, claim claimResult, cause error) error {
+//
+// The report carries the salvaged Git work of the attempt, if the runner
+// managed to publish it. The salvage is best effort: its failure never
+// prevents the report (SPEC §26 GIT-011).
+func (a *Agent) reportFailure(ctx context.Context, claim claimResult, cause error,
+	salvaged *salvagedResult) error {
+
 	message := cause.Error()
 	if len(message) > 2000 {
 		message = message[:2000]
 	}
 	if err := a.client.fail(ctx, claim.Run.ID, claim.Run.FencingToken,
-		"runner_error", message, true); err != nil {
+		"runner_error", message, true, salvaged); err != nil {
 		return err
 	}
 	return cause

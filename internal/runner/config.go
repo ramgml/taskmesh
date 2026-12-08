@@ -412,14 +412,25 @@ func (c *client) complete(ctx context.Context, runID string, fencingToken int64,
 }
 
 // fail reports the failed result of the run.
+//
+// The salvaged Git work of the attempt, if any, travels with the report: the
+// code of a failed run stays reachable through the result ref of the run
+// (SPEC §26 GIT-011).
 func (c *client) fail(ctx context.Context, runID string, fencingToken int64,
-	code, message string, retryable bool) error {
+	code, message string, retryable bool, salvaged *salvagedResult) error {
 
 	body := map[string]any{
 		"fencing_token": fencingToken,
+		// A retry of the failure report is idempotent: the key is derived
+		// from the run, so the same report is replayed and does not fail the
+		// run twice (SPEC §19 IDEM-002).
+		"request_key": "fail-" + runID,
 		"error": map[string]any{
 			"code": code, "message": message, "retryable": retryable,
 		},
+	}
+	if salvaged != nil {
+		body["salvaged"] = salvaged
 	}
 	status, err := c.do(ctx, http.MethodPost, "/v1/runs/"+runID+"/fail", body, nil)
 	if err != nil {

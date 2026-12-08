@@ -286,9 +286,12 @@ Operator `requeue` MAY увеличить `max_attempts` на явно пере�
 | `verification_level` | `self_reported` или `runner_attested` |
 | `result` | Summary, checks и structured outcome |
 | `error` | Классифицированная ошибка |
+| `salvaged` | Git-работа сбойной попытки, опубликованная под её `result_ref`; не является принятым результатом |
 | `started_at`, `finished_at` | Server timestamps |
 
 Run MUST создаваться в той же транзакции, что и переход Task в `running`.
+
+Read model `task_get` (REST `GET /v1/tasks/{id}`, MCP `task_get`) возвращает Task вместе с массивом `runs` — попытками задачи, новейшая первой. Каждый элемент массива — Run с полями §10, включая `result`, `error`, `task_snapshot` и `salvaged`.
 
 ## 11. Статусы
 
@@ -962,6 +965,8 @@ Git-capable Project имеет один или несколько заранее
 
 Profiles настраивает operator. Git credentials и host secrets не хранятся в Task, Run или profile payload.
 
+Профиль определяет remotes и unique result ref для каждого Run. Тот же `result_ref` используется и тогда, когда сбойный Run публикует свою работу: публикация не делает результат принятым (GIT-011).
+
 ### GIT-002. Уникальный результат Run
 
 Claim Git-задачи выделяет уникальный `result_ref`, включающий как минимум `task_id` и `run_id`, и snapshot `base_commit`.
@@ -985,6 +990,8 @@ Complete Git-результата содержит:
 ```
 
 TaskMesh проверяет полные SHA, соответствие profile/ref/base snapshot и uniqueness результата. Worker не может подменить remote на произвольный URL вне project allowlist.
+
+Complete — единственный способ сообщить принятый Git-результат. Работа сбойного Run MAY быть опубликована под его `result_ref` и передана в отчёте о падении отдельным блоком `salvaged`, но такой блок не является Complete: сервер сохраняет его отдельно от `result` и не считает результат принятым (GIT-011).
 
 TaskMesh не заявляет fetchability или содержимое commit как независимо проверенные, если сам не выполнял fetch. Такой результат остаётся `self_reported` до reviewer/CI.
 
@@ -1055,6 +1062,45 @@ Reviewer проверяет SHA-256 artifact, делает fetch именно se
 ### GIT-010. Только committed results
 
 Uncommitted workspace changes не являются завершённым Git handoff. Source code не помещается в PostgreSQL events/logs. Reviewer и integrator обращаются к commits, а не к mutable workspace worker.
+
+### GIT-011. Salvage результата сбойного прогона
+
+Managed runner MUST NOT терять работу сбойной попытки Git-задачи. Если исполнитель завершился ошибкой, а workspace содержит изменения, runner до failure-отчёта:
+
+1. коммитит изменения workspace;
+2. публикует коммит в `result_remote` под `result_ref` этого Run;
+3. при отказе remote использует тот же fallback, что и успешный Run: self-contained Git bundle, загруженный finalized-артефактом того же Run (`delivery=bundle`, `bundle_artifact_id`).
+
+Публикация выполняется, только если `head_commit` отличается от `base_commit` Run. Публикация best-effort: её ошибка не отменяет и не задерживает failure-отчёт. Окно публикации = остаток дедлайна отчёта минус резерв (не более 20 с и не более половины остатка), но не более 60 с. Push получает не более половины окна и не более 30 с; из доли push и из бюджета bundle заранее вычтено ожидание закрытия пайпов сетевого git-хелпера (5 с). Если доля push не больше ожидания — push пропускается, bundle получает остаток. Если окно меньше 5 с — публикация пропускается, failure-отчёт уходит всегда. Если остатка окна после вычитания ожидания закрытия пайпов не хватает на минимальный шаг bundle (5 секунд), bundle не запускается: публикация завершается без него, и работа остаётся доступной только если push успел.
+
+Bundle-fallback требует доступного source remote: bundle собирается из полной истории, а для этого нужен `git fetch --unshallow origin` из source-репозитория задачи. Если source remote недоступен, работа попытки не публикуется; остаётся только архив workspace без истории.
+
+Отчёт о падении MAY содержать optional-блок:
+
+```json
+{
+  "salvaged": {
+    "base_commit": "0123456789abcdef...",
+    "head_commit": "abcdef0123456789...",
+    "result_ref": "refs/heads/taskmesh/TASK-123/RUN-456",
+    "delivery": "remote",
+    "bundle_artifact_id": "00000000-0000-0000-0000-000000000000"
+  }
+}
+```
+
+`bundle_artifact_id` присутствует только при `delivery=bundle`. Наличие блока обратно совместимо: клиент без него сообщает обычный сбой.
+
+Сервер MUST хранить `salvaged` отдельно от `result` и `error` (колонка `task_runs.salvaged`) и отдавать его в read model Run, включая `task_get` и Git handoff без credentials. Событие падения MAY дополнительно нести флаг `salvaged`, не меняя набор прежних полей.
+
+Salvage **не является принятым результатом**:
+
+- Run остаётся `failed`, Task переходит в `ready`/`failed` по обычным правилам §9.3;
+- review-семантика не меняется: review не создаётся, Task не переходит в `review`;
+- `failed_attempts` и failure budget расходуются ровно как при обычном сбое;
+- статус `salvaged` не даёт права на approve, merge или автоматическое продолжение.
+
+Следующая попытка по-прежнему стартует от `base_commit` Task: автоматическое продолжение от `head_commit` сбойного Run не входит в baseline и требует отдельного решения.
 
 ### 26.2. Review record
 
@@ -1331,6 +1377,10 @@ Worker без push access передаёт self-contained bundle с server-issue
 ### ACC-028. Git integrity и remote allowlist
 
 Произвольный remote вне project profile отклоняется. SHA mismatch, отсутствие base ancestry, duplicate result ref и handoff uncommitted changes отклоняются. До approve mutation старого ref обрабатывается через changes requested/новый Run; после approve integrator блокирует mismatch, а operator создаёт новую связанную Task без requeue done. Result refs и bundle artifacts доступны до окончания retention/review/integration.
+
+### ACC-029. Salvage работы сбойного прогона
+
+При retryable failure Git-задачи с изменённым workspace runner до failure-отчёта коммитит workspace и публикует коммит под `result_ref` этого Run; при отказе remote work доставляется bundle-артефактом того же Run. Неизменённый workspace (включая `task.json` и `agent.log`, которые пишет сам runner) не коммитится и не публикуется: пустого коммита и блока `salvaged` нет. Сервер хранит блок отдельно от `result` и `error`, отдаёт его в `task_get` и Git handoff и отбрасывает блок, который не совпадает с handoff прогона или не проходит проверку delivery, SHA и UUID артефакта. Run остаётся `failed`, review не создаётся, `failed_attempts` не меняется; bundle-fallback требует доступного source remote для `fetch --unshallow`.
 
 ## 31. Последующие этапы
 

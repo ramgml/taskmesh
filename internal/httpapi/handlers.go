@@ -400,11 +400,17 @@ func (h *handler) getTask(w http.ResponseWriter, r *http.Request, principal *aut
 		writeError(w, err)
 		return
 	}
+	runs, err := h.deps.Runs.Runs(r.Context(), principal, task.ID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"task":         task,
 		"diagnostics":  diagnostics,
 		"dependencies": dependencies,
+		"runs":         runs,
 	})
 }
 
@@ -1035,9 +1041,22 @@ func (b *resultBody) toDomain() domain.RunResult {
 
 // failBody is the body of a failure.
 type failBody struct {
-	FencingToken int64     `json:"fencing_token"`
-	Error        errorBody `json:"error"`
-	RequestKey   string    `json:"request_key"`
+	FencingToken int64         `json:"fencing_token"`
+	Error        errorBody     `json:"error"`
+	Salvaged     *salvagedBody `json:"salvaged"`
+	RequestKey   string        `json:"request_key"`
+}
+
+// salvagedBody is the Git work of a failed run that the runner published.
+//
+// The block is optional and backward compatible: a client without it reports
+// a plain failure (SPEC §26 GIT-011).
+type salvagedBody struct {
+	BaseCommit       string `json:"base_commit"`
+	HeadCommit       string `json:"head_commit"`
+	ResultRef        string `json:"result_ref"`
+	Delivery         string `json:"delivery"`
+	BundleArtifactID string `json:"bundle_artifact_id"`
 }
 
 // errorBody is the error of a failure.
@@ -1060,6 +1079,25 @@ func (h *handler) fail(w http.ResponseWriter, r *http.Request, principal *auth.P
 		return
 	}
 
+	var salvaged *domain.RunSalvaged
+	if body.Salvaged != nil {
+		candidate := &domain.RunSalvaged{
+			BaseCommit: body.Salvaged.BaseCommit,
+			HeadCommit: body.Salvaged.HeadCommit,
+			ResultRef:  body.Salvaged.ResultRef,
+			Delivery:   body.Salvaged.Delivery,
+		}
+		if body.Salvaged.BundleArtifactID != "" {
+			id := domain.ArtifactID(body.Salvaged.BundleArtifactID)
+			candidate.BundleArtifactID = &id
+		}
+		// An empty block is not a salvage: it must not become a filled
+		// run field (SPEC §26 GIT-011).
+		if !candidate.Empty() {
+			salvaged = candidate
+		}
+	}
+
 	result, err := h.deps.Runs.Fail(r.Context(), principal, runs.FailRequest{
 		RunID:        domain.RunID(id),
 		FencingToken: domain.FencingToken(body.FencingToken),
@@ -1068,6 +1106,7 @@ func (h *handler) fail(w http.ResponseWriter, r *http.Request, principal *auth.P
 			Message:   body.Error.Message,
 			Retryable: body.Error.Retryable,
 		},
+		Salvaged:   salvaged,
 		RequestKey: requestKey(r, body.RequestKey),
 	})
 	if err != nil {

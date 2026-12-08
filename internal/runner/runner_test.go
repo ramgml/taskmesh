@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,7 +95,7 @@ func TestUnshallowWorkspaceFetchesTheHistory(t *testing.T) {
 		t.Fatalf("the workspace is not shallow: %q", output)
 	}
 
-	if err := unshallowWorkspace(workspace); err != nil {
+	if err := unshallowWorkspace(context.Background(), workspace); err != nil {
 		t.Fatalf("the history is not fetched: %v", err)
 	}
 
@@ -133,7 +134,7 @@ func TestUnshallowWorkspaceKeepsTheFullRepository(t *testing.T) {
 	gitInit(t, workspace)
 	gitCommit(t, workspace, "file.txt", "content\n", "the commit")
 
-	if err := unshallowWorkspace(workspace); err != nil {
+	if err := unshallowWorkspace(context.Background(), workspace); err != nil {
 		t.Fatalf("the history of a full workspace is not kept: %v", err)
 	}
 
@@ -347,10 +348,10 @@ func TestCommitWorkspaceKeepsTheDiagnosticsOutOfTheCommit(t *testing.T) {
 	}
 
 	agent := &Agent{}
-	head, err := agent.commitWorkspace(workspace, claimResult{
+	head, err := agent.commitWorkspace(context.Background(), workspace, claimResult{
 		Task: taskPayload{ID: "task-1", Title: "the task"},
 		Run:  runPayload{ID: "run-1"},
-	})
+	}, true)
 	if err != nil {
 		t.Fatalf("the workspace is not committed: %v", err)
 	}

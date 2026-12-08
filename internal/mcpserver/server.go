@@ -179,9 +179,13 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 				if err != nil {
 					return nil, err
 				}
+				runs, err := deps.Runs.Runs(ctx, principal, task.ID)
+				if err != nil {
+					return nil, err
+				}
 				return map[string]any{
 					"task": task, "diagnostics": diagnostics,
-					"dependencies": dependencies,
+					"dependencies": dependencies, "runs": runs,
 				}, nil
 			},
 		},
@@ -394,6 +398,7 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 					return nil, err
 				}
 				failure, _ := args["error"].(map[string]any)
+				salvaged, _ := args["salvaged"].(map[string]any)
 				return deps.Runs.Fail(ctx, principal, runs.FailRequest{
 					RunID:        domain.RunID(runID),
 					FencingToken: domain.FencingToken(intArg(args, "fencing_token")),
@@ -402,6 +407,7 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 						Message:   asString(failure["message"]),
 						Retryable: asBool(failure["retryable"]),
 					},
+					Salvaged:   runSalvaged(salvaged),
 					RequestKey: domain.RequestKey(textArg(args, "request_key")),
 				})
 			},
@@ -799,6 +805,30 @@ func manifestArg(args map[string]any) *domain.IntegrationManifest {
 		}
 	}
 	return manifest
+}
+
+// runSalvaged converts the arguments of a failure that carries the Git work
+// of the failed attempt.
+//
+// An empty block is not a salvage: the failure is reported as before.
+func runSalvaged(args map[string]any) *domain.RunSalvaged {
+	if len(args) == 0 {
+		return nil
+	}
+	salvaged := &domain.RunSalvaged{
+		BaseCommit: asString(args["base_commit"]),
+		HeadCommit: asString(args["head_commit"]),
+		ResultRef:  asString(args["result_ref"]),
+		Delivery:   asString(args["delivery"]),
+	}
+	if id := asString(args["bundle_artifact_id"]); id != "" {
+		value := domain.ArtifactID(id)
+		salvaged.BundleArtifactID = &value
+	}
+	if salvaged.Empty() {
+		return nil
+	}
+	return salvaged
 }
 
 // runResult converts the arguments of a completion.

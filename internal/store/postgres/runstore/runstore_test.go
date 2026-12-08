@@ -4,6 +4,7 @@ package runstore_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -236,7 +237,7 @@ func TestSetResultStoresOutcome(t *testing.T) {
 	}
 	updated, err := f.repo.SetResult(ctx, tx2, run.ID,
 		[]domain.RunStatus{domain.RunStatusActive}, domain.RunStatusSucceeded,
-		result, nil)
+		result, nil, nil)
 	if err != nil {
 		t.Fatalf("SetResult: %v", err)
 	}
@@ -248,6 +249,103 @@ func TestSetResultStoresOutcome(t *testing.T) {
 	}
 	if err := tx2.Commit(ctx); err != nil {
 		t.Fatalf("commit: %v", err)
+	}
+}
+
+func TestSetResultStoresSalvaged(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	run := f.run()
+	tx, err := f.harness.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := f.repo.Create(ctx, tx, run); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	bundle := domain.NewArtifactID()
+	salvaged := &domain.RunSalvaged{
+		BaseCommit:       strings.Repeat("a", 40),
+		HeadCommit:       strings.Repeat("b", 40),
+		ResultRef:        "refs/heads/taskmesh/task/run",
+		Delivery:         domain.GitDeliveryBundle,
+		BundleArtifactID: &bundle,
+	}
+	runError := &domain.RunError{Code: "temporary", Message: "flaky", Retryable: true}
+
+	tx2, err := f.harness.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := f.repo.SetResult(ctx, tx2, run.ID,
+		[]domain.RunStatus{domain.RunStatusActive}, domain.RunStatusFailed,
+		nil, runError, salvaged); err != nil {
+		t.Fatalf("SetResult: %v", err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	loaded, err := f.repo.Get(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if loaded.Result != nil {
+		t.Fatalf("the salvage is stored as the result: %+v", loaded.Result)
+	}
+	if loaded.Salvaged == nil {
+		t.Fatal("the salvage is not read back")
+	}
+	if loaded.Salvaged.HeadCommit != salvaged.HeadCommit ||
+		loaded.Salvaged.Delivery != domain.GitDeliveryBundle {
+		t.Fatalf("salvage = %+v", loaded.Salvaged)
+	}
+	if loaded.Salvaged.BundleArtifactID == nil || *loaded.Salvaged.BundleArtifactID != bundle {
+		t.Fatalf("bundle artifact = %v", loaded.Salvaged.BundleArtifactID)
+	}
+}
+
+func TestSetResultWithoutSalvagedKeepsTheColumnEmpty(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	run := f.run()
+	tx, err := f.harness.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := f.repo.Create(ctx, tx, run); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	runError := &domain.RunError{Code: "temporary", Message: "flaky", Retryable: true}
+	tx2, err := f.harness.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := f.repo.SetResult(ctx, tx2, run.ID,
+		[]domain.RunStatus{domain.RunStatusActive}, domain.RunStatusFailed,
+		nil, runError, nil); err != nil {
+		t.Fatalf("SetResult: %v", err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	loaded, err := f.repo.Get(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if loaded.Salvaged != nil {
+		t.Fatalf("a plain failure has a salvage: %+v", loaded.Salvaged)
 	}
 }
 

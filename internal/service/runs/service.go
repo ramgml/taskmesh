@@ -535,7 +535,6 @@ func optional(value string) *string {
 // with its own credentials (SPEC §26 GIT-004).
 func (s *Service) GitHandoff(ctx context.Context, principal *auth.Principal,
 	runID domain.RunID) (githandoff.ReviewerHandoff, error) {
-
 	if err := principal.RequireScope(domain.ScopeTasksRead); err != nil {
 		return githandoff.ReviewerHandoff{}, err
 	}
@@ -551,4 +550,26 @@ func (s *Service) GitHandoff(ctx context.Context, principal *auth.Principal,
 		return githandoff.ReviewerHandoff{}, err
 	}
 	return s.git.HandoffForRun(ctx, runID)
+}
+
+// Runs returns the attempts of a task, newest first.
+//
+// The read model carries the state of every attempt, including the work of a
+// failed attempt that the runner salvaged under the result ref of the run
+// (SPEC §26 GIT-011). A salvage is not an accepted result: the run status and
+// the task state stay unchanged.
+func (s *Service) Runs(ctx context.Context, principal *auth.Principal,
+	taskID domain.TaskID) ([]domain.Run, error) {
+
+	if err := principal.RequireScope(domain.ScopeTasksRead); err != nil {
+		return nil, err
+	}
+	task, err := s.tasks.Get(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if err := principal.RequireProject(task.ProjectID); err != nil {
+		return nil, err
+	}
+	return s.runs.ByTask(ctx, taskID)
 }
