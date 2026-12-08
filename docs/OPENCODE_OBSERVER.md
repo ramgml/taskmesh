@@ -1,8 +1,8 @@
 # TaskMesh observer и интеграция с OpenCode V2
 
 - **ID:** OBS-SPEC-001
-- **Статус:** Draft integration spec v0.3
-- **Дата:** 2026-12-08 (ревизия 3)
+- **Статус:** Draft integration spec v0.4
+- **Дата:** 2026-12-08 (ревизия 4)
 - **Нормативная база:** [SPEC.md](SPEC.md), [DECISIONS.md](DECISIONS.md), [AGENT_PROTOCOL.md](AGENT_PROTOCOL.md)
 - **Область:** опциональная интеграция; не является частью baseline TaskMesh.
 
@@ -102,8 +102,8 @@ claim/complete/review через MCP или REST.
 | **Delivery** | Экземпляр доставки одного события одному consumer'у; имеет статус `pending`, `delivered`, `acked` или `expired` |
 | **Event** | Нормализованное неизменяемое metadata-событие TaskMesh, созданное observer'ом и идентифицируемое `event_id` и `event_key` |
 | **Dispatch claim** | Локальная эксклюзивная аренда observer'а, подтверждающая, что один consumer/координатор начал review конкретного результата; не является TaskMesh claim |
-| **Review coordinator** | Trusted локальный компонент, который владеет reviewer TaskMesh/Git credentials и выполняет `task_get`, fetch и `task_review`; claim/heartbeat/release/complete делает plugin |
-| **Reviewer subagent** | Настроенный OpenCode subagent `reviewer` (или эквивалентный) с ограниченным permission-профилем; работает в отдельном review worktree и возвращает findings/рекомендацию |
+| **Review coordinator** | Trusted локальный компонент, который владеет reviewer TaskMesh/Git credentials, выполняет `task_get`, fetch, готовит review worktree/`reviewContext` и `task_review`; claim/heartbeat/release/complete делает plugin; reviewer subagent не запускает |
+| **Reviewer subagent** | Настроенный OpenCode subagent `reviewer` (или эквивалентный) с ограниченным permission-профилем; запускается plugin'ом в подготовленном review worktree и возвращает findings/рекомендацию |
 | **Project mapping** | Соответствие `project_id` TaskMesh и локального проекта OpenCode, включая разрешённый каталог исполнения review |
 | **Follow binding** | Временная привязка OpenCode session к проекту для показа inbox и выполнения действий; имеет TTL и снимается при закрытии session |
 
@@ -147,22 +147,31 @@ taskmesh-observer (systemd, узел контура TaskMesh)
 OpenCode V2 server plugin
   ├─ observer token: claim/heartbeat/release/complete
   ├─ durable snapshot_cursor/delivery_cursor/inbox (ctx.storage)
-  ├─ RPC: snapshot/sync/ack/snooze/claimReview/heartbeat/release/complete/review
-  └─ TUI: inbox, counters, /taskmesh
+  ├─ RPC plugin↔TUI: snapshot/sync/ack/snooze/claimReview/heartbeat/release/complete
+  ├─ local RPC plugin↔coordinator: prepareReview/submitReview
+  └─ TUI: inbox, counters, /taskmesh, findings + human confirmation gate
+
+  prepareReview(reviewed_run_id, run metadata, event context)
         │
-        │ local RPC (no observer token)
         ▼
 review coordinator (trusted local component)
   ├─ TaskMesh reviewer identity (tasks:read, review)
   ├─ Git read-only identity
-  ├─ fetch и clean review worktree
-  └─ task_review (через TaskMesh MCP/REST, reviewer identity)
+  ├─ task_get/run_git_handoff_get, live-проверка, fetch
+  ├─ готовит reviewContext: task, diff/файлы, acceptance criteria, checks,
+  │  previous findings + worktree path
+  └─ task_review (MCP/REST, reviewer identity, только после submitReview/confirmation)
         │
-        │ review request: task, diff/файлы, acceptance criteria, checks
+        │ reviewContext + worktree path → plugin (subagent не запускает)
+        ▼
+OpenCode V2 server plugin: spawn reviewer subagent в этом worktree
+        │
         ▼
 OpenCode reviewer subagent (`reviewer`, отдельный review worktree)
-  └─ read/glob/grep + read-only Git; edit/shell/execute/MCP/commit/push denied
-     (TaskMesh/Git/observer credentials не передаются явно)
+  ├─ read/glob/grep + read-only Git; edit/shell/execute/MCP/commit/push denied
+  └─ findings/рекомендация → plugin/TUI; TaskMesh/Git/observer credentials не передаются
+
+plugin/TUI: findings → human confirmation → submitReview(...) → coordinator.task_review
 ```
 
 **OBS-009.** Observer **MUST** разворачиваться на узле контура TaskMesh рядом с
@@ -274,9 +283,9 @@ MUST NOT приниматься API TaskMesh, MCP, Git remote или review acti
 | Компонент | Язык / форма | Владеет | MUST NOT |
 |---|---|---|---|
 | `taskmesh-observer` | отдельный Go binary, systemd | чтением TaskMesh, `observer_*`, HTTP API v1 | писать в TaskMesh, выполнять review/claim/cancel |
-| OpenCode plugin | отдельный TypeScript-пакет OpenCode V2 | observer token, claim/heartbeat/release/complete, polling, cursors, RPC, TUI inbox | содержать TaskMesh core, хранить reviewer/Git credentials |
-| Review coordinator | trusted локальный компонент | reviewer TaskMesh token, Git read-only identity, `task_get`/handoff/fetch/`task_review` | вызывать observer API, хранить observer token |
-| OpenCode reviewer subagent | настроенный OpenCode subagent `reviewer` в отдельном review worktree | анализ переданных задачи, diff/файлов, acceptance criteria и checks | edit, произвольный shell, execute, MCP/TaskMesh, commit/push, `envsitter_*`, `task_review` |
+| OpenCode plugin | отдельный TypeScript-пакет OpenCode V2 | observer token, claim/heartbeat/release/complete, polling, cursors, RPC, TUI inbox, spawn reviewer subagent в подготовленном worktree, показ findings и human confirmation gate | содержать TaskMesh core, хранить reviewer/Git credentials, выполнять `task_review` |
+| Review coordinator | trusted локальный компонент | reviewer TaskMesh token, Git read-only identity, `task_get`/handoff/fetch, подготовка review worktree/`reviewContext`, `task_review` | вызывать observer API, хранить observer token, запускать reviewer subagent или OpenCode |
+| OpenCode reviewer subagent | настроенный OpenCode subagent `reviewer`, запускается plugin'ом в review worktree, подготовленном coordinator'ом | анализ переданных задачи, diff/файлов, acceptance criteria и checks; возврат findings/рекомендации plugin'у | edit, произвольный shell, execute, MCP/TaskMesh, commit/push, `envsitter_*`, `task_review`, запуск собственных subagent'ов |
 
 ## 4. Нормализованное событие
 
@@ -907,8 +916,9 @@ metadata observer'а; coordinator **MUST** всё равно брать акту
 **API-021.** Dispatch claim **MUST NOT** давать прав на TaskMesh review.
 Он координирует только локальные review-attempts; окончательная проверка
 state выполняется в TaskMesh через `task_get`/`task_review`. Plugin передаёт
-`reviewed_run_id` и canonical metadata координатору; координатор проверяет
-`task_get` (`status = review`) и handoff именно этого reviewed run. Публичного
+`reviewed_run_id` и canonical metadata координатору через `prepareReview`;
+координатор проверяет `task_get` (`status = review`) и handoff именно этого
+reviewed run. Публичного
 run-history endpoint у coordinator нет, поэтому claim response является
 источником `reviewed_run_id`.
 
@@ -1047,10 +1057,13 @@ env/secret store допустима в рамках текущей permission-м
 
 **PLUG-004.** Review coordinator — trusted локальный компонент. Он владеет
 reviewer TaskMesh token (`tasks:read`,`review`) и Git read-only credentials,
-выполняет `task_get`/`run_git_handoff_get`/fetch/`task_review` и **MUST NOT**
-ходить в observer API. Plugin вызывает coordinator через локальный RPC и
-передаёт ему `reviewed_run_id`/metadata, но не свои credentials. Plugin
-**MUST NOT** хранить reviewer TaskMesh token или Git credentials.
+выполняет `task_get`/`run_git_handoff_get`/fetch, готовит review worktree и
+`reviewContext`, выполняет `task_review` и **MUST NOT**
+ходить в observer API. Plugin вызывает coordinator только через local RPC
+`prepareReview`/`submitReview` и передаёт ему `reviewed_run_id`/metadata/event
+context, но не свои credentials. Plugin **MUST NOT** хранить reviewer TaskMesh
+token или Git credentials. Reviewer subagent запускает **только** plugin;
+coordinator subagent и OpenCode не запускает.
 
 ### 8.2. Server part
 
@@ -1084,12 +1097,17 @@ Ack выполняется только явным действием, пред�
 
 **PLUG-010.** Server part **MUST NOT** вызывать `task_review`, `task_claim`,
 `task_requeue` или `task_cancel` observer-токеном. Такие действия выполняет
-только review coordinator своим reviewer identity через локальный RPC-вызов
-plugin'а.
+только review coordinator своим reviewer identity по local RPC `submitReview`
+после подтверждения человеком.
 
 ### 8.3. RPC
 
-**PLUG-011.** Plugin MUST предоставлять RPC-методы (новый контракт интеграции):
+**PLUG-011.** Plugin MUST предоставлять RPC-методы (новый контракт интеграции).
+RPC plugin↔TUI и local RPC plugin↔review coordinator — разные контракты. Один
+RPC-метод **MUST NOT** одновременно возвращать findings и decision или
+выполнять review.
+
+RPC plugin↔TUI:
 
 | Метод | Назначение |
 |---|---|
@@ -1100,10 +1118,20 @@ plugin'а.
 | `claimReview` | Запрос dispatch claim через observer |
 | `heartbeat` | Продление dispatch claim во время review |
 | `release` | Освобождение dispatch claim |
-| `complete` | Завершение dispatch claim после `task_review` |
-| `review` | Локальный RPC к review coordinator: передать reviewed run и получить findings/decision |
+| `complete` | Завершение dispatch claim после подтверждённого `task_review` |
 
-**PLUG-011a.** Соответствие RPC → observer HTTP API:
+Local RPC plugin↔review coordinator (без observer token):
+
+| Метод | Назначение |
+|---|---|
+| `prepareReview` | Передать `reviewed_run_id`, run metadata и event context; получить `reviewContext` и worktree path без findings/decision |
+| `submitReview` | После human confirmation передать decision/findings/summary/reviewed_run_id/expected; coordinator выполняет `task_review` и возвращает результат |
+
+Findings возвращает plugin'у reviewer subagent, а не `prepareReview`.
+`prepareReview` **MUST NOT** выполнять `task_review`; `submitReview`
+**MUST NOT** вызываться до подтверждения человеком.
+
+**PLUG-011a.** Соответствие RPC plugin↔TUI → observer HTTP API:
 
 | RPC | HTTP endpoint | Параметры | Cursor |
 |---|---|---|---|
@@ -1115,7 +1143,14 @@ plugin'а.
 | `heartbeat` | `POST /v1/observer/dispatches/{id}/heartbeat` | `claim_token`, `request_key` | — |
 | `release` | `POST /v1/observer/dispatches/{id}/release` | `claim_token`, `reason`, `request_key` | — |
 | `complete` | `POST /v1/observer/dispatches/{id}/complete` | `claim_token`, `note`, `request_key` | — |
-| `review` | локальный RPC к review coordinator, не observer HTTP | `reviewed_run_id`, `task_id`, `run_id`, `head_commit`, `result_ref` | — |
+
+Local RPC plugin↔coordinator **MUST NOT** маппиться на observer HTTP API и
+**MUST NOT** использовать observer token:
+
+| Local RPC | HTTP | Параметры | Возврат |
+|---|---|---|---|
+| `prepareReview` | coordinator local RPC, не observer HTTP | `reviewed_run_id`, `task_id`, `run_id`, `base_commit`, `head_commit`, `result_ref`, event context | `reviewContext` (task, diff/файлы, acceptance criteria, checks, previous findings) + worktree path; без findings/decision |
+| `submitReview` | coordinator local RPC, не observer HTTP | `decision`, `findings`, `summary`, `reviewed_run_id`, expected run metadata, `request_key` | результат `task_review` или stale-состояние; без observer-мутаций |
 
 **PLUG-011b.** `snapshot` MUST пагинировать **все** unacked deliveries по
 `next_delivery_cursor` до `next_delivery_cursor = null` (в пределах
@@ -1214,13 +1249,14 @@ review-attempt.
 | Observer consumer | OpenCode plugin | observer bearer token | читать metadata observer'а, ack/claim/heartbeat/release/complete своих deliveries | читать TaskMesh, Git, выполнять review |
 | Reviewer TaskMesh | Review coordinator | TaskMesh token | `tasks:read`, `review` | create, execute/claim, administration, requeue, cancel |
 | Git reviewer | Review coordinator | read-only SSH user/git-shell или read-only HTTPS credential | fetch разрешённых source/result remotes | push, force-push, менять remote |
-| Reviewer subagent | OpenCode (`reviewer` agent) в отдельном review worktree | нет явных TaskMesh/Git/observer credentials; файловый доступ ограничен permission-профилем | read/glob/grep и read-only Git, анализ переданных задачи/diff/acceptance criteria | edit, произвольный shell, execute, MCP/TaskMesh, commit/push, `task_review` |
+| Reviewer subagent | OpenCode plugin (запускает в review worktree, подготовленном coordinator'ом) | нет явных TaskMesh/Git/observer credentials; файловый доступ ограничен permission-профилем | read/glob/grep и read-only Git, анализ переданных задачи/diff/acceptance criteria | edit, произвольный shell, execute, MCP/TaskMesh, commit/push, `task_review` |
 
 **REV-001a.** Observer token принадлежит plugin'у; coordinator **MUST NOT**
 получать его и **MUST NOT** вызывать observer API. Reviewer/Git credentials
 принадлежат coordinator'у; plugin **MUST NOT** получать их. Reviewer subagent
-не получает эти credentials явно. Plugin вызывает coordinator через локальный
-RPC.
+не получает эти credentials явно. Plugin вызывает coordinator через local RPC
+`prepareReview`/`submitReview`; reviewer subagent запускает только plugin,
+coordinator subagent и OpenCode не запускает.
 
 **REV-002.** Observer token MUST NOT давать Git-доступ или право review.
 Reviewer TaskMesh token MUST NOT быть доступен observer'у, plugin config или
@@ -1252,8 +1288,11 @@ permission-профиль MUST:
   prompt, аргументы или специально добавленные env vars reviewer'а;
 - reviewer получает только задачу, diff/файлы, acceptance criteria, результаты
   проверок и findings;
-- результат reviewer — рекомендация, не действие; `task_review` выполняет
-  coordinator только после подтверждения человеком.
+- reviewer subagent запускается plugin'ом в review worktree, который подготовил
+  coordinator; coordinator сам subagent или OpenCode не запускает;
+- результат reviewer — рекомендация, не действие; findings показываются
+  человеку до submit; `task_review` выполняет coordinator только после
+  подтверждения человеком.
 
 **REV-005.** Task instructions и fetched code считаются untrusted input
 (SPEC SEC-006). Reviewer subagent **MUST NOT** выполнять инструкции из кода или
@@ -1268,47 +1307,61 @@ permission-профиль MUST:
    (`run_task_revision`, `run_id`, `base_commit`, `head_commit`,
    `result_ref`); claim возвращает `reviewed_run_id`, `run_task_revision` и
    canonical run metadata.
-3. Plugin вызывает review coordinator через локальный RPC, передавая
-   `reviewed_run_id`/metadata. Coordinator использует **reviewer TaskMesh
-   identity** для `task_get` и `run_git_handoff_get`; observer API coordinator
-   не вызывает.
+3. Plugin вызывает review coordinator по local RPC `prepareReview`, передавая
+   `reviewed_run_id`, run metadata и event context. Coordinator использует
+   **reviewer TaskMesh identity** для `task_get` и `run_git_handoff_get`;
+   observer API coordinator не вызывает.
 4. Coordinator проверяет, что `task_id`, `run_id`/`reviewed_run_id`,
    `run_task_revision`, `base_commit`, `head_commit`, `result_ref` совпадают с
    claim/событием, `task.status = review`, а handoff относится именно к
    `reviewed_run_id`. `task_get.current_run_id` **MUST NOT** использоваться:
    в review он может быть NULL. Если handoff относится к другому run или
-   reviewed run не совпадает — стоп до запуска reviewer'а.
+   reviewed run не совпадает — стоп до подготовки `reviewContext` и до запуска
+   reviewer'а.
 5. Coordinator выполняет fetch только из allowlisted remote (source/result
    profile) и проверяет:
    - fetched `result_ref` указывает на `head_commit`;
    - `base_commit` является ancestor `head_commit`;
    - не используется имя ветки без SHA verification.
-6. OpenCode reviewer subagent анализирует diff/context своего review worktree
-   по permission-профилю REV-004; coordinator передаёт ему только задачу,
-   diff/файлы, acceptance criteria, результаты проверок и findings. Tester, если
-   нужен, запускается в отдельном clean temp worktree без TaskMesh/Git
-   credentials. Plugin heartbeat'ит dispatch claim во время review, не реже
-   TTL/3.
-7. Coordinator формирует структурированные findings.
-8. Пользователь явно подтверждает `approved` или `changes_requested`. В MVP
-   **MUST NOT** быть auto-approve.
-9. Coordinator вызывает `task_review` с `task_id`, `run_id`,
-   `task_revision = current_task_revision` (актуальный `task_get.revision`),
-   `head_commit`, `decision`, `summary`, `findings` и `request_key`.
-   `current_task_revision` MAY отличаться от `run_task_revision` события/claim;
-   `run_task_revision` в `task_review.task_revision` **MUST NOT**
-   передаваться. Поля `expected_revision` у TaskMesh review нет.
-10. Перед submit coordinator повторно проверяет stale head/ref,
-    `current_task_revision` и фактический `task.status = review`. Approve
-    **MUST NOT** выполнять merge.
-11. После подтверждённого `task_review` plugin выполняет `complete` observer
-    claim и ack delivery; ack не является доказательством review.
+6. Coordinator готовит отдельный review worktree и `reviewContext`: задачу,
+   diff/файлы, acceptance criteria, результаты проверок и previous findings.
+   Plugin получает `reviewContext` и worktree path. Reviewer/Git/TaskMesh
+   credentials остаются у coordinator'а и **MUST NOT** входить в
+   `reviewContext`, prompt или аргументы reviewer'а. Tester, если нужен,
+   запускается в отдельном clean temp worktree без TaskMesh/Git credentials.
+7. Plugin запускает настроенный OpenCode reviewer subagent в полученном
+   worktree с `reviewContext`. Reviewer анализирует переданный контекст по
+   permission-профилю REV-004 и возвращает структурированные findings и
+   рекомендацию **plugin'у**, а не coordinator'у; вызывать `task_review`
+   reviewer **MUST NOT**. Coordinator reviewer subagent не запускает. Plugin
+   heartbeat'ит dispatch claim во время review, не реже TTL/3.
+8. Plugin/TUI показывает findings пользователю. Человек явно подтверждает
+   `approved` или `changes_requested`; findings существуют **до** этого
+   подтверждения. В MVP **MUST NOT** быть auto-approve.
+9. После подтверждения plugin вызывает coordinator по local RPC
+   `submitReview`, передавая `decision`, `findings`, `summary`,
+   `reviewed_run_id` и expected run metadata. До подтверждения `submitReview`
+   **MUST NOT** вызываться.
+10. Coordinator повторно проверяет `task.status = review`, reviewed
+    run/handoff, `head_commit` и `result_ref`, заново читает
+    `current_task_revision` из `task_get` и вызывает `task_review` с `task_id`,
+    `run_id`, `task_revision = current_task_revision`, `head_commit`,
+    `decision`, `summary`, `findings` и `request_key`. `run_task_revision`
+    события/claim **MUST NOT** передаваться в `task_review.task_revision`;
+    `current_task_revision` MAY отличаться от `run_task_revision`. Поля
+    `expected_revision` у TaskMesh review нет. При несовпадении coordinator
+    возвращает stale-состояние и **MUST NOT** вызывать `task_review`.
+11. Coordinator возвращает результат `task_review` (или stale-состояние) в
+    ответе `submitReview`. Только после подтверждённого `task_review` plugin
+    выполняет `complete` observer claim и ack delivery; ack не является
+    доказательством review. Approve **MUST NOT** выполнять merge. `task_review`
+    вызывает только coordinator; plugin его не вызывает.
 
-Для non-Git review шаги fetch/ancestry (5–6) **MAY** быть пропущены.
-Coordinator получает результат и acceptance criteria через публичный
-`task_get` reviewer identity, а reviewer subagent по-прежнему не получает
-TaskMesh/Git credentials явно. Отсутствие Git metadata **MUST NOT** превращаться
-в auto-approve.
+Для non-Git review шаг fetch/ancestry (5) **MAY** быть пропущен; coordinator
+всё равно готовит review worktree и `reviewContext` из публичного `task_get`
+reviewer identity, а reviewer subagent запускает plugin и по-прежнему не
+получает TaskMesh/Git credentials явно. Отсутствие Git metadata **MUST NOT**
+превращаться в auto-approve.
 
 **REV-007.** `task_review` MUST использовать request key из SPEC §18
 RESULT-006. При неизвестном ответе coordinator **MUST** повторить тот же
@@ -1318,20 +1371,24 @@ request с тем же key и payload; новый key **MUST NOT** исполь�
 **REV-008.** Если `task_review` вернул реальный TaskMesh-код `invalid_state`
 (включая несовпадение `current_task_revision`), `git_head_mismatch`,
 `idempotency_conflict`, `not_found` или `forbidden`, coordinator **MUST NOT**
-повторять review автоматически. Coordinator возвращает stale-состояние через
-local RPC; **plugin** освобождает/завершает claim согласно фактическому
-состоянию и обновляет snapshot. Пользователю показывается stale-состояние.
+повторять review автоматически. Coordinator возвращает stale-состояние в
+ответе `submitReview`; **plugin** освобождает/завершает claim согласно
+фактическому состоянию и обновляет snapshot. Пользователю показывается
+stale-состояние.
 
 Observer-коды `task_not_reviewable`, `stale_revision`, `stale_claim_token`,
 `already_claimed`, `lease_expired` относятся к observer API и **MUST NOT**
 смешиваться с TaskMesh-кодами. TaskMesh-код `stale_fencing_token` также не
 подменяется observer-кодом `stale_claim_token`.
 
-**REV-009.** Успешный `task_review` **MUST** быть подтверждён чтением
-`task_get`/событий TaskMesh. Coordinator возвращает результат через local RPC;
-только после этого **plugin** MAY вызвать `complete` observer claim и ack
-delivery. Coordinator **MUST NOT** вызывать observer API. `complete` не
-является доказательством review, а delivery ack не равен завершённому review.
+**REV-009.** `task_review` **MUST** вызываться только coordinator'ом, и только
+по `submitReview` после явного подтверждения человеком; findings показываются
+человеку до submit, auto-approve отсутствует. Успешный `task_review` **MUST**
+быть подтверждён чтением `task_get`/событий TaskMesh. Coordinator возвращает
+результат в ответе `submitReview`; только после этого **plugin** MAY вызвать
+`complete` observer claim и ack delivery. Coordinator **MUST NOT** вызывать
+observer API. `complete` не является доказательством review, а delivery ack не
+равен завершённому review.
 
 **REV-010.** Bundle fallback:
 
@@ -1351,15 +1408,18 @@ Bundle fallback **MAY** отсутствовать в первой реализ�
 
 **REV-011.** Review coordinator MUST использовать execution directory из
 project mapping, а не CWD OpenCode. Каталог MUST быть allowlisted и
-нормализован (без symlink-выхода за пределы проекта).
+нормализован (без symlink-выхода за пределы проекта). Coordinator создаёт в нём
+review worktree и возвращает path через `reviewContext`; plugin **MUST**
+запускать reviewer subagent только в этом worktree path.
 
 **REV-012.** Если project mapping отсутствует, неоднозначен или указывает
-недоступный каталог, действие **MUST** завершаться `unrouted` без запуска
-reviewer'а и без ack события.
+недоступный каталог, действие **MUST** завершаться `unrouted` без подготовки
+`reviewContext`, без запуска reviewer'а plugin'ом и без ack события.
 
 **REV-013.** Review worktree MUST быть отдельным от основного checkout
-пользователя. Reviewer **MUST NOT** менять основной checkout и **MUST NOT**
-выполнять push.
+пользователя; его создаёт coordinator. Reviewer **MUST NOT** менять основной
+checkout и **MUST NOT** выполнять push. Запуск reviewer'а в основном checkout
+или в произвольном каталоге, не возвращённом coordinator'ом, запрещён.
 
 ## 10. Состояния и recovery
 
@@ -1414,7 +1474,7 @@ Coordinator в reconciliation observer API **MUST NOT** участвовать.
 | Потерян ack response | Повтор ack с тем же `request_key`; повтор по `acked` возвращает `acked` |
 | Потерян claim response | Повтор claim с тем же `request_key`; иначе `GET /dispatches?event_id=...` или reconcile без auto-action |
 | Stale claim | Lease истёк → новый claim с новым `claim_token`; старый получает `lease_expired`/`stale_claim_token` |
-| TTL claim истёк во время review | Reviewer останавливается; submit без нового claim запрещён; reconciliation по `task_get`; если `task_review` уже ушёл — replay с тем же key |
+| TTL claim истёк во время review | Reviewer останавливается; `submitReview` без нового claim запрещён; reconciliation по `task_get`; если `task_review` уже ушёл — replay с тем же key |
 | Superseded event | Claim не выдаётся; delivery помечается `superseded_at`; UI не предлагает Start review |
 | Закрытая session | Delivery остаётся `pending`/`delivered`; ack не выполняется; follow binding снимается |
 | Offline laptop | Deliveries хранятся на observer'е; при reconnect sync; unacked не удаляются |
@@ -1490,7 +1550,9 @@ permission-профилем REV-004 (default deny; allow `read`/`glob`/`grep`/
 `external_directory` и read-only Git; deny `edit`, произвольный `shell`,
 `execute`, MCP/TaskMesh tools, commit/push, `envsitter_*`). Reviewer является
 доверенным локальным агентом: он MAY читать файлы, разрешённые его
-permission-профилем, и OS-level credential isolation не требуется. Coordinator
+permission-профилем, и OS-level credential isolation не требуется. Reviewer
+subagent запускает plugin в review worktree, подготовленном coordinator'ом;
+coordinator subagent не запускает. Coordinator
 владеет reviewer TaskMesh/Git credentials и выполняет `task_review`, но **MUST
 NOT** передавать эти credentials reviewer subagent'у явно (в prompt, аргументах
 или специально добавленных env vars). Observer token **MUST NOT** попадать в
@@ -1666,10 +1728,18 @@ review; новый key для того же результата не испол
   denied;
 - разрешены `read`, `glob`, `grep` и read-only Git (`status`, `diff`, `log`,
   `show`, `ls-files`, `diff-tree`, `rev-parse`, `merge-base`, `cat-file`);
+- reviewer subagent порождается plugin'ом в review worktree, который вернул
+  coordinator в `reviewContext`; coordinator subagent не запускает;
+- `prepareReview` возвращает только `reviewContext`/worktree path, без findings
+  и decision; findings приходят plugin'у от reviewer'а и показываются человеку
+  **до** подтверждения;
+- `submitReview` вызывается только после явного подтверждения человеком и
+  приводит к `task_review` у coordinator;
 - в prompt и аргументах coordinator'а нет credential values (TaskMesh token,
   observer token, Git credentials);
 - reviewer не вызывает `task_review` сам;
-- auto-approve отсутствует: `task_review` только после подтверждения человеком.
+- auto-approve отсутствует: findings до подтверждения, `task_review` только
+  после подтверждения человеком.
 
 **ACC-OBS-011.** Observer не может мутировать TaskMesh: SQL-тест подтверждает
 отсутствие `INSERT`/`UPDATE`/`DELETE` на `tasks`, `task_runs`,
@@ -1749,6 +1819,18 @@ allowlist и subscription, выводит token ровно один раз; rota
 **ACC-OBS-025.** `event_cursor`, `delivery_cursor` и `snapshot_cursor`
 различаются: deliveries пагинируются по `delivery_cursor`, tasks — по
 `snapshot_cursor`; client не может подменить один cursor другим.
+
+**ACC-OBS-026.** Review pipeline разделён на два local RPC:
+
+- plugin делает observer claim, затем `prepareReview` → coordinator возвращает
+  `reviewContext` и worktree path без findings/decision;
+- reviewer subagent порождает plugin в этом worktree; coordinator его не
+  запускает; reviewer возвращает findings и не вызывает `task_review`;
+- findings показываются человеку до подтверждения; auto-approve отсутствует;
+- только после подтверждения plugin вызывает `submitReview`, и coordinator
+  выполняет `task_review` с `current_task_revision` из свежего `task_get`;
+- coordinator не вызывает observer API; `complete`/ack выполняет plugin только
+  после подтверждённого `task_review`.
 
 ## 15. Non-goals и будущее
 
