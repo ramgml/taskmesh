@@ -55,6 +55,7 @@ type Run struct {
 	VerificationLevel VerificationLevel `json:"verification_level"`
 	Result            *RunResult        `json:"result,omitempty"`
 	Error             *RunError         `json:"error,omitempty"`
+	Salvaged          *RunSalvaged      `json:"salvaged,omitempty"`
 	StartedAt         time.Time         `json:"started_at"`
 	FinishedAt        *time.Time        `json:"finished_at,omitempty"`
 }
@@ -105,6 +106,35 @@ type RunError struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
 	Retryable bool   `json:"retryable"`
+}
+
+// RunSalvaged is the Git work of a failed run that the runner published
+// anyway.
+//
+// The block is not an accepted result: the run stays failed, the task status,
+// the review semantics and the failure budget do not change (SPEC §26
+// GIT-011). It only keeps the code of the attempt reachable through the
+// result ref of the run, so the next attempt can build on it.
+type RunSalvaged struct {
+	// BaseCommit is the base commit of the run.
+	BaseCommit string `json:"base_commit"`
+	// HeadCommit is the published head of the work.
+	HeadCommit string `json:"head_commit"`
+	// ResultRef is the result ref of the run.
+	ResultRef string `json:"result_ref"`
+	// Delivery is remote or bundle.
+	Delivery string `json:"delivery"`
+	// BundleArtifactID is the finalized bundle of a bundle delivery.
+	BundleArtifactID *ArtifactID `json:"bundle_artifact_id,omitempty"`
+}
+
+// Empty reports whether the block carries no salvage at all.
+//
+// An empty block is not a salvage: a client without the work of the attempt
+// reports a plain failure (SPEC §26 GIT-011).
+func (s RunSalvaged) Empty() bool {
+	return s.BaseCommit == "" && s.HeadCommit == "" && s.ResultRef == "" &&
+		s.Delivery == "" && s.BundleArtifactID == nil
 }
 
 // ArtifactRef references a finalized artifact (SPEC §25 ART-004).

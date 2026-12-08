@@ -88,10 +88,13 @@ func (r *Repository) Lock(ctx context.Context, tx pgx.Tx, id domain.RunID) (doma
 }
 
 // ByTask returns the runs of a task, newest first.
+//
+// The listing is bounded like every other run listing: the read model carries
+// the task snapshot of every run.
 func (r *Repository) ByTask(ctx context.Context, taskID domain.TaskID) ([]domain.Run, error) {
 	rows, err := r.pool.Query(ctx,
 		`SELECT `+runColumns+` FROM task_runs WHERE task_id = $1
-		 ORDER BY attempt DESC, id DESC`, taskID)
+		 ORDER BY attempt DESC, id DESC LIMIT $2`, taskID, DefaultLimit)
 	if err != nil {
 		return nil, fmt.Errorf("runstore: runs by task: %w", err)
 	}
@@ -156,7 +159,7 @@ func (r *Repository) SetStatus(ctx context.Context, tx pgx.Tx, id domain.RunID,
 // The result is written once, together with the terminal status of the run.
 func (r *Repository) SetResult(ctx context.Context, tx pgx.Tx, id domain.RunID,
 	from []domain.RunStatus, to domain.RunStatus, result *domain.RunResult,
-	runError *domain.RunError) (domain.Run, error) {
+	runError *domain.RunError, salvaged *domain.RunSalvaged) (domain.Run, error) {
 
 	encodedResult, err := json.Marshal(result)
 	if err != nil {
@@ -165,6 +168,10 @@ func (r *Repository) SetResult(ctx context.Context, tx pgx.Tx, id domain.RunID,
 	encodedError, err := json.Marshal(runError)
 	if err != nil {
 		return domain.Run{}, fmt.Errorf("runstore: encode error: %w", err)
+	}
+	encodedSalvaged, err := json.Marshal(salvaged)
+	if err != nil {
+		return domain.Run{}, fmt.Errorf("runstore: encode salvaged: %w", err)
 	}
 
 	values := make([]string, 0, len(from))
@@ -177,10 +184,11 @@ func (r *Repository) SetResult(ctx context.Context, tx pgx.Tx, id domain.RunID,
 			status = $3,
 			result = $4,
 			error = $5,
+			salvaged = $6,
 			finished_at = now()
 		 WHERE id = $1 AND status = ANY($2::text[])
 		 RETURNING `+runColumns,
-		id, values, string(to), encodedResult, encodedError)
+		id, values, string(to), encodedResult, encodedError, encodedSalvaged)
 
 	updated, err := scanRun(row)
 	if err != nil {
@@ -281,7 +289,7 @@ const DefaultLimit = 100
 const runColumns = `id, task_id, task_revision, task_snapshot, agent_id,
 	client_instance_id, attempt, fencing_token, status, lease_expires_at,
 	workspace_host_id, workspace_id, continuation_of, review_id, verification_level,
-	result, error, started_at, finished_at,
+	result, error, salvaged, started_at, finished_at,
 	git_profile_id, source_remote, result_remote, target_branch, result_ref,
 	base_commit, delivery`
 
@@ -303,6 +311,7 @@ func scanRunRow(row rowScanner) (domain.Run, error) {
 		snapshot     []byte
 		result       []byte
 		runError     []byte
+		salvaged     []byte
 		status       string
 		verification string
 		clientID     *string
@@ -323,7 +332,7 @@ func scanRunRow(row rowScanner) (domain.Run, error) {
 		&run.ID, &run.TaskID, &run.TaskRevision, &snapshot, &run.AgentID,
 		&clientID, &run.Attempt, &run.FencingToken, &status,
 		&run.LeaseExpiresAt, &hostID, &workspace, &continuation, &reviewID,
-		&verification, &result, &runError, &run.StartedAt, &run.FinishedAt,
+		&verification, &result, &runError, &salvaged, &run.StartedAt, &run.FinishedAt,
 		&profileID, &sourceRemote, &resultRemote,
 		&targetBranch, &resultRef, &baseCommit, &delivery)
 	if err != nil {
@@ -365,6 +374,13 @@ func scanRunRow(row rowScanner) (domain.Run, error) {
 			return domain.Run{}, fmt.Errorf("runstore: decode error: %w", err)
 		}
 		run.Error = &decoded
+	}
+	if len(salvaged) > 0 && string(salvaged) != "null" {
+		var decoded domain.RunSalvaged
+		if err := json.Unmarshal(salvaged, &decoded); err != nil {
+			return domain.Run{}, fmt.Errorf("runstore: decode salvaged: %w", err)
+		}
+		run.Salvaged = &decoded
 	}
 	if hostID != nil && workspace != nil {
 		run.Workspace = &domain.WorkspaceBinding{

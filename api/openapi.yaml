@@ -456,6 +456,8 @@ paths:
                   format: int64
                 error:
                   $ref: "#/components/schemas/RunError"
+                salvaged:
+                  $ref: "#/components/schemas/RunSalvaged"
       responses:
         "200":
           description: The terminal state of the task.
@@ -882,6 +884,10 @@ components:
           items:
             type: string
             format: uuid
+        runs:
+          type: array
+          items:
+            $ref: "#/components/schemas/Run"
 
     SchedulingDiagnostics:
       type: object
@@ -1125,6 +1131,9 @@ components:
         task_revision:
           type: integer
           format: int64
+        task_snapshot:
+          type: object
+          description: Immutable task revision captured at claim time.
         agent_id:
           type: string
           format: uuid
@@ -1148,6 +1157,12 @@ components:
         verification_level:
           type: string
           enum: [self_reported, runner_attested]
+        result:
+          $ref: "#/components/schemas/RunResult"
+        error:
+          $ref: "#/components/schemas/RunError"
+        salvaged:
+          $ref: "#/components/schemas/RunSalvaged"
         handoff:
           $ref: "#/components/schemas/GitHandoff"
 
@@ -1273,6 +1288,24 @@ components:
           type: string
         retryable:
           type: boolean
+
+    RunSalvaged:
+      type: object
+      description: Salvaged work of a failed run; not an accepted result.
+      required: [base_commit, head_commit, result_ref, delivery]
+      properties:
+        base_commit:
+          type: string
+        head_commit:
+          type: string
+        result_ref:
+          type: string
+        delivery:
+          type: string
+          enum: [remote, bundle]
+        bundle_artifact_id:
+          type: string
+          format: uuid
 
     CompleteRequest:
       type: object

@@ -10,8 +10,11 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/google/uuid"
+
 	"github.com/taskmesh/taskmesh/internal/auth"
 	"github.com/taskmesh/taskmesh/internal/domain"
+	"github.com/taskmesh/taskmesh/internal/service/githandoff"
 	"github.com/taskmesh/taskmesh/internal/store/postgres"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/eventstore"
 )
@@ -128,7 +131,7 @@ func (s *Service) Complete(ctx context.Context, principal *auth.Principal,
 	}
 
 	run, err := s.runs.SetResult(ctx, tx, ownership.Run.ID,
-		[]domain.RunStatus{domain.RunStatusActive}, domain.RunStatusSucceeded, &result, nil)
+		[]domain.RunStatus{domain.RunStatusActive}, domain.RunStatusSucceeded, &result, nil, nil)
 	if err != nil {
 		return TerminalResult{}, err
 	}
@@ -233,6 +236,11 @@ type FailRequest struct {
 	FencingToken domain.FencingToken
 	// Error classifies the failure.
 	Error domain.RunError
+	// Salvaged is the Git work of the failed attempt that the runner
+	// published anyway. It is not an accepted result: the run stays failed
+	// and the task transition, the review and the failure budget do not
+	// change (SPEC §9.3, §26 GIT-011).
+	Salvaged *domain.RunSalvaged
 	// RequestKey makes the command idempotent.
 	RequestKey domain.RequestKey
 }
@@ -288,7 +296,8 @@ func (s *Service) Fail(ctx context.Context, principal *auth.Principal,
 
 	runError := req.Error
 	run, err := s.runs.SetResult(ctx, tx, ownership.Run.ID,
-		[]domain.RunStatus{domain.RunStatusActive}, domain.RunStatusFailed, nil, &runError)
+		[]domain.RunStatus{domain.RunStatusActive}, domain.RunStatusFailed, nil, &runError,
+		salvageOfRun(ownership.Run, req.Salvaged))
 	if err != nil {
 		return TerminalResult{}, err
 	}
@@ -327,20 +336,26 @@ func (s *Service) Fail(ctx context.Context, principal *auth.Principal,
 		}
 	}
 
+	data := map[string]any{
+		"reason":          reason,
+		"error":           runError.Code,
+		"retryable":       runError.Retryable,
+		"failed_attempts": updated.FailedAttempts,
+		"max_attempts":    updated.MaxAttempts,
+		"revision":        updated.Revision,
+		"status":          string(updated.Status),
+	}
+	if run.Salvaged != nil {
+		// The failure also carries the work of the attempt. The flag is
+		// additive: the fields of a failure stay the same.
+		data["salvaged"] = true
+	}
 	if _, err := s.events.Append(ctx, tx, eventstore.Event{
 		TaskID:  &updated.ID,
 		RunID:   &run.ID,
 		AgentID: &principal.AgentID,
 		Type:    eventType,
-		Data: map[string]any{
-			"reason":          reason,
-			"error":           runError.Code,
-			"retryable":       runError.Retryable,
-			"failed_attempts": updated.FailedAttempts,
-			"max_attempts":    updated.MaxAttempts,
-			"revision":        updated.Revision,
-			"status":          string(updated.Status),
-		},
+		Data:    data,
 	}); err != nil {
 		return TerminalResult{}, err
 	}
@@ -364,6 +379,54 @@ func (s *Service) Fail(ctx context.Context, principal *auth.Principal,
 		return TerminalResult{}, fmt.Errorf("runs: commit: %w", err)
 	}
 	return outcome, nil
+}
+
+// salvageOfRun returns the salvaged block that belongs to the run.
+//
+// The block is self reported: the server cannot fetch the commit, but it
+// checks that the block describes this very run. A block that does not match
+// the handoff of the run is dropped, so a failure never stores a salvage that
+// points elsewhere (SPEC §26 GIT-011).
+func salvageOfRun(run domain.Run, salvaged *domain.RunSalvaged) *domain.RunSalvaged {
+	if salvaged == nil || salvaged.Empty() {
+		return nil
+	}
+	// Only a Git run has a result ref that the work of the attempt can be
+	// published under.
+	handoff := run.GitHandoff
+	if handoff == nil || handoff.ResultRef == "" {
+		return nil
+	}
+	if salvaged.ResultRef != handoff.ResultRef {
+		return nil
+	}
+	if salvaged.BaseCommit != handoff.BaseCommit {
+		return nil
+	}
+	if !githandoff.IsFullSHA(salvaged.BaseCommit) ||
+		!githandoff.IsFullSHA(salvaged.HeadCommit) {
+		return nil
+	}
+	// A salvage that does not move from the base commit is not a result.
+	if salvaged.HeadCommit == salvaged.BaseCommit {
+		return nil
+	}
+	switch salvaged.Delivery {
+	case domain.GitDeliveryRemote:
+		if salvaged.BundleArtifactID != nil {
+			return nil
+		}
+	case domain.GitDeliveryBundle:
+		if salvaged.BundleArtifactID == nil {
+			return nil
+		}
+		if _, err := uuid.Parse(string(*salvaged.BundleArtifactID)); err != nil {
+			return nil
+		}
+	default:
+		return nil
+	}
+	return salvaged
 }
 
 // BlockRequest describes the blocking of a run.
