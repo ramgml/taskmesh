@@ -1095,10 +1095,12 @@ Ack выполняется только явным действием, пред�
 Повторная доставка MAY быть показана как обновление существующего элемента,
 но **MUST NOT** создавать второй независимый review-attempt.
 
-**PLUG-010.** Server part **MUST NOT** вызывать `task_review`, `task_claim`,
-`task_requeue` или `task_cancel` observer-токеном. Такие действия выполняет
-только review coordinator своим reviewer identity по local RPC `submitReview`
-после подтверждения человеком.
+**PLUG-010.** Server part **MUST NOT** вызывать TaskMesh-команды
+observer-токеном. Из действий `task_review`, `task_claim`, `task_requeue`,
+`task_cancel` observer-интеграция выполняет только `task_review`, и только
+review coordinator своей reviewer identity по local RPC `submitReview` после
+подтверждения человеком. `task_claim`, `task_requeue`, `task_cancel` не входят
+в область observer-интеграции и reviewer identity их не выполняет (REV-001).
 
 ### 8.3. RPC
 
