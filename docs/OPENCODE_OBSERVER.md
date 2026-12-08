@@ -1,8 +1,8 @@
 # TaskMesh observer и интеграция с OpenCode V2
 
 - **ID:** OBS-SPEC-001
-- **Статус:** Draft integration spec v0.1
-- **Дата:** 2026-12-08
+- **Статус:** Draft integration spec v0.2
+- **Дата:** 2026-12-08 (ревизия 2)
 - **Нормативная база:** [SPEC.md](SPEC.md), [DECISIONS.md](DECISIONS.md), [AGENT_PROTOCOL.md](AGENT_PROTOCOL.md)
 - **Область:** опциональная интеграция; не является частью baseline TaskMesh.
 
@@ -175,22 +175,23 @@ TUI) и **MUST NOT** входить в core TaskMesh, `taskmesh-mcp` или
 
 ### 3.2. Права PostgreSQL
 
-**OBS-012.** Роль PostgreSQL observer'а (`taskmesh_observer`) MUST иметь доступ
-только к metadata, необходимой для событий. Предпочтительно использовать
-стабильные read-only views; при column-level grants перечень колонок тот же:
+**OBS-012.** Чтение TaskMesh observer'ом MUST идти только через стабильные
+read-only views. Роль `taskmesh_observer` MUST иметь `SELECT` только на эти
+views; direct table `SELECT` для observer role запрещён. Views MUST отдавать
+только metadata:
 
-- `projects`: `id`, `name`;
-- `tasks`: `id`, `project_id`, `title`, `status`, `revision`, `updated_at`,
-  `current_run_id`, `base_commit`, `review_policy`;
-- `task_runs`: `id`, `task_id`, `task_revision`, `attempt`, `status`,
-  `started_at`, `finished_at`;
-- `run_git_results`: `run_id`, `base_commit`, `head_commit`, `result_ref`,
-  `git_profile_id`;
-- `task_events`: только metadata-колонки `source_cursor`, `task_id`,
-  `run_id`, тип и timestamp. Если в TaskMesh колонка называется `cursor`,
-  стабильный view MUST отдавать alias `cursor AS source_cursor`; observer read
-  contract использует только `source_cursor`. Payload events читать не
-  требуется.
+- `observer_project_metadata`: `id`, `name`;
+- `observer_task_metadata`: `id`, `project_id`, `title`, `status`, `revision`,
+  `updated_at`, `current_run_id` (nullable metadata), `base_commit`,
+  `review_policy`;
+- `observer_run_metadata`: `id`, `task_id`, `task_revision`, `attempt`,
+  `status`, `started_at`, `finished_at`;
+- `observer_run_git_metadata`: `run_id`, `base_commit`, `head_commit`,
+  `result_ref`, `git_profile_id`;
+- `observer_event_metadata`: `source_cursor`, `task_id`, `run_id`, event type,
+  timestamp. Если в TaskMesh колонка называется `cursor`, view MUST отдавать
+  alias `cursor AS source_cursor`; observer read contract использует только
+  `source_cursor`. Payload events читать не требуется.
 
 **OBS-012a.** Роль observer'а MUST NOT иметь `SELECT` на
 `tasks.instructions`, `tasks.acceptance_criteria`, `tasks.context`,
@@ -201,15 +202,32 @@ notification/inbox и не должны быть доступны observer'у.
 **OBS-012b.** Роль observer'а MAY иметь `USAGE` на схему TaskMesh,
 `INSERT`/`UPDATE` только на собственные таблицы `observer_*`, а также
 `USAGE`/`CREATE` в выделенной схеме observer'а в объёме, необходимом
-миграциям observer'а.
+миграциям observer'а. Column grants внутри views — деталь реализации views,
+а не разрешение на direct table `SELECT`.
+
+**OBS-012c.** Для review observer MUST вычислять канонический **reviewed run**
+из `observer_run_metadata`:
+
+1. `task_id` = задача события;
+2. `status = 'succeeded'`;
+3. `task_revision = tasks.revision`;
+4. ordering: `attempt DESC`, затем `finished_at DESC NULLS LAST`, затем
+   `started_at DESC NULLS LAST`, затем `id DESC`;
+5. первый row — reviewed run.
+
+`run_git_results` MUST браться по `reviewed_run.id`; `base_commit`/`head_commit`/
+`result_ref` события — из `observer_run_git_metadata`, а не из `tasks.base_commit`.
+`tasks.current_run_id` в review MAY быть NULL и **MUST NOT** использоваться как
+признак reviewed run.
 
 **OBS-013.** Права роли MUST реализовывать OBS-004: роль observer'а MUST NOT
 иметь `INSERT`, `UPDATE`, `DELETE` или `TRUNCATE` на таблицы TaskMesh и MUST
 NOT менять ownership, locks, events, reviews или idempotency records TaskMesh.
 
-**OBS-014.** Предпочтительно читать TaskMesh через стабильные read-only views,
-созданные отдельной миграцией TaskMesh. Имена views и точный набор колонок —
-деталь реализации; они MUST быть неизменяемым read contract для observer'а.
+**OBS-014.** Views из OBS-012 MUST создаваться отдельной миграцией TaskMesh
+как часть этой интеграции; это отдельная задача TaskMesh, а не изменение
+observer'а. Имена views и точный набор колонок — стабильный read contract
+observer'а. Observer MUST NOT читать таблицы TaskMesh напрямую в обход views.
 
 **OBS-015.** Отсутствие права записи в TaskMesh MUST проверяться тестом прав
 (см. ACC-OBS-011), а не только конфигурацией.
@@ -263,6 +281,12 @@ MUST NOT приниматься API TaskMesh, MCP, Git remote или review acti
 | `result_ref` | string или null | да | Server-issued result ref, если известна |
 | `created_at` | RFC 3339 | да | Время создания события observer'ом |
 | `updated_at` | RFC 3339 | да | `updated_at` задачи TaskMesh, на основании которого построено событие |
+
+**EVT-001a.** Для `review_ready` `run_id` MUST быть canonical reviewed run
+(OBS-012c), `task_revision` MUST браться из `task_runs.task_revision` этого
+run, а `base_commit`/`head_commit`/`result_ref` — из `run_git_results` того же
+run. `tasks.base_commit` **MUST NOT** использоваться для события: это может
+быть база следующего run.
 
 **EVT-002.** `event_type` и `status` связаны, но не взаимозаменяемы:
 
@@ -364,11 +388,12 @@ actionable события. Если audit event и снимок расходят
 транзакционными в PostgreSQL observer'а. Событие **MUST NOT** считаться
 созданным, пока не зафиксированы и событие, и его deliveries.
 
-**EVT-013.** Observer MUST хранить собственный durable read cursor по
-TaskMesh audit events (далее `source_cursor`; не путать с `event_cursor` и
-`delivery_cursor`), чтобы после рестарта продолжать с минимальным окном
-повторного чтения. Потеря этого `source_cursor` **MUST** восстанавливаться
-snapshot reconciliation (см. §10).
+**EVT-013.** Observer MUST хранить собственный durable read cursor в
+`observer_state.read_cursor` (`observer_source_cursor`). Это не per-event
+`source_cursor` и не `event_cursor`/`delivery_cursor`: `read_cursor` отмечает
+последнюю обработанную позицию TaskMesh audit stream. Потеря
+`observer_state.read_cursor` **MUST** восстанавливаться snapshot reconciliation
+(см. §10).
 
 ## 5. Хранилище observer
 
@@ -440,7 +465,6 @@ source_cursor, attempt)`. `event_key` — каноническое строко�
 | `status` | `pending`, `delivered`, `acked`, `expired` |
 | `created_at` | время создания |
 | `delivered_at` | nullable |
-| `delivery_lease_expires_at` | nullable; server bookkeeping lease выдачи |
 | `acked_at` | nullable |
 | `expired_at` | nullable |
 | `superseded_at` | nullable; событие/результат устарел |
@@ -458,16 +482,21 @@ source_cursor, attempt)`. `event_key` — каноническое строко�
 | `delivery_id` | FK на delivery, nullable при claim по event |
 | `event_id` | FK на событие |
 | `consumer_id` | владелец claim |
-| `result_key` | `event_id` или `(task_id, run_id, task_revision, head_commit)` |
+| `result_key` | NOT NULL string/hash из `(task_id, run_id, task_revision, coalesce(head_commit,''))`; единственный ключ результата |
 | `task_id`, `run_id`, `task_revision`, `head_commit` | ожидаемый результат |
 | `status` | `active`, `released`, `completed`, `expired` |
 | `lease_expires_at` | серверное время |
 | `claim_token` | монотонный token на уровне `result_key`, отдельный от TaskMesh fencing |
 | `created_at`, `updated_at`, `released_at`, `completed_at` | timestamps |
 
+`event_id` и `delivery_id` — только входные параметры claim, а не ключ
+результата. `result_key` MUST быть NOT NULL и одинаковым для всех способов
+получить один и тот же reviewed result.
+
 `claim_token` выделяется из `observer_claim_tokens` (STORE-016) и
-увеличивается при каждом новом claim того же `result_key`, а не только при
-создании строки claim. Сервер **MUST NOT** хранить `unclaimed` как статус:
+увеличивается **только** при успешном создании active claim того же
+`result_key` в одной транзакции. Ленивое закрытие истёкшего claim не
+увеличивает token. Сервер **MUST NOT** хранить `unclaimed` как статус:
 отсутствие active claim и есть `unclaimed`.
 
 **STORE-006.** `observer_audit` (или эквивалентный append-only audit log) MUST
@@ -485,11 +514,12 @@ source_cursor, attempt)`. `event_key` — каноническое строко�
 сохранённый результат, повтор по уже `acked` delivery возвращает текущее
 состояние `acked`.
 
-**STORE-009.** `event_cursor`, `delivery_cursor` и `snapshot_cursor` — разные
-opaque-значения. Observer **MUST NOT** переиспользовать любой из них после
-рестарта или архивации. `event_cursor` монотонен по событиям,
-`delivery_cursor` — по deliveries, `snapshot_cursor` кодирует
-`(updated_at, task_id)`.
+**STORE-009.** `event_cursor`, `delivery_cursor`, `snapshot_cursor` и
+`observer_state.read_cursor` — разные opaque-значения. Observer **MUST NOT**
+переиспользовать любой из них после рестарта или архивации. `event_cursor`
+монотонен по событиям, `delivery_cursor` — по deliveries, `snapshot_cursor`
+кодирует `(updated_at, task_id)`, `read_cursor` — позицию TaskMesh audit
+stream.
 
 **STORE-010.** Retention unacked deliveries — см. RET-001. Статус `expired`
 используется только при потере доступа consumer'а и не удаляет запись.
@@ -497,10 +527,11 @@ opaque-значения. Observer **MUST NOT** переиспользовать 
 **STORE-011.** Архивирование acked deliveries — см. RET-002. Оно **MUST NOT**
 удалять событие, пока на него есть неархивированная delivery.
 
-**STORE-012.** Для одного event/result **MUST** существовать не более одного
-active dispatch claim. Ограничение обеспечивается partial unique index,
-например по `event_id`, где `status = 'active'`, либо эквивалентным
-ограничением по `(task_id, run_id, task_revision, head_commit)`.
+**STORE-012.** Для одного `result_key` **MUST** существовать не более одного
+active dispatch claim. Ограничение обеспечивается partial unique index по
+`result_key`, где `status = 'active'`; composite-ключ active claim не
+используется. Event_id/delivery_id MAY различаться у разных входных
+параметров, но active claim на result_key один.
 
 **STORE-013.** `claim_token` в `observer_dispatch_claims` — это **отдельный**
 token observer'а на уровне `result_key`. Он **MUST NOT** совпадать по смыслу с
@@ -532,13 +563,14 @@ TTL или обслуживанием: потеря записи меняет и
 
 | Колонка | Смысл |
 |---|---|
-| `result_key` | PK; `event_id` или `(task_id, run_id, task_revision, head_commit)` |
+| `result_key` | PK; canonical string/hash `(task_id, run_id, task_revision, coalesce(head_commit,''))` |
 | `last_token` | последний выданный `claim_token` |
 | `updated_at` | timestamp |
 
-Выдача нового claim **MUST** атомарно увеличивать `last_token` для
-`result_key` и записывать его в claim. Token монотонен в пределах результата,
-даже если старые строки claim уже закрыты.
+Выдача нового active claim **MUST** атомарно увеличивать `last_token` для
+`result_key` и записывать его в claim в той же транзакции. Token монотонен в
+пределах результата, даже если старые строки claim уже закрыты. Composite PK
+из nullable-полей не используется.
 
 **STORE-017.** Dispatch claim TTL по умолчанию — 30 минут, максимум — 2 часа
 (конфигурируемо в этих пределах). Heartbeat продлевает lease, но **MUST NOT**
@@ -546,14 +578,26 @@ TTL или обслуживанием: потеря записи меняет и
 
 **STORE-018.** На **каждом** poll/reconcile, **до** выдачи deliveries и **до**
 claim, observer **MUST** сравнить событие с живым TaskMesh snapshot. Если
-snapshot больше не соответствует событию (`status`, `current_run_id`,
-`task_revision`, `head_commit` или `result_ref` изменились), observer **MUST**
-пометить `observer_events.superseded_at` и все его deliveries
-(`superseded_at`, `superseded_reason`). Superseded event и delivery остаются
-в истории, но **MUST NOT** быть actionable: `GET /deliveries` MUST NOT
-предлагать их как actionable, claim по ним **MUST NOT** выдаваться. Claim
+snapshot больше не соответствует событию (`status`, canonical reviewed run
+(OBS-012c), `task_revision`, `head_commit` или `result_ref` изменились),
+observer **MUST** пометить `observer_events.superseded_at` и все его
+deliveries (`superseded_at`, `superseded_reason`). Superseded event и delivery
+остаются в истории, но **MUST NOT** быть actionable: `GET /deliveries` MUST
+NOT предлагать их как actionable, claim по ним **MUST NOT** выдаваться. Claim
 дополнительно повторяет live-проверку (API-019), даже если poll ещё не успел
-пометить событие.
+пометить событие. `tasks.current_run_id` **MUST NOT** использоваться как
+признак текущего review run.
+
+**STORE-019.** `observer_state`:
+
+| Колонка | Смысл |
+|---|---|
+| `id` | PK; singleton row (например, `1`) |
+| `read_cursor` | durable `observer_source_cursor` — последняя обработанная позиция TaskMesh audit stream |
+| `updated_at` | timestamp |
+
+`observer_state.read_cursor` — единственный durable read cursor observer'а;
+per-event `source_cursor` и `event_cursor`/`delivery_cursor` его не заменяют.
 
 ## 6. HTTP API v1
 
@@ -607,13 +651,15 @@ already_claimed
 lease_expired
 stale_claim_token
 task_not_reviewable
+source_unavailable
 ```
 
-Других доменных кодов в v1 нет. HTTP 429 и 5xx MAY использовать
-transport-level `rate_limited` и `internal_error`; они не являются исходом
-domain-операции и считаются retryable с backoff. TaskMesh-коды
-(`invalid_state`, `git_head_mismatch`, `stale_fencing_token` и другие) не
-являются кодами observer API и не подменяются ими.
+Других доменных кодов в v1 нет. `source_unavailable` (HTTP 503) означает, что
+live-проверка TaskMesh snapshot при claim невозможна; это доменный исход
+observer API. `internal_error` и `rate_limited` остаются transport-level и не
+являются исходом domain-операции. TaskMesh-коды (`invalid_state`,
+`git_head_mismatch`, `stale_fencing_token` и другие) не являются кодами
+observer API и не подменяются ими.
 
 **API-007.** HTTP status mapping:
 
@@ -629,6 +675,7 @@ domain-операции и считаются retryable с backoff. TaskMesh-к�
 | `lease_expired` | 409 |
 | `stale_claim_token` | 409 |
 | `task_not_reviewable` | 409 |
+| `source_unavailable` | 503 |
 
 **API-008.** Лимит размера тела — 64 KiB по умолчанию (конфигурируемо, но не
 более 256 KiB). `limit` для списков — 1…200, по умолчанию 50. Превышение
@@ -675,9 +722,10 @@ GET /v1/observer/tasks?status=review,failed&project_id=<uuid>&limit=50&snapshot_
 - `project_id` — optional; если передан проект вне allowlist, вернуть
   `forbidden`;
 - без `project_id` возвращаются только проекты из allowlist;
-- ответ содержит metadata-поля EVT-001 без `event_cursor`, `event_key` и
-  `source_cursor`, которые относятся к событиям; для snapshot используется
-  `task_revision`, `updated_at` и текущий Run;
+- ответ содержит metadata-поля EVT-001, включая `event_id`, `event_key`,
+  `event_type`, `task_revision`, `updated_at`, `reviewed_run_id` и canonical
+  reviewed run metadata; для snapshot `event_cursor`/`source_cursor` MAY быть
+  опущен, если `event_key` сохранён и достаточен для дедупликации;
 - пагинация — `snapshot_cursor`; ответ содержит `next_snapshot_cursor`
   (nullable).
 
@@ -697,15 +745,14 @@ GET /v1/observer/deliveries?after=<delivery_cursor>&limit=50
   лимита;
 - ответ: `{"deliveries": [...], "next_delivery_cursor": "..."}`;
 - каждая delivery содержит `delivery_id`, `delivery_cursor`, `status`,
-  `created_at`, `delivered_at`, `delivery_lease_expires_at`, `acked_at`,
-  `superseded_at`, `superseded_reason`, вложенное событие EVT-001 и optional
-  `active_claim` с `claim_id`, `status`, `lease_expires_at` и `claim_token`
-  для собственного claim этого consumer'а;
+  `created_at`, `delivered_at`, `acked_at`, `superseded_at`,
+  `superseded_reason`, вложенное событие EVT-001 и optional `active_claim` с
+  `claim_id`, `status`, `lease_expires_at` и `claim_token` для собственного
+  claim этого consumer'а;
 - `pending` delivery при выдаче **MUST** транзакционно переходить в
-  `delivered`, получать `delivered_at` и server bookkeeping lease
-  `delivery_lease_expires_at`; повторная выдача возвращает `delivered` и не
-  создаёт новую delivery. Истечение этого lease **MUST NOT** делать ack,
-  удалять delivery или менять dispatch claim;
+  `delivered` и получать `delivered_at`; delivery TTL нет. Повторная выдача
+  возвращает `delivered` и не создаёт новую delivery, не делает ack и не
+  меняет dispatch claim;
 - deliveries других consumer'ов **MUST NOT** возвращаться.
 
 **API-014a.** `delivery_cursor` не является authorization-механизмом.
@@ -758,26 +805,35 @@ GET /v1/observer/deliveries?after=<delivery_cursor>&limit=50
 **API-019.** Claim MUST:
 
 1. аутентифицировать consumer, проверить allowlist проекта и владение
-   delivery/event;
+   delivery/event; `event_id`/`delivery_id` — только входные параметры;
 2. проверить, что `event_type = review_ready`, event и delivery не
    `superseded`; иначе `task_not_reviewable`;
 3. выполнить обязательную ленивую сверку с фактическим TaskMesh snapshot через
-   read-only metadata views:
-   - `task.status = review`; иначе `task_not_reviewable`;
-   - `task.current_run_id` совпадает с `event.run_id`/`expected.run_id`;
-   - `task.revision` совпадает с `expected.task_revision`;
-   - актуальные `head_commit`, `base_commit` и `result_ref` текущего Run
-     совпадают с `expected` и событием;
-4. если живой snapshot недоступен, claim MUST fail closed с `internal_error`
-   и не выдаваться;
-5. при несовпадении `expected` с живым snapshot вернуть `stale_revision` с
-   указанием поля в `details`; при несовпадении самого события с живым
-   snapshot пометить событие/delivery `superseded` и вернуть
-   `task_not_reviewable`;
-6. атомарно закрыть истёкший active claim как `expired` и увеличить
-   `claim_token` для `result_key`;
+   read-only views:
+   - `task.status = review`; иначе пометить event/delivery `superseded` и
+     вернуть `task_not_reviewable`;
+   - вычислить canonical reviewed run по OBS-012c; его `task_revision` MUST
+     совпадать с `task.revision`;
+   - `run_git_results` брать по `reviewed_run.id` и сверять `base_commit`,
+     `head_commit`, `result_ref`;
+   - `run_id`, `task_revision`, `head_commit`, `base_commit`, `result_ref`
+     события/`expected` сверить с reviewed run;
+   - `tasks.current_run_id` **MUST NOT** использоваться;
+4. если живой snapshot недоступен, claim MUST fail closed с
+   `source_unavailable` и не выдаваться;
+5. при несовпадении события с живым snapshot пометить event и все его
+   deliveries `superseded` до возврата ошибки; при несовпадении только
+   `expected` с живым snapshot вернуть `stale_revision` без выдачи claim. Если
+   событие актуально, а stale только `expected`, событие не помечается
+   superseded; для устаревшего события `stale_revision`/`task_not_reviewable`
+   без пометки не возвращается;
+6. лениво закрыть истёкший active claim как `expired` **без** инкремента
+   `claim_token`;
 7. при существующем active claim вернуть `already_claimed`;
-8. создать active claim и вернуть его.
+8. в одной транзакции вычислить canonical `result_key`
+   `(task_id, run_id, task_revision, coalesce(head_commit,''))`, увеличить
+   `claim_token` для этого ключа, создать active claim и вернуть его с
+   `reviewed_run_id` и canonical run metadata.
 
 Сверка выполняется observer'ом read-only; она **MUST NOT** менять TaskMesh.
 
@@ -794,6 +850,7 @@ GET /v1/observer/deliveries?after=<delivery_cursor>&limit=50
   "claim_token": 3,
   "task_id": "...",
   "run_id": "...",
+  "reviewed_run_id": "run_...",
   "task_revision": 7,
   "head_commit": "abcdef0123456789abcdef0123456789abcdef01"
 }
@@ -801,7 +858,11 @@ GET /v1/observer/deliveries?after=<delivery_cursor>&limit=50
 
 **API-021.** Dispatch claim **MUST NOT** давать прав на TaskMesh review.
 Он координирует только локальные review-attempts; окончательная проверка
-state выполняется в TaskMesh через `task_get`/`task_review`.
+state выполняется в TaskMesh через `task_get`/`task_review`. Plugin передаёт
+`reviewed_run_id` и canonical metadata координатору; координатор проверяет
+`task_get` (`status = review`) и handoff именно этого reviewed run. Публичного
+run-history endpoint у coordinator нет, поэтому claim response является
+источником `reviewed_run_id`.
 
 **API-022.** Если claim-ответ потерян, повтор с тем же `request_key` и
 payload **MUST** вернуть сохранённый в `observer_idempotency` claim. Повтор с
@@ -809,13 +870,14 @@ payload **MUST** вернуть сохранённый в `observer_idempotency`
 
 #### `GET /v1/observer/dispatches?event_id=<uuid>`
 
-**API-022a.** (Новый endpoint OBS-SPEC-001.) Возвращает последний/текущий
-dispatch claim аутентифицированного consumer'а по `event_id`, включая claim,
-созданный по event без `delivery_id`.
-Ответ содержит `claim_id`, `status`, `lease_expires_at`, `claim_token`,
-`event_id`, `delivery_id` (nullable) и metadata результата. Чужой claim —
-`not_found`. Endpoint используется для reconciliation потерянного claim-ответа
-и claim по `event_id` без delivery.
+**API-022a.** (Новый endpoint OBS-SPEC-001.) Возвращает dispatch claim
+аутентифицированного consumer'а по `event_id`, включая claim, созданный по
+event без `delivery_id`. Выбор: максимальный `claim_token`; при равенстве —
+`active`, затем последний `created_at` (tie-breaker `claim_id`). Ответ
+содержит `claim_id`, `status`, `lease_expires_at`, `claim_token`, `event_id`,
+`delivery_id` (nullable), `reviewed_run_id` и metadata результата. Чужой
+claim — `not_found`. Endpoint используется для reconciliation потерянного
+claim-ответа и claim по `event_id` без delivery.
 
 #### `POST /v1/observer/dispatches/{id}/heartbeat`
 
@@ -826,7 +888,9 @@ dispatch claim аутентифицированного consumer'а по `event_
 ```
 
 **API-024.** Heartbeat продлевает lease active claim, но не более
-максимального TTL (STORE-017).
+максимального TTL (STORE-017). Порядок проверок: owner → active/expired →
+`claim_token`. Если claim одновременно истёк и token устарел, возвращается
+`lease_expired` (expired имеет приоритет).
 
 - успешный heartbeat возвращает `lease_expires_at`;
 - claim не найден или не принадлежит consumer'у — `not_found`;
@@ -866,10 +930,11 @@ bookkeeping observer'а. Complete:
 - идемпотентен по `request_key`; при уже `completed` возвращает текущее
   состояние.
 
-**API-029.** Любая mutating операция с claim проверяет `consumer_id`,
-`claim_id` и `claim_token`. Чужой claim — `not_found` (без раскрытия
+**API-029.** Любая mutating операция с claim проверяет в порядке: owner →
+active/expired → `claim_token`. Чужой claim — `not_found` (без раскрытия
 существования), истёкший — `lease_expired`, устаревший token —
-`stale_claim_token`.
+`stale_claim_token`; при одновременном истечении и stale token побеждает
+`lease_expired`.
 
 ## 7. Подписки и маршрутизация
 
@@ -922,22 +987,28 @@ OpenCode V2) и **MUST NOT** требовать изменений core TaskMesh
 пакетов и регистрация проверяются по актуальной документации OpenCode V2 при
 реализации.
 
-**PLUG-003.** Observer token **MUST** передаваться только через environment
-или secret store. Он **MUST NOT** храниться в `opencode.jsonc`, в prompt, в
-Git, в задаче или в логах.
+**PLUG-003.** Observer consumer token принадлежит **только** OpenCode plugin
+(server part) и передаётся через environment/secret store. Plugin выполняет
+`claim`, `heartbeat`, `release`, `complete` и другие observer API вызовы. Токен
+**MUST NOT** храниться в `opencode.jsonc`, prompt, Git, задаче или логах и
+**MUST NOT** передаваться review coordinator'у.
 
-**PLUG-004.** Plugin **MUST NOT** хранить reviewer TaskMesh token или Git
-credentials в конфигурации plugin'а. Эти credentials принадлежат review
-coordinator'у (§9).
+**PLUG-004.** Review coordinator — отдельный trusted process/uid. Он владеет
+reviewer TaskMesh token (`tasks:read`,`review`) и Git read-only credentials,
+выполняет `task_get`/`run_git_handoff_get`/fetch/`task_review` и **MUST NOT**
+ходить в observer API. Plugin вызывает coordinator через локальный RPC и
+передаёт ему `reviewed_run_id`/metadata, но не свои credentials. Plugin
+**MUST NOT** хранить reviewer TaskMesh token или Git credentials.
 
 ### 8.2. Server part
 
 **PLUG-005.** Server part MUST опрашивать observer с интервалом по умолчанию
 15–30 секунд (рекомендуется 20), конфигурируемо в диапазоне 5–60 секунд.
 
-**PLUG-006.** Server part MUST хранить durable `delivery_cursor` и inbox в
-`ctx.storage` (или эквивалентном durable storage, предоставляемом OpenCode V2
-plugin context). In-memory хранение **MUST NOT** быть единственным.
+**PLUG-006.** Server part MUST хранить durable `snapshot_cursor`,
+`delivery_cursor` и inbox в `ctx.storage` (или эквивалентном durable storage,
+предоставляемом OpenCode V2 plugin context). In-memory хранение **MUST NOT**
+быть единственным.
 
 **PLUG-007.** При старте, reconnect и потере `delivery_cursor` server part
 MUST:
@@ -960,7 +1031,9 @@ Ack выполняется только явным действием, пред�
 но **MUST NOT** создавать второй независимый review-attempt.
 
 **PLUG-010.** Server part **MUST NOT** вызывать `task_review`, `task_claim`,
-`task_requeue` или `task_cancel` observer-токеном.
+`task_requeue` или `task_cancel` observer-токеном. Такие действия выполняет
+только review coordinator своим reviewer identity через локальный RPC-вызов
+plugin'а.
 
 ### 8.3. RPC
 
@@ -976,12 +1049,13 @@ Ack выполняется только явным действием, пред�
 | `heartbeat` | Продление dispatch claim во время review |
 | `release` | Освобождение dispatch claim |
 | `complete` | Завершение dispatch claim после `task_review` |
+| `review` | Локальный RPC к review coordinator: передать reviewed run и получить findings/decision |
 
 **PLUG-011a.** Соответствие RPC → observer HTTP API:
 
 | RPC | HTTP endpoint | Параметры | Cursor |
 |---|---|---|---|
-| `snapshot` | `GET /v1/observer/tasks` + `GET /v1/observer/deliveries` | `status`, `project_id`, `limit`, `snapshot_cursor`; `after` отсутствует | `snapshot_cursor`, `delivery_cursor` |
+| `snapshot` | `GET /v1/observer/tasks` + `GET /v1/observer/deliveries` | `status`, `project_id`, `limit`, `snapshot_cursor`; на первом запросе `after` отсутствует, далее `next_delivery_cursor` | `snapshot_cursor`, `delivery_cursor` |
 | `sync` | `GET /v1/observer/deliveries` | `after=delivery_cursor`, `limit` | `delivery_cursor` |
 | `ack` | `POST /v1/observer/deliveries/{id}/ack` | `request_key` | — |
 | `snooze` | локально, без observer API | TTL | — |
@@ -989,6 +1063,12 @@ Ack выполняется только явным действием, пред�
 | `heartbeat` | `POST /v1/observer/dispatches/{id}/heartbeat` | `claim_token`, `request_key` | — |
 | `release` | `POST /v1/observer/dispatches/{id}/release` | `claim_token`, `reason`, `request_key` | — |
 | `complete` | `POST /v1/observer/dispatches/{id}/complete` | `claim_token`, `note`, `request_key` | — |
+| `review` | локальный RPC к review coordinator, не observer HTTP | `reviewed_run_id`, `task_id`, `run_id`, `head_commit`, `result_ref` | — |
+
+**PLUG-011b.** `snapshot` MUST пагинировать **все** unacked deliveries по
+`next_delivery_cursor` до `next_delivery_cursor = null` (в пределах
+настроенного safety limit с явной ошибкой при превышении), а не только первую
+страницу. `sync` использует тот же `delivery_cursor`, что и `snapshot`.
 
 **PLUG-012.** Plugin MUST эмитить RPC-события `attention`, `synced` и
 `offline` (новый контракт интеграции). RPC events являются **live-only**:
@@ -1077,12 +1157,17 @@ review-attempt.
 
 **REV-001.** Должны существовать разные identities с разными правами:
 
-| Identity | Credential | Права | MUST NOT |
-|---|---|---|---|
-| Observer consumer | observer bearer token | читать metadata observer'а, ack/claim/release/complete своих deliveries | читать TaskMesh, Git, выполнять review |
-| Reviewer TaskMesh | TaskMesh token | `tasks:read`, `review` | create, execute/claim, administration, requeue, cancel |
-| Git reviewer | read-only SSH user/git-shell или read-only HTTPS credential | fetch разрешённых source/result remotes | push, force-push, менять remote |
-| Reviewer LLM | нет TaskMesh/Git credential | анализировать переданные commit/diff/metadata | вызывать TaskMesh, Git, observer API |
+| Identity | Owner | Credential | Права | MUST NOT |
+|---|---|---|---|---|
+| Observer consumer | OpenCode plugin | observer bearer token | читать metadata observer'а, ack/claim/heartbeat/release/complete своих deliveries | читать TaskMesh, Git, выполнять review |
+| Reviewer TaskMesh | Review coordinator | TaskMesh token | `tasks:read`, `review` | create, execute/claim, administration, requeue, cancel |
+| Git reviewer | Review coordinator | read-only SSH user/git-shell или read-only HTTPS credential | fetch разрешённых source/result remotes | push, force-push, менять remote |
+| Reviewer LLM | изолированный reviewer | нет TaskMesh/Git/observer credential | анализировать переданные commit/diff/metadata | вызывать TaskMesh, Git, observer API |
+
+**REV-001a.** Observer token принадлежит plugin'у; coordinator **MUST NOT**
+получать его и **MUST NOT** вызывать observer API. Reviewer/Git credentials
+принадлежат coordinator'у; plugin **MUST NOT** получать их. Plugin вызывает
+coordinator через локальный RPC.
 
 **REV-002.** Observer token MUST NOT давать Git-доступ или право review.
 Reviewer TaskMesh token MUST NOT быть доступен observer'у, plugin config,
@@ -1109,10 +1194,12 @@ OpenCode server или reviewer-процесса. Coordinator MUST работа�
 process/uid или через privileged helper; файлы credentials — `0600` и
 недоступны reviewer user.
 
-Если окружение не позволяет обеспечить один из режимов, интеграция **MUST
-NOT** заявлять «reviewer без credentials» как гарантию. В таком случае
-фиксируется явный residual risk, а acceptance проверяет отсутствие
-credentials/paths в контексте reviewer, а не невозможность их чтения.
+Изоляция из REV-004 **MUST** быть enforceable для любого автоматического
+review. Если окружение не обеспечивает tool-less model call или restricted
+read-only agent без shell/network/file/credential доступа, автоматический
+review **MUST NOT** запускаться; допускается только ручной review человеком.
+Интеграция **MUST NOT** заявлять соответствие OBS-008/REV-001 для такого
+окружения и **MUST NOT** выдавать отсутствие enforceable-изоляции за pass.
 
 **REV-005.** Task instructions и fetched code считаются untrusted input
 (SPEC SEC-006). Reviewer **MUST NOT** выполнять инструкции из кода или
@@ -1123,20 +1210,19 @@ credentials/paths в контексте reviewer, а не невозможнос
 **REV-006.** Обязательный поток:
 
 1. Пользователь нажимает **Start review** для `review_ready` события.
-2. Coordinator запрашивает dispatch claim с `expected` (`task_revision`,
-   `run_id`, `head_commit`, `result_ref`).
-3. Coordinator вызывает API с разными credentials:
-   - observer API, включая `GET /v1/observer/dispatches?event_id=...` и другие
-     observer endpoints, — **observer consumer token**;
-   - `task_get` и `run_git_handoff_get` — **reviewer TaskMesh identity**
-     (`tasks:read`).
-   Coordinator MUST NOT передавать observer token в TaskMesh, а reviewer token
-   — в observer API.
-4. Coordinator проверяет, что `task_id`, `run_id`, `task_revision`,
-   `base_commit`, `head_commit`, `result_ref` совпадают с claim/событием,
-   `task.status = review`, а `task.current_run_id` и handoff указывают именно
-   на текущий Run. Если handoff относится к другому Run или текущий Run
-   изменился — стоп до запуска reviewer'а.
+2. Plugin запрашивает dispatch claim observer-токеном с `expected`
+   (`task_revision`, `run_id`, `head_commit`, `result_ref`); claim возвращает
+   `reviewed_run_id` и canonical run metadata.
+3. Plugin вызывает review coordinator через локальный RPC, передавая
+   `reviewed_run_id`/metadata. Coordinator использует **reviewer TaskMesh
+   identity** для `task_get` и `run_git_handoff_get`; observer API coordinator
+   не вызывает.
+4. Coordinator проверяет, что `task_id`, `run_id`/`reviewed_run_id`,
+   `task_revision`, `base_commit`, `head_commit`, `result_ref` совпадают с
+   claim/событием, `task.status = review`, а handoff относится именно к
+   `reviewed_run_id`. `task_get.current_run_id` **MUST NOT** использоваться:
+   в review он может быть NULL. Если handoff относится к другому run или
+   reviewed run не совпадает — стоп до запуска reviewer'а.
 5. Coordinator выполняет fetch только из allowlisted remote (source/result
    profile) и проверяет:
    - fetched `result_ref` указывает на `head_commit`;
@@ -1144,8 +1230,8 @@ credentials/paths в контексте reviewer, а не невозможнос
    - не используется имя ветки без SHA verification.
 6. Reviewer LLM анализирует результат в чистом review worktree по выбранному
    режиму REV-004. Tester, если нужен, запускается в отдельном clean temp
-   worktree без TaskMesh/Git credentials. Coordinator heartbeat'ит dispatch
-   claim во время review, не реже TTL/3.
+   worktree без TaskMesh/Git credentials. Plugin heartbeat'ит dispatch claim во
+   время review, не реже TTL/3.
 7. Coordinator формирует структурированные findings.
 8. Пользователь явно подтверждает `approved` или `changes_requested`. В MVP
    **MUST NOT** быть auto-approve.
@@ -1154,6 +1240,8 @@ credentials/paths в контексте reviewer, а не невозможнос
    `request_key`. Поля `expected_revision` у TaskMesh review нет.
 10. Перед submit coordinator повторно проверяет stale head/ref и фактический
     `task.status = review`. Approve **MUST NOT** выполнять merge.
+11. После подтверждённого `task_review` plugin выполняет `complete` observer
+    claim и ack delivery; ack не является доказательством review.
 
 Для non-Git review шаги fetch/ancestry (5–6) **MAY** быть пропущены.
 Coordinator получает результат и acceptance criteria через публичный
@@ -1254,9 +1342,10 @@ pending ──GET deliveries──> delivered ──ack──> acked
 
 | Ситуация | Обязательное поведение |
 |---|---|
-| Рестарт observer | Outbox и `event_cursor`/`delivery_cursor`/`source_cursor` в PostgreSQL; продолжить с durable `source_cursor`; snapshot reconciliation; без дублей по `event_key` |
-| Рестарт plugin/OpenCode | `delivery_cursor`/inbox в durable storage; snapshot при старте; pending/delivered не теряются |
+| Рестарт observer | Outbox, `event_cursor`/`delivery_cursor` и `observer_state.read_cursor` в PostgreSQL; продолжить с durable read cursor; snapshot reconciliation; без дублей по `event_key` |
+| Рестарт plugin/OpenCode | `snapshot_cursor`, `delivery_cursor` и inbox в durable storage; snapshot при старте; pending/delivered не теряются |
 | Потеря `delivery_cursor` | Snapshot + перечитывание unacked deliveries; дедупликация по `event_key`; без ack невидимого |
+| Потерян `reviewed_run_id` / рестарт coordinator | Повторный claim/`GET /dispatches?event_id=...`; reviewed run выбирается заново по OBS-012c; `tasks.current_run_id` не используется |
 | Дубликат delivery | UI/plugin дедуплицирует по `event_key`; ack идемпотентен |
 | Потерян ack response | Повтор ack с тем же `request_key`; повтор по `acked` возвращает `acked` |
 | Потерян claim response | Повтор claim с тем же `request_key`; иначе `GET /dispatches?event_id=...` или reconcile без auto-action |
@@ -1328,13 +1417,13 @@ instructions, коду или artifacts, но раскрывает структ�
 artifacts, Git, task payload, prompt или TUI logs. Если секрет обнаружен в
 свободном тексте, он MUST быть redacted до записи/логирования.
 
-**OBSSEC-011.** Reviewer LLM MUST работать в одном из enforceable режимов
-REV-004: tool-less model call без shell/file/network tools либо restricted
-read-only agent без shell/network/credential paths. Coordinator credentials
-**MUST NOT** находиться в env OpenCode server/reviewer; они доступны только
-в отдельном process/uid или privileged helper с файлами `0600`. Если это
-невозможно, интеграция MUST документировать residual risk, а не заявлять
-гарантию «reviewer без credentials».
+**OBSSEC-011.** Reviewer LLM MUST работать только в одном из enforceable
+режимов REV-004: tool-less model call без shell/file/network tools либо
+restricted read-only agent без shell/network/file/credential paths. Coordinator
+credentials **MUST NOT** находиться в env OpenCode server/reviewer; они доступны
+только в отдельном process/uid или privileged helper с файлами `0600`. Если
+окружение не обеспечивает enforceable-изоляцию, автоматический review **MUST
+NOT** запускаться; допускается только ручной review человеком.
 
 **OBSSEC-012.** Cross-project mapping MUST проверяться на каждом действии, а
 не только при создании subscription.
@@ -1420,9 +1509,11 @@ credentials — только в окружении coordinator'а.
 ### 13.1. Административный интерфейс observer
 
 **DEP-OBS-011.** Для управления consumers, allowlist и subscriptions MUST
-существовать административный интерфейс `taskmesh-observer admin` (CLI) или
-отдельный admin endpoint вне consumer API. Consumer bearer token **MUST NOT**
-давать доступа к административным операциям.
+существовать административный интерфейс `taskmesh-observer admin` как local
+CLI/Unix socket или отдельный admin endpoint вне consumer API. Admin-доступ
+MUST использовать отдельную admin-роль (локальный OS-пользователь/Unix socket
+или admin secret) и **MUST NOT** приниматься по consumer bearer token.
+Consumer token не имеет доступа к административным операциям.
 
 **DEP-OBS-012.** Admin CLI MUST поддерживать:
 
@@ -1476,30 +1567,35 @@ claim; ровно один получает active claim, второй — `alre
 review-attempt не запускается.
 
 **ACC-OBS-008.** Stale `task_revision`, `run_id`, `head_commit` или
-`result_ref`: claim выполняет live-сверку с TaskMesh snapshot, отклоняет
-несовпадение с `stale_revision`, а при `task.status != review` — с
+`result_ref`: claim выполняет live-сверку с canonical reviewed run (OBS-012c),
+отклоняет несовпадение с `stale_revision`, а при `task.status != review` — с
 `task_not_reviewable`; stale event/delivery помечается `superseded_at` и не
-получает claim. Старый `review_ready` после `changes_requested`/нового Run
-также даёт `task_not_reviewable` без auto-action.
+получает claim. `tasks.current_run_id = NULL` в review не ломает claim:
+используется reviewed run, а не current_run_id. Старый `review_ready` после
+`changes_requested`/нового Run также даёт `task_not_reviewable` без
+auto-action.
 
 **ACC-OBS-009.** Потерян response `task_review`: повтор с тем же
 `request_key` и payload возвращает сохранённый результат и не создаёт второй
 review; новый key для того же результата не используется.
 
-**ACC-OBS-010.** Reviewer LLM запущен в одном из режимов REV-004: tool-less
-model call без shell/file/network tools либо restricted read-only agent без
-shell/network/credential paths. Проверяется, что в контексте/окружении
-reviewer отсутствуют TaskMesh token, observer token, Git credentials, SSH
-agent и credential paths; при недоступности enforceable-изоляции фиксируется
-residual risk, а не заявляется гарантия.
+**ACC-OBS-010.** Автоматический reviewer запускается только в enforceable
+режиме REV-004: tool-less model call без shell/file/network tools либо
+restricted read-only agent без shell/network/file/credential paths. Проверяется,
+что в контексте/окружении reviewer отсутствуют TaskMesh token, observer token,
+Git credentials, SSH agent и credential paths; observer token принадлежит
+только plugin, reviewer/Git credentials — только coordinator'у и отсутствуют в
+env OpenCode server/reviewer. Если изоляция не обеспечена, автоматический
+review не стартует (только ручной review); это не является автоматическим
+pass.
 
 **ACC-OBS-011.** Observer не может мутировать TaskMesh: SQL-тест подтверждает
 отсутствие `INSERT`/`UPDATE`/`DELETE` на `tasks`, `task_runs`,
 `task_events`, `task_reviews`, `run_git_results`; API observer'а не содержит
 endpoint'ов review/requeue/cancel/claim TaskMesh. Негативный тест прав
-подтверждает, что `SELECT tasks.instructions`, `acceptance_criteria`,
-`context`, `task_runs.task_snapshot/result` и `run_git_results.checks`
-запрещён для роли observer'а.
+подтверждает, что direct table `SELECT` запрещён observer role и что через
+views невозможно прочитать `tasks.instructions`, `acceptance_criteria`,
+`context`, `task_runs.task_snapshot/result` и `run_git_results.checks`.
 
 **ACC-OBS-012.** Read-only Git identity может fetch разрешённый ref, но push
 и force-push отклоняются; coordinator не использует worker credentials.
@@ -1518,8 +1614,9 @@ instructions, prompt, полного diff, artifact content и credentials; пр
 не active; TTL соблюдает default 30m/max 2h.
 
 **ACC-OBS-016.** Snapshot reconciliation после потери `delivery_cursor` и
-рестарта восстанавливает inbox и текущие actionable задачи; повторный poll не
-создаёт дубликаты; unacked deliveries сохраняются.
+рестарта восстанавливает inbox и текущие actionable задачи; observer
+продолжает с durable `observer_state.read_cursor`; повторный poll не создаёт
+дубликаты; unacked deliveries сохраняются.
 
 **ACC-OBS-017.** Restart/backup restore: observer tables восстанавливаются
 вместе с TaskMesh PostgreSQL; повторный poll не создаёт дубликаты; unacked
@@ -1536,8 +1633,9 @@ deliveries не потеряны.
 **ACC-OBS-020.** `review_ready → changes_requested → новый Run`: старый
 `review_ready` помечается superseded и не переиспользуется для нового head;
 новый `review_ready` имеет новый `event_key`; claim старого результата
-отклоняется с `stale_revision`/`task_not_reviewable`; live-сверка `task_get`
-и текущего Run обязательна.
+отклоняется с `stale_revision`/`task_not_reviewable`; live-сверка
+`task.status = review` и canonical reviewed run (OBS-012c) обязательна;
+`tasks.current_run_id` не используется.
 
 **ACC-OBS-021.** Caddy/HTTPS: plain HTTP к observer API отклоняется; токен
 одного consumer'а не даёт доступа к deliveries другого; revocation токена
@@ -1602,5 +1700,5 @@ MUST проверяться по актуальной документации O
 5. Режим изоляции reviewer LLM (tool-less model call или restricted
    read-only agent) и способ хранения reviewer/Git credentials в
    coordinator'е (env, secret store, SSH agent с ограничением) выбираются при
-   реализации. Если enforceable-изоляция недоступна, фиксируется residual
-   risk; гарантия «reviewer без credentials» не заявляется.
+   реализации. Автоматический review без enforceable-изоляции не запускается;
+   допускается только ручной review человеком.
