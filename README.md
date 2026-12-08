@@ -43,6 +43,7 @@ TaskMesh — harness-neutral сервер задач для параллельн
 - [Развёртывание на VPS](docs/DEPLOYMENT.md) — PostgreSQL, systemd-служба, Caddy и TLS;
 - [Наблюдение за задачами](docs/OBSERVING.md) — что происходит, что сделано, что зависло;
 - [Observer и интеграция с OpenCode](docs/OPENCODE_OBSERVER.md) — опциональные уведомления и inbox; не меняет обязательные профили TaskMesh;
+- [План реализации observer](docs/OBSERVER_IMPLEMENTATION_PLAN.md) — этапы центрального `taskmesh-observer` по OBS-SPEC-001; plugin и coordinator не входят;
 - [Живая проверка развёртывания](scripts/live-check.sh) — 25 проверок поведения API против боевого сервера;
 
 Операционные сценарии (стенд, узлы, симптомы и что делать) собраны в скилле
