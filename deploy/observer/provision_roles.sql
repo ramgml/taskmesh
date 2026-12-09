@@ -3,12 +3,18 @@
 --
 -- Run this deploy step before the TaskMesh views migration, after it, or
 -- both: the script is safe to repeat and adapts to the current schema state.
--- The observer schema itself is created by the observer migration run as
--- taskmesh_observer_migrator; this script only creates the cluster roles and
--- re-issues the read-only grants on the TaskMesh views when they exist.
+-- It must run as a role with CREATEROLE and the right to grant CREATE on the
+-- database (the database owner or a superuser), otherwise creating a role or
+-- the GRANT below fails.
 --
--- Passwords are not part of this script. The operator sets the password and
--- the LOGIN attribute of both roles separately.
+-- The script creates the cluster roles only. taskmesh_observer_migrator owns
+-- the observer schema and receives CREATE on the database; the schema itself
+-- is created by the observer migration (OBS-IMP-003), not by this script.
+-- The read-only grants on the TaskMesh views are re-issued here when the views
+-- exist in the current schema.
+--
+-- Roles are created with NOLOGIN. The operator enables LOGIN and sets the
+-- password separately with ALTER ROLE.
 
 DO $$
 DECLARE
@@ -19,12 +25,17 @@ DECLARE
     missing_view boolean := false;
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = migrator_role) THEN
-        EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', migrator_role);
+        EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', migrator_role);
     END IF;
 
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = observer_role) THEN
-        EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', observer_role);
+        EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', observer_role);
     END IF;
+
+    -- The observer migration creates the observer schema as the migrator, so
+    -- the migrator needs CREATE on the current database. The schema itself is
+    -- not created here.
+    EXECUTE format('GRANT CREATE ON DATABASE %I TO %I', current_database(), migrator_role);
 
     FOREACH view_name IN ARRAY ARRAY[
         'observer_project_metadata',
@@ -39,6 +50,7 @@ BEGIN
     END LOOP;
 
     IF missing_view THEN
+        RAISE WARNING 'observer views not found in schema %; grants skipped', schema_name;
         RETURN;
     END IF;
 

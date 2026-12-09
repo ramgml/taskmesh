@@ -274,6 +274,7 @@ func TestObserverEventResultingStatus(t *testing.T) {
 	h.Exec(`INSERT INTO task_events (type, data) VALUES
 		('task.failed', '{"status":"ready"}'::jsonb),
 		('task.failed', '{}'::jsonb),
+		('task.failed', '{"status":null}'::jsonb),
 		('task.reviewed', '{"status":"done"}'::jsonb),
 		('task.completed', '{}'::jsonb)`)
 
@@ -303,6 +304,7 @@ func TestObserverEventResultingStatus(t *testing.T) {
 	want := []string{
 		"task.failed=ready",
 		"task.failed=failed",
+		"task.failed=failed", // JSON null status falls back like a missing key
 		"task.reviewed=done",
 		"task.completed=NULL",
 	}
@@ -327,24 +329,44 @@ func TestObserverRolesProvisioning(t *testing.T) {
 		}
 	}
 
-	var canLogin, super, createdb, createrole bool
-	if err := h.QueryRow(`SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole
-		FROM pg_roles WHERE rolname = $1`, observerRole).Scan(
-		&canLogin, &super, &createdb, &createrole); err != nil {
-		t.Fatalf("read observer role attributes: %v", err)
-	}
-	if !canLogin || super || createdb || createrole {
-		t.Fatalf("observer role attributes = login=%t super=%t createdb=%t createrole=%t",
-			canLogin, super, createdb, createrole)
+	for _, role := range []string{observerRole, observerMigratorRole} {
+		var canLogin, super, createdb, createrole bool
+		if err := h.QueryRow(`SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole
+			FROM pg_roles WHERE rolname = $1`, role).Scan(
+			&canLogin, &super, &createdb, &createrole); err != nil {
+			t.Fatalf("read %s role attributes: %v", role, err)
+		}
+		if canLogin || super || createdb || createrole {
+			t.Fatalf("%s role attributes = login=%t super=%t createdb=%t createrole=%t",
+				role, canLogin, super, createdb, createrole)
+		}
 	}
 
 	var usage bool
-	if err := h.QueryRow(`SELECT has_schema_privilege($1, current_schema(), 'USAGE')`,
-		observerRole).Scan(&usage); err != nil {
+	if err := h.QueryRow(`SELECT has_schema_privilege($1, $2, 'USAGE')`,
+		observerRole, h.Schema).Scan(&usage); err != nil {
 		t.Fatalf("has_schema_privilege: %v", err)
 	}
 	if !usage {
 		t.Fatal("observer role must have USAGE on the schema")
+	}
+
+	// The migrator must be able to create the observer schema, the runtime
+	// role must not be able to create anything.
+	var migratorCreate, observerCreate bool
+	if err := h.QueryRow(`SELECT has_database_privilege($1, current_database(), 'CREATE')`,
+		observerMigratorRole).Scan(&migratorCreate); err != nil {
+		t.Fatalf("has_database_privilege(migrator): %v", err)
+	}
+	if !migratorCreate {
+		t.Error("migrator role must have CREATE on the database")
+	}
+	if err := h.QueryRow(`SELECT has_database_privilege($1, current_database(), 'CREATE')`,
+		observerRole).Scan(&observerCreate); err != nil {
+		t.Fatalf("has_database_privilege(observer): %v", err)
+	}
+	if observerCreate {
+		t.Error("runtime observer role must not have CREATE on the database")
 	}
 
 	for view := range observerViewColumns {
@@ -362,8 +384,15 @@ func TestObserverRolesProvisioning(t *testing.T) {
 		}
 	}
 
-	// No direct table access to TaskMesh.
-	for _, table := range []string{"projects", "tasks", "task_runs", "task_events", "task_reviews", "run_git_results", "artifacts"} {
+	// No direct table access to any TaskMesh table. Schema USAGE is granted
+	// (checked above), so the 42501 below proves the table privilege is
+	// missing rather than the schema.
+	for _, table := range []string{
+		"projects", "project_git_profiles", "agents", "tasks", "task_dependencies",
+		"task_runs", "run_git_results", "task_reviews", "review_findings",
+		"workspace_locks", "resource_locks", "task_events", "artifacts",
+		"idempotency_records",
+	} {
 		var allowed bool
 		if err := h.QueryRow(`SELECT has_table_privilege($1, $2, 'SELECT')`,
 			observerRole, table).Scan(&allowed); err != nil {
@@ -380,8 +409,13 @@ func TestObserverRolesProvisioning(t *testing.T) {
 	// No write access and no DDL.
 	statements := []string{
 		"INSERT INTO tasks (project_id, title, status) VALUES (gen_random_uuid(), 'x', 'pending')",
+		"INSERT INTO task_events (type) VALUES ('task.progress')",
 		"UPDATE tasks SET title = title",
+		"UPDATE task_events SET type = type",
 		"DELETE FROM tasks",
+		"DELETE FROM task_events",
+		"TRUNCATE tasks",
+		"ALTER TABLE tasks ADD COLUMN observer_forbidden_column integer",
 		"CREATE TABLE observer_forbidden_table (id integer)",
 	}
 	for _, statement := range statements {
@@ -515,6 +549,10 @@ func dropCreatedRole(ctx context.Context, h *testkit.Harness, role string) error
 			return nil
 		}
 		_, _ = h.Pool.Exec(ctx, "DROP OWNED BY "+quotedRole)
+		// Database privileges live in a shared catalog; DROP OWNED BY does not
+		// revoke them.
+		database := pgx.Identifier{h.Pool.Config().ConnConfig.Database}.Sanitize()
+		_, _ = h.Pool.Exec(ctx, "REVOKE ALL ON DATABASE "+database+" FROM "+quotedRole)
 		if _, err := h.Pool.Exec(ctx, "DROP ROLE IF EXISTS "+quotedRole); err == nil {
 			return nil
 		} else {
