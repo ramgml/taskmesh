@@ -141,7 +141,7 @@ OBS-IMP-001 → OBS-IMP-002 → OBS-IMP-003 ─┬→ OBS-IMP-004 ─┐
 - закрыть §16 «Открытые вопросы для принятия»: каждый вопрос либо становится
   implementation note с test vectors, либо переносится в §15 как осознанно
   отложенное ограничение;
-- добавить архитектурное решение **D18** в `docs/DECISIONS.md`: observer —
+- добавить архитектурное решение **D19** в `docs/DECISIONS.md`: observer —
   отдельный read-only сервис, собственная схема, outbox, at-least-once и
   отсутствие auto-действий;
 - добавить ссылку на OBS-SPEC-001 и этот план из `README.md` и из `SPEC.md`

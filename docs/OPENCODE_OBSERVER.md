@@ -2144,7 +2144,7 @@ broker, per-project watcher-токены) зафиксирован в OBS-007. F
 
 **FUT-004.** Этот документ **MUST NOT** менять смысл [SPEC.md](SPEC.md).
 Интеграция принята как опциональная (v0.5, Accepted); ссылки добавлены в
-SPEC §31, README и [DECISIONS.md](DECISIONS.md) (D18). Принятие **MUST NOT**
+SPEC §31, README и [DECISIONS.md](DECISIONS.md) (D19). Принятие **MUST NOT**
 добавлять observer в обязательные профили TaskMesh.
 
 **FUT-005.** Будущие hooks/API OpenCode V2, отличающиеся от описанных здесь,
