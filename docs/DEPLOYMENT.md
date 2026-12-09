@@ -97,6 +97,28 @@ taskmesh-admin agent --dsn "$DSN" --project alpha --name managed-runner \
   --scope tasks:read,tasks:execute --capability managed_execution
 ```
 
+### 4.1. Роли PostgreSQL для observer
+
+Если на стенде работает `taskmesh-observer`, сначала провижинятся роли БД.
+Порядок: роли → миграция views TaskMesh → миграция схемы observer → запуск
+службы.
+
+```bash
+psql "$DSN" -v ON_ERROR_STOP=1 -f deploy/observer/provision_roles.sql
+```
+
+Скрипт создаёт роли `taskmesh_observer_migrator` и `taskmesh_observer`, если их
+нет. Если views контракта observer уже существуют в текущей схеме, скрипт
+выдаёт `taskmesh_observer` право `USAGE` на схему и `SELECT` на пять views.
+Прав на таблицы TaskMesh и DDL схема `observer` он не выдаёт.
+
+Повторный запуск безопасен в любом порядке относительно views: недостающие
+роли досоздаются, права перевыдаются.
+
+Роли не создаёт goose-миграция. Пароль и атрибут `LOGIN` настраивает оператор
+отдельно. При восстановлении из бэкапа роли провижинятся заново: `pg_dump` их
+не содержит.
+
 ## 5. Обратный прокси
 
 ```caddy
