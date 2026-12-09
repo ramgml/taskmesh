@@ -382,7 +382,7 @@ Status-producing audit event types: `task.completed`, `task.failed`,
 
 - `failed`, `blocked`, `cancelled`, `done` — `run_id` MUST браться из последнего
   (`source_cursor DESC`) status-producing audit record в
-  `observer_event_metadata`, у которого
+  `observer_event_metadata` с `task_id` события, у которого
   `observer_event_metadata.resulting_status` совпадает с `event.status`.
   Колонка вычисляется view по OBS-012: `task_events.data->>'status'`, а для
   `task.failed` без ключа `status` — fallback `'failed'`
@@ -527,11 +527,16 @@ null` и `run_task_revision: null`; те же значения кодируют�
 
 **EVT-011.** Observer SHOULD использовать audit events TaskMesh как durable
 триггер, но MUST проверять фактический снимок задачи перед созданием
-actionable события. Живой snapshot решает, создавать ли actionable
-event/status. Provenance Run всегда берётся по EVT-001b из
-`observer_event_metadata`; snapshot и audit не дают двух конкурирующих
-provenance. Если audit event и снимок расходятся по status, actionable-событие
-не создаётся до согласования.
+actionable события. Это гейт создания actionable-события: живой snapshot
+решает, создавать ли actionable event/status. Если audit event и живой snapshot
+расходятся по status, actionable-событие не создаётся до появления
+согласованного состояния — status-producing запись с тем же `resulting_status`
+и совпадающий живой status.
+
+Provenance Run всегда берётся по EVT-001b из `observer_event_metadata`, кроме
+`review_ready`, для которого действует исключение EVT-001b/OBS-012c (canonical
+reviewed run). Snapshot и audit не дают двух конкурирующих provenance, и
+EVT-011 не задаёт альтернативную деривацию provenance.
 
 **EVT-012.** Формирование события и вставка в outbox MUST быть
 транзакционными в PostgreSQL observer'а. Событие **MUST NOT** считаться
@@ -633,8 +638,11 @@ observer-строки и `task_updated_at` — технические timestamps
 | `superseded_reason` | nullable |
 | `archived_at` | nullable; архив acked-записей |
 
-Ограничения: UNIQUE `(event_id, consumer_id)`; UNIQUE `(delivery_cursor)`;
-индекс по `(consumer_id, status, delivery_cursor)`.
+Ограничения: UNIQUE `(event_id, consumer_id)`; UNIQUE `(delivery_cursor)`.
+Выборку `GET /deliveries` (`consumer_id` + `delivery_cursor > after` + порядок
+по `delivery_cursor`) обслуживает индекс `(consumer_id, delivery_cursor)`;
+индекс `(consumer_id, status, delivery_cursor)` остаётся для выборок по статусу
+и метрик.
 
 `delivery_cursor` **MUST** быть равен `mutation_seq` последней реальной мутации
 строки (STORE-023). Новая строка журнала и новый `delivery_cursor` появляются
@@ -827,7 +835,7 @@ materialize.
 |---|---|
 | `mutation_seq` | BIGSERIAL PK; монотонная последовательность мутаций |
 | `delivery_id` | FK на `observer_deliveries` |
-| `status` | состояние delivery после мутации: create, ack, supersede, expired |
+| `mutation` | вид мутации: `create`, `ack`, `supersede`, `expired` |
 | `superseded_at` | nullable; время supersede, если мутация — supersede |
 | `changed_at` | время мутации |
 
@@ -1006,10 +1014,10 @@ GET /v1/observer/deliveries?after=<delivery_cursor>&limit=50
   delivered` новый cursor не назначает. `delivery_id` и `event_key` не
   меняются;
 - ответ: `{"deliveries": [...], "next_delivery_cursor": "..."}`;
-  `next_delivery_cursor` равен cursor последнего возвращённого элемента по
-  неизменяемому cursor создания/последней реальной мутации, если есть ещё
-  элементы; `null` означает, что элементов больше нет (конец выборки, а не
-  «конец страницы») и **MUST NOT** сбрасывать durable cursor клиента;
+  `next_delivery_cursor` равен `delivery_cursor` последнего возвращённого
+  элемента (значение на момент выборки страницы), если есть ещё элементы;
+  `null` означает, что элементов больше нет (конец выборки, а не «конец
+  страницы») и **MUST NOT** сбрасывать durable cursor клиента;
 - каждая delivery содержит `delivery_id`, `delivery_cursor`, `status`,
   `created_at`, `delivered_at`, `acked_at`, `superseded_at`,
   `superseded_reason`, вложенное событие EVT-001 и optional `active_claim` с
