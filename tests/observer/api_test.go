@@ -36,9 +36,9 @@ func startAPI(t *testing.T, f *observerFixture, logger *slog.Logger) (*httptest.
 			Schema: "public",
 			TTL:    time.Hour,
 		}),
-		Deliveries:   obspostgres.NewAPI(f.h.Pool),
-		SnapshotTail: obspostgres.NewAPI(f.h.Pool),
-		Logger:       logger,
+		Deliveries:     obspostgres.NewAPI(f.h.Pool, "public"),
+		SnapshotEvents: obspostgres.NewAPI(f.h.Pool, "public"),
+		Logger:         logger,
 	})
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
@@ -714,4 +714,164 @@ func TestAPINoSubscriptionNoDelivery(t *testing.T) {
 // base64RawURL is a helper shared by the tests that build a cursor payload.
 func base64RawURL(raw []byte) string {
 	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// TestAPISnapshotCanonicalMetadataWithoutEvent verifies that a snapshot row
+// without a materialized observer event still gets the canonical event
+// identity, the project name from the project view, and that the identity is
+// identical to the event reconcile creates afterwards (parity).
+func TestAPISnapshotCanonicalMetadataWithoutEvent(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	_, token := newAPIConsumer(t, store, "snapshot-parity", uuid.MustParse(fixtureProject))
+
+	const taskID = "70000000-0000-4000-8000-000000000001"
+	const runID = "71000000-0000-4000-8000-000000000001"
+	base := time.Date(2026, 12, 8, 17, 0, 0, 0, time.UTC)
+	// No poll yet: observer_events has no event for this task.
+	seedReviewState(f, t, taskID, runID, fixtureProject, fixtureHeadA, base)
+
+	before := apiRequest(t, server, http.MethodGet, httpapi.TasksPath, token, "")
+	if before.Status != http.StatusOK {
+		t.Fatalf("GET tasks before poll = %d: %s", before.Status, before.Body)
+	}
+	var snapshot snapshotPayload
+	decodeJSON(t, before, &snapshot)
+	if len(snapshot.Tasks) != 1 {
+		t.Fatalf("tasks before poll = %d, want 1", len(snapshot.Tasks))
+	}
+	row := snapshot.Tasks[0]
+	if row.EventID == "" || row.EventKey == "" || row.EventType == "" {
+		t.Fatalf("derived event identity is empty: %+v", row)
+	}
+	if row.EventType != "review_ready" {
+		t.Fatalf("event_type = %q, want review_ready", row.EventType)
+	}
+	if row.ProjectName != "alpha" {
+		t.Fatalf("project_name = %q, want alpha", row.ProjectName)
+	}
+	if row.ReviewedRunID == nil || *row.ReviewedRunID != runID {
+		t.Fatalf("reviewed_run_id = %v, want %s", row.ReviewedRunID, runID)
+	}
+
+	// Materialize the event through the normal reconcile path and compare the
+	// identities. snapshot and audit must produce one event_key/event_id.
+	pollOnce(f, t)
+
+	var storedKey, storedID string
+	if err := f.h.Pool.QueryRow(context.Background(),
+		`SELECT event_key, event_id::text FROM observer.observer_events WHERE task_id = $1`,
+		taskID).Scan(&storedKey, &storedID); err != nil {
+		t.Fatalf("read the materialized event: %v", err)
+	}
+	if storedKey != row.EventKey || storedID != row.EventID {
+		t.Fatalf("parity mismatch: snapshot %s/%s, reconcile %s/%s",
+			row.EventKey, row.EventID, storedKey, storedID)
+	}
+
+	after := apiRequest(t, server, http.MethodGet, httpapi.TasksPath, token, "")
+	var again snapshotPayload
+	decodeJSON(t, after, &again)
+	if len(again.Tasks) != 1 {
+		t.Fatalf("tasks after poll = %d, want 1", len(again.Tasks))
+	}
+	if again.Tasks[0].EventKey != row.EventKey || again.Tasks[0].EventID != row.EventID {
+		t.Fatalf("snapshot identity changed after poll: %+v -> %+v", row, again.Tasks[0])
+	}
+	if again.Tasks[0].ProjectName != "alpha" {
+		t.Fatalf("project_name after poll = %q", again.Tasks[0].ProjectName)
+	}
+}
+
+// TestAPISnapshotDoneWithoutEvent verifies that a "done" task, whose event is
+// disabled by default, is still present with a canonical key (API-012).
+func TestAPISnapshotDoneWithoutEvent(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	_, token := newAPIConsumer(t, store, "snapshot-done", uuid.MustParse(fixtureProject))
+
+	const taskID = "72000000-0000-4000-8000-000000000001"
+	f.h.SeedTask(testkit.TaskSeed{
+		ID: taskID, ProjectID: fixtureProject, Status: "done",
+		UpdatedAt: time.Date(2026, 12, 8, 18, 0, 0, 0, time.UTC),
+	})
+	pollOnce(f, t)
+
+	if got := f.h.CountRows("observer.observer_events"); got != 0 {
+		t.Fatalf("events = %d, want 0 (done is disabled by default)", got)
+	}
+
+	page := apiRequest(t, server, http.MethodGet, httpapi.TasksPath+"?status=done", token, "")
+	if page.Status != http.StatusOK {
+		t.Fatalf("GET tasks?status=done = %d: %s", page.Status, page.Body)
+	}
+	var snapshot snapshotPayload
+	decodeJSON(t, page, &snapshot)
+	if len(snapshot.Tasks) != 1 {
+		t.Fatalf("done tasks = %d, want 1", len(snapshot.Tasks))
+	}
+	row := snapshot.Tasks[0]
+	if row.EventID == "" || row.EventKey == "" || row.EventType != "done" {
+		t.Fatalf("done row lacks a canonical identity: %+v", row)
+	}
+	if row.ProjectName != "alpha" {
+		t.Fatalf("project_name = %q, want alpha", row.ProjectName)
+	}
+	if row.ReviewedRunID != nil {
+		t.Fatalf("reviewed_run_id = %v, want null for a done task", *row.ReviewedRunID)
+	}
+}
+
+// TestAPISnapshotPaginationSkipsRowsWithoutEvent verifies that rows without a
+// canonical event are skipped without breaking limit or the next cursor.
+func TestAPISnapshotPaginationSkipsRowsWithoutEvent(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	_, token := newAPIConsumer(t, store, "snapshot-pager", uuid.MustParse(fixtureProject))
+
+	base := time.Date(2026, 12, 8, 19, 0, 0, 0, time.UTC)
+	taskReview := "73000000-0000-4000-8000-000000000001"
+	taskSkip := "73000000-0000-4000-8000-000000000002"
+	taskFailed := "73000000-0000-4000-8000-000000000003"
+	seedReviewState(f, t, taskReview, "74000000-0000-4000-8000-000000000001",
+		fixtureProject, fixtureHeadA, base)
+	// review without an succeeded run has no canonical event and is skipped.
+	f.h.SeedTask(testkit.TaskSeed{
+		ID: taskSkip, ProjectID: fixtureProject, Status: "review",
+		UpdatedAt: base.Add(time.Second),
+	})
+	f.h.SeedTask(testkit.TaskSeed{
+		ID: taskFailed, ProjectID: fixtureProject, Status: "failed",
+		UpdatedAt: base.Add(2 * time.Second),
+	})
+	pollOnce(f, t)
+
+	first := apiRequest(t, server, http.MethodGet, httpapi.TasksPath+"?limit=1", token, "")
+	var page snapshotPayload
+	decodeJSON(t, first, &page)
+	if first.Status != http.StatusOK || len(page.Tasks) != 1 {
+		t.Fatalf("first page = %d, %d tasks: %s", first.Status, len(page.Tasks), first.Body)
+	}
+	if page.Tasks[0].TaskID != taskReview || page.NextSnapshotCursor == nil {
+		t.Fatalf("first page row = %+v, next = %v", page.Tasks[0], page.NextSnapshotCursor)
+	}
+
+	second := apiRequest(t, server, http.MethodGet,
+		httpapi.TasksPath+"?limit=1&snapshot_cursor="+*page.NextSnapshotCursor, token, "")
+	var secondPage snapshotPayload
+	decodeJSON(t, second, &secondPage)
+	if len(secondPage.Tasks) != 1 || secondPage.NextSnapshotCursor != nil {
+		t.Fatalf("second page = %d tasks, next = %v", len(secondPage.Tasks), secondPage.NextSnapshotCursor)
+	}
+	if secondPage.Tasks[0].TaskID != taskFailed {
+		t.Fatalf("second page row = %+v, want %s", secondPage.Tasks[0], taskFailed)
+	}
+	for _, row := range append(page.Tasks, secondPage.Tasks...) {
+		if row.TaskID == taskSkip {
+			t.Fatal("a row without a canonical event was returned")
+		}
+		if row.ProjectName != "alpha" {
+			t.Fatalf("project_name = %q, want alpha", row.ProjectName)
+		}
+	}
 }
