@@ -105,8 +105,10 @@ func TestObserverServiceProbes(t *testing.T) {
 	if status, _ := get(t, "http://"+publicAddress+"/readyz"); status != http.StatusNotFound {
 		t.Errorf("public /readyz status = %d, want 404", status)
 	}
-	if status, _ := get(t, "http://"+publicAddress+"/v1/observer/tasks"); status != http.StatusNotFound {
-		t.Errorf("public /v1/observer/tasks status = %d, want 404", status)
+	if status, _ := get(t, "http://"+publicAddress+"/v1/observer/tasks"); status != http.StatusUnauthorized {
+		// The consumer API is served on the public listener and authenticates
+		// with a bearer token (API-003); without one it is 401, not 404.
+		t.Errorf("public /v1/observer/tasks status = %d, want 401", status)
 	}
 
 	if status, body := get(t, "http://"+adminAddress+"/readyz"); status != http.StatusOK {

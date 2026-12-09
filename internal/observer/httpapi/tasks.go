@@ -23,12 +23,19 @@ type SnapshotTail interface {
 		taskID uuid.UUID) (bool, error)
 }
 
-// The snapshot status filter is the API-012 allowlist. It is narrower than
-// the TaskMesh status vocabulary: only statuses that produce an observer
-// event are actionable.
+// The snapshot status filter is the TaskStatus enum of the OpenAPI contract
+// and the API-012 allowlist. It is narrower than the TaskMesh status
+// vocabulary: pending/ready/running never appear in a snapshot response, so
+// "any status" is not a valid snapshot filter.
 var snapshotStatuses = map[string]bool{
 	"review": true, "failed": true, "blocked": true, "cancelled": true, "done": true,
 }
+
+// defaultSnapshotStatuses is the explicit default filter. The filter_key of a
+// request without status therefore binds these five statuses, not "*": a
+// version materialized over every TaskMesh status could not be served without
+// violating the TaskStatus enum.
+var defaultSnapshotStatuses = []string{"review", "failed", "blocked", "cancelled", "done"}
 
 var snapshotQueryParams = map[string]bool{
 	"status": true, "project_id": true, "limit": true, "snapshot_cursor": true,
@@ -47,11 +54,17 @@ type snapshotPayload struct {
 }
 
 // taskSnapshotItem is one TaskSnapshotItem of the OpenAPI contract.
+//
+// event_id/event_key/event_type describe the observer event of the task state,
+// read from observer_events. They stay null when the state has no materialized
+// event yet: the handler does not invent an event identity from a fingerprint,
+// because such a value would not correspond to a stored event and would claim
+// review_ready without a canonical reviewed run.
 type taskSnapshotItem struct {
-	EventID         string  `json:"event_id"`
+	EventID         *string `json:"event_id"`
 	EventCursor     string  `json:"event_cursor,omitempty"`
-	EventKey        string  `json:"event_key"`
-	EventType       string  `json:"event_type"`
+	EventKey        *string `json:"event_key"`
+	EventType       *string `json:"event_type"`
 	ProjectID       string  `json:"project_id"`
 	ProjectName     string  `json:"project_name"`
 	TaskID          string  `json:"task_id"`
@@ -194,13 +207,10 @@ func (h *handler) tasks(w http.ResponseWriter, r *http.Request, consumer auth.Co
 		Tasks:           make([]taskSnapshotItem, 0, len(items)),
 	}
 	for i := range items {
-		item, actionable, err := h.snapshotItem(r, consumer, &items[i])
+		item, err := h.snapshotItem(r, &items[i])
 		if err != nil {
 			internalError(w)
 			return
-		}
-		if !actionable {
-			continue
 		}
 		response.Tasks = append(response.Tasks, item)
 	}
@@ -218,62 +228,39 @@ func (h *handler) tasks(w http.ResponseWriter, r *http.Request, consumer auth.Co
 	writeJSON(w, http.StatusOK, response)
 }
 
-// snapshotItem enriches one materialized row with observer event metadata and
-// reports whether the row is actionable (has an event-producing status).
-func (h *handler) snapshotItem(r *http.Request, _ auth.Consumer,
-	item *snapshots.Item) (taskSnapshotItem, bool, error) {
-
+// snapshotItem maps one materialized row to TaskSnapshotItem. The event
+// identity is read from the latest observer event of the task state; when the
+// state has no materialized event yet, the event fields stay null. The handler
+// never synthesizes event_id/event_key/event_type from a fingerprint: such a
+// value would not match a stored event and could imply review_ready without a
+// canonical reviewed run.
+func (h *handler) snapshotItem(r *http.Request, item *snapshots.Item) (taskSnapshotItem, error) {
 	var payload snapshotPayload
 	if err := json.Unmarshal(item.Payload, &payload); err != nil {
-		return taskSnapshotItem{}, false, err
-	}
-	if !snapshotStatuses[payload.Status] {
-		return taskSnapshotItem{}, false, nil
-	}
-	eventType, ok := events.TypeForStatus(payload.Status)
-	if !ok {
-		return taskSnapshotItem{}, false, nil
+		return taskSnapshotItem{}, err
 	}
 
 	result := taskSnapshotItem{
-		ProjectID:   payload.ProjectID,
-		TaskID:      payload.TaskID,
-		TaskTitle:   payload.TaskTitle,
-		Status:      payload.Status,
-		EventType:   eventType,
-		CreatedAt:   payload.UpdatedAt,
-		HeadCommit:  nil,
-		BaseCommit:  nil,
-		ResultRef:   nil,
-		ProjectName: "",
+		ProjectID:     payload.ProjectID,
+		TaskID:        payload.TaskID,
+		TaskTitle:     payload.TaskTitle,
+		Status:        payload.Status,
+		CreatedAt:     payload.UpdatedAt,
+		TaskUpdatedAt: ptrString(payload.UpdatedAt),
 	}
 
 	event, err := h.opts.Deliveries.LatestTaskEvent(r.Context(), item.TaskID, payload.Status)
 	if err != nil {
-		return taskSnapshotItem{}, false, err
+		return taskSnapshotItem{}, err
 	}
 	if event == nil {
-		// No materialized event yet: fall back to the deterministic identity
-		// of the task state. updated_at does not take part in the event key.
-		fingerprint := events.Fingerprint{TaskID: item.TaskID, Status: payload.Status}
-		eventKey, err := fingerprint.Key()
-		if err != nil {
-			return taskSnapshotItem{}, false, err
-		}
-		eventID, err := fingerprint.ID()
-		if err != nil {
-			return taskSnapshotItem{}, false, err
-		}
-		result.EventID = eventID.String()
-		result.EventKey = eventKey
-		result.TaskUpdatedAt = ptrString(payload.UpdatedAt)
-		return result, true, nil
+		return result, nil
 	}
 
-	result.EventID = event.EventID.String()
+	result.EventID = ptrString(event.EventID.String())
 	result.EventCursor = encodeEventCursor(event.EventCursor)
-	result.EventKey = event.EventKey
-	result.EventType = event.EventType
+	result.EventKey = ptrString(event.EventKey)
+	result.EventType = ptrString(event.EventType)
 	result.ProjectID = event.ProjectID.String()
 	result.ProjectName = event.ProjectName
 	result.TaskID = event.TaskID.String()
@@ -288,8 +275,6 @@ func (h *handler) snapshotItem(r *http.Request, _ auth.Consumer,
 	result.CreatedAt = event.CreatedAt.UTC().Format(time.RFC3339Nano)
 	if event.TaskUpdatedAt != nil {
 		result.TaskUpdatedAt = ptrString(event.TaskUpdatedAt.UTC().Format(time.RFC3339Nano))
-	} else {
-		result.TaskUpdatedAt = ptrString(payload.UpdatedAt)
 	}
 	if event.RunID != nil {
 		result.RunID = ptrString(event.RunID.String())
@@ -297,14 +282,16 @@ func (h *handler) snapshotItem(r *http.Request, _ auth.Consumer,
 			result.ReviewedRunID = ptrString(event.RunID.String())
 		}
 	}
-	return result, true, nil
+	return result, nil
 }
 
-// parseSnapshotStatuses parses the comma-separated status filter.
+// parseSnapshotStatuses parses the comma-separated status filter. Without a
+// filter the five TaskStatus values are bound explicitly, so the filter_key
+// never encodes "any TaskMesh status".
 func parseSnapshotStatuses(values url.Values) ([]string, error) {
 	raw := values.Get("status")
 	if raw == "" {
-		return nil, nil
+		return append([]string(nil), defaultSnapshotStatuses...), nil
 	}
 	seen := make(map[string]bool)
 	statuses := make([]string, 0)
@@ -320,6 +307,9 @@ func parseSnapshotStatuses(values url.Values) ([]string, error) {
 		}
 		seen[part] = true
 		statuses = append(statuses, part)
+	}
+	if len(statuses) == 0 {
+		return nil, errors.New("status must contain at least one value")
 	}
 	return statuses, nil
 }
