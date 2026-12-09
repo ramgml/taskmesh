@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -11,17 +10,9 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/taskmesh/taskmesh/internal/observer/auth"
-	"github.com/taskmesh/taskmesh/internal/observer/events"
 	"github.com/taskmesh/taskmesh/internal/observer/snapshots"
+	obspostgres "github.com/taskmesh/taskmesh/internal/observer/store/postgres"
 )
-
-// SnapshotTail checks whether the materialized version has any row after the
-// position. It is only needed for the maximum page size, where the extra-row
-// trick of the page query is unavailable.
-type SnapshotTail interface {
-	SnapshotHasMore(ctx context.Context, version int64, updatedAt time.Time,
-		taskID uuid.UUID) (bool, error)
-}
 
 // The snapshot status filter is the TaskStatus enum of the OpenAPI contract
 // and the API-012 allowlist. It is narrower than the TaskMesh status
@@ -55,16 +46,16 @@ type snapshotPayload struct {
 
 // taskSnapshotItem is one TaskSnapshotItem of the OpenAPI contract.
 //
-// event_id/event_key/event_type describe the observer event of the task state,
-// read from observer_events. They stay null when the state has no materialized
-// event yet: the handler does not invent an event identity from a fingerprint,
-// because such a value would not correspond to a stored event and would claim
-// review_ready without a canonical reviewed run.
+// The event identity is never empty: a row whose state has no materialized
+// observer event yet still receives the canonical event_key/event_id derived
+// by events.Normalize, so it is identical to the event reconcile creates later
+// (EVT-003/EVT-003a). A row whose state has no canonical event at all is
+// omitted from the response.
 type taskSnapshotItem struct {
-	EventID         *string `json:"event_id"`
+	EventID         string  `json:"event_id"`
 	EventCursor     string  `json:"event_cursor,omitempty"`
-	EventKey        *string `json:"event_key"`
-	EventType       *string `json:"event_type"`
+	EventKey        string  `json:"event_key"`
+	EventType       string  `json:"event_type"`
 	ProjectID       string  `json:"project_id"`
 	ProjectName     string  `json:"project_name"`
 	TaskID          string  `json:"task_id"`
@@ -126,13 +117,18 @@ func (h *handler) tasks(w http.ResponseWriter, r *http.Request, consumer auth.Co
 		return
 	}
 
+	if h.opts.Snapshots == nil || h.opts.SnapshotEvents == nil {
+		internalError(w)
+		return
+	}
+
 	var (
-		version   int64
-		after     *snapshots.Position
-		cursorRaw = values.Get("snapshot_cursor")
+		version          int64
+		versionCreatedAt time.Time
+		after            *snapshots.Position
 	)
-	if cursorRaw != "" {
-		cursor, err := decodeSnapshotCursor(cursorRaw)
+	if raw := values.Get("snapshot_cursor"); raw != "" {
+		cursor, err := decodeSnapshotCursor(raw)
 		if err != nil {
 			invalidRequest(w, "the snapshot_cursor is invalid", nil)
 			return
@@ -141,13 +137,17 @@ func (h *handler) tasks(w http.ResponseWriter, r *http.Request, consumer auth.Co
 			invalidRequest(w, "the snapshot_cursor does not belong to this consumer and filter", nil)
 			return
 		}
-		version = cursor.Version
-		after = &snapshots.Position{UpdatedAt: cursor.UpdatedAt, TaskID: cursor.TaskID}
-	} else {
-		if h.opts.Snapshots == nil {
-			internalError(w)
+		// Check returns the version creation time used as the stable
+		// created_at of derived snapshot rows.
+		checked, err := h.opts.Snapshots.Check(r.Context(), consumer.ID, cursor.Version, filterKey)
+		if err != nil {
+			writeSnapshotError(w, err)
 			return
 		}
+		version = checked.SnapshotVersion
+		versionCreatedAt = checked.CreatedAt
+		after = &snapshots.Position{UpdatedAt: cursor.UpdatedAt, TaskID: cursor.TaskID}
+	} else {
 		created, err := h.opts.Snapshots.Create(r.Context(), consumer.ID, filter)
 		if err != nil {
 			if errors.Is(err, snapshots.ErrFilterForbidden) {
@@ -158,131 +158,166 @@ func (h *handler) tasks(w http.ResponseWriter, r *http.Request, consumer auth.Co
 			return
 		}
 		version = created.SnapshotVersion
+		versionCreatedAt = created.CreatedAt
 	}
 
-	if h.opts.Snapshots == nil {
-		internalError(w)
-		return
-	}
-	// One extra row detects whether another page exists.
-	fetch := limit + 1
-	if fetch > snapshots.MaximumLimit {
-		fetch = snapshots.MaximumLimit
-	}
-	items, _, err := h.opts.Snapshots.Page(r.Context(), consumer.ID, version, filterKey, after, fetch)
+	enricher := h.opts.SnapshotEvents.NewSnapshotEnricher()
+	tasks, next, err := h.collectSnapshotTasks(r, consumer, enricher, version, versionCreatedAt,
+		filterKey, after, limit)
 	if err != nil {
-		switch {
-		case errors.Is(err, snapshots.ErrVersionNotFound),
-			errors.Is(err, snapshots.ErrVersionForbidden),
-			errors.Is(err, snapshots.ErrFilterMismatch),
-			errors.Is(err, snapshots.ErrVersionExpired),
-			errors.Is(err, snapshots.ErrConsumerNotFound):
-			invalidRequest(w, "the snapshot version is not accessible", nil)
-		default:
-			internalError(w)
-		}
+		writeSnapshotError(w, err)
 		return
 	}
 
-	hasMore := len(items) > limit
-	if hasMore {
-		items = items[:limit]
-	}
-	if !hasMore && len(items) == snapshots.MaximumLimit {
-		// The extra-row trick is unavailable at the maximum page size.
-		last := items[len(items)-1]
-		if h.opts.SnapshotTail != nil {
-			more, err := h.opts.SnapshotTail.SnapshotHasMore(
-				r.Context(), version, last.UpdatedAt, last.TaskID)
-			if err != nil {
-				internalError(w)
-				return
-			}
-			hasMore = more
-		}
-	}
-
-	response := taskSnapshot{
-		SnapshotVersion: version,
-		Tasks:           make([]taskSnapshotItem, 0, len(items)),
-	}
-	for i := range items {
-		item, err := h.snapshotItem(r, &items[i])
-		if err != nil {
-			internalError(w)
-			return
-		}
-		response.Tasks = append(response.Tasks, item)
-	}
-	if hasMore {
-		last := items[len(items)-1]
-		next := encodeSnapshotCursor(snapshotCursor{
+	response := taskSnapshot{SnapshotVersion: version, Tasks: tasks}
+	if next != nil {
+		cursor := encodeSnapshotCursor(snapshotCursor{
 			Version:    version,
 			ConsumerID: consumer.ID,
-			UpdatedAt:  last.UpdatedAt,
-			TaskID:     last.TaskID,
+			UpdatedAt:  next.UpdatedAt,
+			TaskID:     next.TaskID,
 			FilterKey:  filterKey,
 		})
-		response.NextSnapshotCursor = &next
+		response.NextSnapshotCursor = &cursor
 	}
 	writeJSON(w, http.StatusOK, response)
 }
 
-// snapshotItem maps one materialized row to TaskSnapshotItem. The event
-// identity is read from the latest observer event of the task state; when the
-// state has no materialized event yet, the event fields stay null. The handler
-// never synthesizes event_id/event_key/event_type from a fingerprint: such a
-// value would not match a stored event and could imply review_ready without a
-// canonical reviewed run.
-func (h *handler) snapshotItem(r *http.Request, item *snapshots.Item) (taskSnapshotItem, error) {
+// collectSnapshotTasks reads the version in batches until it has limit
+// returned rows or the version ends. Rows without a canonical event are
+// skipped, so the loop keeps fetching instead of returning a short page. The
+// next position is the last returned row; nil means the version ended.
+func (h *handler) collectSnapshotTasks(r *http.Request, consumer auth.Consumer,
+	enricher SnapshotEnricher, version int64, versionCreatedAt time.Time,
+	filterKey string, after *snapshots.Position, limit int) ([]taskSnapshotItem, *snapshots.Position, error) {
+
+	collected := make([]taskSnapshotItem, 0, limit)
+	position := after
+	var lastReturned *snapshots.Position
+
+	for {
+		fetch := limit - len(collected) + 1
+		if fetch > snapshots.MaximumLimit {
+			fetch = snapshots.MaximumLimit
+		}
+		if fetch < 1 {
+			fetch = 1
+		}
+
+		items, _, err := h.opts.Snapshots.Page(
+			r.Context(), consumer.ID, version, filterKey, position, fetch)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		more := false
+		for i := range items {
+			item, ok, err := h.snapshotItem(r, enricher, &items[i], versionCreatedAt)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !ok {
+				continue
+			}
+			if len(collected) == limit {
+				more = true
+				break
+			}
+			collected = append(collected, item)
+			last := snapshots.Position{UpdatedAt: items[i].UpdatedAt, TaskID: items[i].TaskID}
+			lastReturned = &last
+		}
+
+		if more {
+			return collected, lastReturned, nil
+		}
+		if len(items) < fetch {
+			// The version ended.
+			return collected, nil, nil
+		}
+		last := items[len(items)-1]
+		position = &snapshots.Position{UpdatedAt: last.UpdatedAt, TaskID: last.TaskID}
+	}
+}
+
+// snapshotItem enriches one materialized row with its canonical EVT-001
+// metadata. The second result is false when the state has no canonical event
+// and the row must be omitted.
+func (h *handler) snapshotItem(r *http.Request, enricher SnapshotEnricher,
+	item *snapshots.Item, versionCreatedAt time.Time) (taskSnapshotItem, bool, error) {
+
 	var payload snapshotPayload
 	if err := json.Unmarshal(item.Payload, &payload); err != nil {
-		return taskSnapshotItem{}, err
+		return taskSnapshotItem{}, false, err
+	}
+	taskID, err := uuid.Parse(payload.TaskID)
+	if err != nil {
+		return taskSnapshotItem{}, false, err
+	}
+	projectID, err := uuid.Parse(payload.ProjectID)
+	if err != nil {
+		return taskSnapshotItem{}, false, err
+	}
+	updatedAt, err := time.Parse(time.RFC3339Nano, payload.UpdatedAt)
+	if err != nil {
+		return taskSnapshotItem{}, false, err
+	}
+
+	metadata, err := enricher.Metadata(r.Context(), obspostgres.SnapshotRow{
+		TaskID:    taskID,
+		ProjectID: projectID,
+		TaskTitle: payload.TaskTitle,
+		Status:    payload.Status,
+		Revision:  payload.Revision,
+		UpdatedAt: updatedAt.UTC(),
+	}, versionCreatedAt)
+	if err != nil {
+		return taskSnapshotItem{}, false, err
+	}
+	if metadata == nil {
+		return taskSnapshotItem{}, false, nil
 	}
 
 	result := taskSnapshotItem{
-		ProjectID:     payload.ProjectID,
-		TaskID:        payload.TaskID,
-		TaskTitle:     payload.TaskTitle,
-		Status:        payload.Status,
-		CreatedAt:     payload.UpdatedAt,
-		TaskUpdatedAt: ptrString(payload.UpdatedAt),
+		EventID:         metadata.EventID.String(),
+		EventKey:        metadata.EventKey,
+		EventType:       metadata.EventType,
+		ProjectID:       projectID.String(),
+		ProjectName:     metadata.ProjectName,
+		TaskID:          taskID.String(),
+		TaskTitle:       payload.TaskTitle,
+		Status:          payload.Status,
+		RunTaskRevision: metadata.RunTaskRevision,
+		Attempt:         metadata.Attempt,
+		SourceCursor:    metadata.SourceCursor,
+		BaseCommit:      metadata.BaseCommit,
+		HeadCommit:      metadata.HeadCommit,
+		ResultRef:       metadata.ResultRef,
+		CreatedAt:       metadata.CreatedAt.UTC().Format(time.RFC3339Nano),
+		TaskUpdatedAt:   ptrString(updatedAt.UTC().Format(time.RFC3339Nano)),
 	}
+	if metadata.RunID != nil {
+		result.RunID = ptrString(metadata.RunID.String())
+	}
+	if metadata.ReviewedRunID != nil {
+		result.ReviewedRunID = ptrString(metadata.ReviewedRunID.String())
+	}
+	return result, true, nil
+}
 
-	event, err := h.opts.Deliveries.LatestTaskEvent(r.Context(), item.TaskID, payload.Status)
-	if err != nil {
-		return taskSnapshotItem{}, err
+// writeSnapshotError maps a snapshot store error: version and binding problems
+// are invalid_request, everything else stays a redacted transport error.
+func writeSnapshotError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, snapshots.ErrVersionNotFound),
+		errors.Is(err, snapshots.ErrVersionForbidden),
+		errors.Is(err, snapshots.ErrFilterMismatch),
+		errors.Is(err, snapshots.ErrVersionExpired),
+		errors.Is(err, snapshots.ErrConsumerNotFound):
+		invalidRequest(w, "the snapshot version is not accessible", nil)
+	default:
+		internalError(w)
 	}
-	if event == nil {
-		return result, nil
-	}
-
-	result.EventID = ptrString(event.EventID.String())
-	result.EventCursor = encodeEventCursor(event.EventCursor)
-	result.EventKey = ptrString(event.EventKey)
-	result.EventType = ptrString(event.EventType)
-	result.ProjectID = event.ProjectID.String()
-	result.ProjectName = event.ProjectName
-	result.TaskID = event.TaskID.String()
-	result.TaskTitle = event.TaskTitle
-	result.Status = event.Status
-	result.RunTaskRevision = event.RunTaskRevision
-	result.Attempt = event.Attempt
-	result.SourceCursor = event.SourceCursor
-	result.BaseCommit = event.BaseCommit
-	result.HeadCommit = event.HeadCommit
-	result.ResultRef = event.ResultRef
-	result.CreatedAt = event.CreatedAt.UTC().Format(time.RFC3339Nano)
-	if event.TaskUpdatedAt != nil {
-		result.TaskUpdatedAt = ptrString(event.TaskUpdatedAt.UTC().Format(time.RFC3339Nano))
-	}
-	if event.RunID != nil {
-		result.RunID = ptrString(event.RunID.String())
-		if event.EventType == events.TypeReviewReady {
-			result.ReviewedRunID = ptrString(event.RunID.String())
-		}
-	}
-	return result, nil
 }
 
 // parseSnapshotStatuses parses the comma-separated status filter. Without a

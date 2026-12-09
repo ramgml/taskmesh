@@ -19,6 +19,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/taskmesh/taskmesh/internal/observer/events"
+	"github.com/taskmesh/taskmesh/internal/observer/source"
 )
 
 // Delivery read errors mapped by the HTTP layer.
@@ -90,12 +93,14 @@ type AckResult struct {
 
 // API serves the observer consumer read API.
 type API struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	reader *source.Reader
 }
 
-// NewAPI creates the read API over the observer runtime pool.
-func NewAPI(pool *pgxpool.Pool) *API {
-	return &API{pool: pool}
+// NewAPI creates the read API over the observer runtime pool and the given
+// TaskMesh schema holding the observer views.
+func NewAPI(pool *pgxpool.Pool, schema string) *API {
+	return &API{pool: pool, reader: source.NewReader(schema)}
 }
 
 // ListDeliveries returns one page of deliveries of the consumer, limited to
@@ -337,21 +342,205 @@ func (a *API) Ack(ctx context.Context, consumerID string, allowlist []uuid.UUID,
 	return result, nil
 }
 
-// SnapshotHasMore reports whether the materialized version has a row after
-// the given (updated_at, task_id) position.
-func (a *API) SnapshotHasMore(ctx context.Context, version int64,
-	updatedAt time.Time, taskID uuid.UUID) (bool, error) {
+// SnapshotRow is the materialized task state of one snapshot row. The fields
+// come from observer_snapshot_items.payload and do not change between pages
+// of one version.
+type SnapshotRow struct {
+	TaskID    uuid.UUID
+	ProjectID uuid.UUID
+	TaskTitle string
+	Status    string
+	Revision  int64
+	UpdatedAt time.Time
+}
 
-	var exists bool
-	if err := a.pool.QueryRow(ctx, `
-		SELECT EXISTS (
-		    SELECT 1 FROM observer.observer_snapshot_items
-		    WHERE snapshot_version = $1
-		      AND (updated_at > $2 OR (updated_at = $2 AND task_id > $3))
-		)`, version, updatedAt, taskID).Scan(&exists); err != nil {
-		return false, fmt.Errorf("store: check the snapshot tail: %w", err)
+// SnapshotMetadata is the canonical EVT-001 metadata of a snapshot row.
+type SnapshotMetadata struct {
+	EventID         uuid.UUID
+	EventKey        string
+	EventType       string
+	RunTaskRevision *int64
+	RunID           *uuid.UUID
+	ReviewedRunID   *uuid.UUID
+	Attempt         *int32
+	SourceCursor    string
+	BaseCommit      *string
+	HeadCommit      *string
+	ResultRef       *string
+	ProjectName     string
+	CreatedAt       time.Time
+}
+
+// SnapshotEnricher resolves the canonical event metadata of snapshot rows.
+// One instance serves one HTTP page request and caches project names.
+type SnapshotEnricher struct {
+	api      *API
+	projects map[uuid.UUID]*source.Project
+}
+
+// NewSnapshotEnricher creates a per-request enricher.
+func (a *API) NewSnapshotEnricher() *SnapshotEnricher {
+	return &SnapshotEnricher{api: a, projects: make(map[uuid.UUID]*source.Project)}
+}
+
+// Metadata returns the canonical event metadata of one snapshot row.
+//
+// A stored observer event of the same task state wins: it is exactly the row
+// reconcile materialized. When the state has no event yet (the poll has not
+// run, or "done" delivery is disabled), the canonical event is derived with
+// events.Normalize from the snapshot state and the read-only TaskMesh views.
+// The derived event_key/event_id are therefore identical to the ones reconcile
+// will produce later (EVT-003/EVT-003a). The nil result means Normalize found
+// no canonical event (for example "review" without a reviewed run) and the row
+// is omitted from the response.
+//
+// versionCreatedAt is Input.Now. Using the version creation time makes
+// created_at stable across pages and repeats of one snapshot version; the
+// wall clock would change it on every request.
+func (e *SnapshotEnricher) Metadata(ctx context.Context, row SnapshotRow,
+	versionCreatedAt time.Time) (*SnapshotMetadata, error) {
+
+	project, err := e.project(ctx, row.ProjectID)
+	if err != nil {
+		return nil, err
 	}
-	return exists, nil
+
+	event, err := e.api.LatestTaskEvent(ctx, row.TaskID, row.Status)
+	if err != nil {
+		return nil, err
+	}
+	if event != nil {
+		metadata := snapshotMetadataFromRead(event)
+		if metadata.ProjectName == "" {
+			metadata.ProjectName = project.Name
+		}
+		return metadata, nil
+	}
+
+	input := events.Input{
+		Task: source.Task{
+			ID:        row.TaskID,
+			ProjectID: row.ProjectID,
+			Title:     row.TaskTitle,
+			Status:    row.Status,
+			Revision:  row.Revision,
+			UpdatedAt: row.UpdatedAt,
+		},
+		Project:      *project,
+		SourceCursor: events.SnapshotSourceCursor(row.TaskID, row.UpdatedAt),
+		Now:          versionCreatedAt,
+	}
+
+	switch row.Status {
+	case events.StatusReview:
+		runs, err := e.api.reader.SucceededRuns(ctx, e.api.pool, row.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		reviewed := events.CanonicalReviewedRun(runs)
+		if reviewed == nil {
+			return nil, nil
+		}
+		git, err := e.api.reader.GitResult(ctx, e.api.pool, reviewed.ID)
+		if err != nil {
+			return nil, err
+		}
+		input.Run = reviewed
+		input.Git = git
+	case events.StatusFailed, events.StatusBlocked, events.StatusCancelled, events.StatusDone:
+		provenance, err := e.api.reader.Provenance(ctx, e.api.pool, row.TaskID, row.Status)
+		if err != nil {
+			return nil, err
+		}
+		if provenance != nil && provenance.RunID != nil {
+			run, err := e.api.reader.Run(ctx, e.api.pool, *provenance.RunID)
+			if err != nil {
+				if !errors.Is(err, source.ErrNotFound) {
+					return nil, err
+				}
+			} else {
+				git, err := e.api.reader.GitResult(ctx, e.api.pool, run.ID)
+				if err != nil {
+					return nil, err
+				}
+				input.Run = run
+				input.Git = git
+			}
+		}
+	}
+
+	normalized, ok, err := events.Normalize(input)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, nil
+	}
+	metadata := snapshotMetadataFromEvent(normalized)
+	if normalized.EventType == events.TypeReviewReady {
+		metadata.ReviewedRunID = normalized.RunID
+	}
+	return metadata, nil
+}
+
+// project reads and caches one project of the page.
+func (e *SnapshotEnricher) project(ctx context.Context, projectID uuid.UUID) (*source.Project, error) {
+	if project, ok := e.projects[projectID]; ok {
+		return project, nil
+	}
+	project, err := e.api.reader.Project(ctx, e.api.pool, projectID)
+	if err != nil {
+		if !errors.Is(err, source.ErrNotFound) {
+			return nil, err
+		}
+		// The event still carries project_id; an unknown project name stays
+		// empty (ROUTE-005).
+		project = &source.Project{ID: projectID}
+	}
+	e.projects[projectID] = project
+	return project, nil
+}
+
+func snapshotMetadataFromRead(event *EventRead) *SnapshotMetadata {
+	metadata := &SnapshotMetadata{
+		EventID:         event.EventID,
+		EventKey:        event.EventKey,
+		EventType:       event.EventType,
+		RunTaskRevision: event.RunTaskRevision,
+		RunID:           event.RunID,
+		Attempt:         event.Attempt,
+		SourceCursor:    event.SourceCursor,
+		BaseCommit:      event.BaseCommit,
+		HeadCommit:      event.HeadCommit,
+		ResultRef:       event.ResultRef,
+		ProjectName:     event.ProjectName,
+		CreatedAt:       event.CreatedAt,
+	}
+	if event.EventType == events.TypeReviewReady {
+		metadata.ReviewedRunID = event.RunID
+	}
+	return metadata
+}
+
+func snapshotMetadataFromEvent(event *events.Event) *SnapshotMetadata {
+	metadata := &SnapshotMetadata{
+		EventID:         event.EventID,
+		EventKey:        event.EventKey,
+		EventType:       event.EventType,
+		RunTaskRevision: event.RunTaskRevision,
+		RunID:           event.RunID,
+		Attempt:         event.Attempt,
+		SourceCursor:    event.SourceCursor,
+		BaseCommit:      event.BaseCommit,
+		HeadCommit:      event.HeadCommit,
+		ResultRef:       event.ResultRef,
+		ProjectName:     event.ProjectName,
+		CreatedAt:       event.CreatedAt,
+	}
+	if event.EventType == events.TypeReviewReady {
+		metadata.ReviewedRunID = event.RunID
+	}
+	return metadata
 }
 
 type storedIdempotency struct {
