@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -24,7 +25,12 @@ const (
 	ModeServe Mode = "serve"
 	// ModeMigrate applies the observer migrations and exits.
 	ModeMigrate Mode = "migrate"
+	// ModeAdmin runs a local administrative CLI command.
+	ModeAdmin Mode = "admin"
 )
+
+// MinAdminSecretLength is the minimum length of the local admin secret.
+const MinAdminSecretLength = 32
 
 // MaxClaimTTL is the upper bound of a dispatch claim lease (STORE-017).
 const MaxClaimTTL = 2 * time.Hour
@@ -33,6 +39,7 @@ const MaxClaimTTL = 2 * time.Hour
 type Config struct {
 	HTTP     HTTPConfig
 	Database DatabaseConfig
+	Admin    AdminConfig
 	// ClaimTTL is the default lease of a dispatch claim.
 	ClaimTTL time.Duration
 	// SnapshotTTL is the retention of a materialized snapshot version.
@@ -78,6 +85,20 @@ type LoggingConfig struct {
 	Level string
 	// Format is "json" or "text".
 	Format string
+}
+
+// AdminConfig configures the local administrative interface (DEP-OBS-011).
+//
+// Administrative access is local only: the CLI runs on the observer host and
+// uses the runtime DSN, never a consumer token. The optional Unix socket and
+// the admin secret are separate from every consumer credential.
+type AdminConfig struct {
+	// Secret is the local admin secret. It MUST be supplied through the
+	// environment and MUST NOT be passed as a command line argument.
+	Secret string
+	// SocketPath is an optional absolute path of the local admin Unix
+	// socket.
+	SocketPath string
 }
 
 // Default returns the default configuration.
@@ -153,6 +174,9 @@ func LoadFrom(mode Mode, lookup LookupFunc) (Config, error) {
 	num32("DB_MIN_CONNS", &cfg.Database.MinConns)
 	dur("DB_CONNECT_TIMEOUT", &cfg.Database.ConnectTimeout)
 
+	str("ADMIN_SECRET", &cfg.Admin.Secret)
+	str("ADMIN_SOCKET", &cfg.Admin.SocketPath)
+
 	str("HTTP_ADDR", &cfg.HTTP.Addr)
 	str("ADMIN_ADDR", &cfg.HTTP.AdminAddr)
 	dur("HTTP_READ_TIMEOUT", &cfg.HTTP.ReadTimeout)
@@ -178,8 +202,25 @@ func (c Config) validate(mode Mode) error {
 	if mode == ModeServe && strings.TrimSpace(c.Database.DSN) == "" {
 		errs = append(errs, errors.New("TASKMESH_OBSERVER_DATABASE_DSN must not be empty"))
 	}
+	if mode == ModeAdmin && strings.TrimSpace(c.Database.DSN) == "" {
+		// The admin CLI connects with the runtime role and never with a
+		// consumer token.
+		errs = append(errs, errors.New("TASKMESH_OBSERVER_DATABASE_DSN must not be empty"))
+	}
 	if mode == ModeMigrate && strings.TrimSpace(c.Database.MigrateDSN) == "" {
 		errs = append(errs, errors.New("TASKMESH_OBSERVER_MIGRATE_DSN must not be empty"))
+	}
+	if mode == ModeAdmin && strings.TrimSpace(c.Admin.Secret) == "" {
+		errs = append(errs, errors.New(
+			"TASKMESH_OBSERVER_ADMIN_SECRET is required for admin commands"))
+	}
+	if secret := strings.TrimSpace(c.Admin.Secret); secret != "" && len(secret) < MinAdminSecretLength {
+		errs = append(errs, fmt.Errorf(
+			"TASKMESH_OBSERVER_ADMIN_SECRET must be at least %d characters", MinAdminSecretLength))
+	}
+	if c.Admin.SocketPath != "" && !filepath.IsAbs(c.Admin.SocketPath) {
+		errs = append(errs, errors.New(
+			"TASKMESH_OBSERVER_ADMIN_SOCKET must be an absolute path"))
 	}
 	if !validSchemaName(c.Database.TaskMeshSchema) {
 		errs = append(errs, fmt.Errorf(

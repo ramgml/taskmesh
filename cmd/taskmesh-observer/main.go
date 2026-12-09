@@ -47,6 +47,8 @@ func run(args []string) error {
 		return serve()
 	case "migrate":
 		return migrate()
+	case "admin":
+		return runAdmin(args[1:], os.Stdout)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}

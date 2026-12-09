@@ -123,3 +123,35 @@ func TestLoadRejectsInvalidTaskMeshSchema(t *testing.T) {
 		t.Fatalf("LoadFrom with an invalid schema = %v", err)
 	}
 }
+
+func TestLoadAdminRequiresLocalSecret(t *testing.T) {
+	values := map[string]string{
+		"TASKMESH_OBSERVER_DATABASE_DSN": "postgres://observer@127.0.0.1/taskmesh",
+	}
+
+	_, err := LoadFrom(ModeAdmin, lookupFrom(values))
+	if err == nil || !strings.Contains(err.Error(), "TASKMESH_OBSERVER_ADMIN_SECRET") {
+		t.Fatalf("admin load without a secret = %v", err)
+	}
+
+	values["TASKMESH_OBSERVER_ADMIN_SECRET"] = "short"
+	_, err = LoadFrom(ModeAdmin, lookupFrom(values))
+	if err == nil || !strings.Contains(err.Error(), "at least 32") {
+		t.Fatalf("admin load with a short secret = %v", err)
+	}
+
+	values["TASKMESH_OBSERVER_ADMIN_SECRET"] = strings.Repeat("a", 32)
+	if _, err := LoadFrom(ModeAdmin, lookupFrom(values)); err != nil {
+		t.Fatalf("admin load with a valid secret: %v", err)
+	}
+}
+
+func TestLoadRejectsRelativeAdminSocket(t *testing.T) {
+	_, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+		"TASKMESH_OBSERVER_DATABASE_DSN": "postgres://observer@127.0.0.1/taskmesh",
+		"TASKMESH_OBSERVER_ADMIN_SOCKET": "run/observer.sock",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "TASKMESH_OBSERVER_ADMIN_SOCKET") {
+		t.Fatalf("LoadFrom with a relative admin socket = %v", err)
+	}
+}
