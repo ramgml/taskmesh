@@ -158,6 +158,62 @@ runtime завершается с ошибкой. Сообщение об оши
 Порядок провижининга: роли → views TaskMesh → `taskmesh-observer migrate` →
 `taskmesh-observer serve`.
 
+### 4.3. Локальный admin CLI observer
+
+`taskmesh-observer admin` управляет consumer'ами observer'а: создаёт их,
+выдаёт и отзывает токены, меняет project allowlist и subscriptions.
+Команда работает только локально на хосте observer'а. Она подключается к БД
+строкой `TASKMESH_OBSERVER_DATABASE_DSN` от runtime-роли
+`taskmesh_observer`. Consumer bearer token для admin-команд не принимается.
+
+Для admin-команд нужна переменная `TASKMESH_OBSERVER_ADMIN_SECRET` длиной не
+менее 32 символов. Это маркер и подтверждение того, что команду запускает
+локальный оператор: значение проверяется только на длину и ни с чем не
+сверяется, сетевой аутентификацией оно не является. Реальная граница
+admin-доступа — локальный CLI на хосте observer'а и доступ к DSN от
+runtime-роли. Секрет задают только через окружение, не через аргумент
+командной строки. Необязательный `TASKMESH_OBSERVER_ADMIN_SOCKET` задаёт
+абсолютный путь локального Unix socket.
+
+Bootstrap создаёт consumer, project allowlist и subscriptions и один раз
+печатает сырой токен:
+
+```bash
+sudo -u taskmesh env \
+  TASKMESH_OBSERVER_DATABASE_DSN="$OBSERVER_DSN" \
+  TASKMESH_OBSERVER_ADMIN_SECRET="$OBSERVER_ADMIN_SECRET" \
+  taskmesh-observer admin bootstrap \
+    --name opencode-plugin \
+    --project "$PROJECT_ID" \
+    --subscription "$PROJECT_ID:review_ready,failed,blocked,cancelled"
+```
+
+Токен сохраняют в файл с правами `0600`. Повторно CLI его не покажет.
+
+Остальные команды:
+
+```bash
+taskmesh-observer admin rotate-token --consumer-id "$CONSUMER_ID"
+taskmesh-observer admin revoke       --consumer-id "$CONSUMER_ID"
+taskmesh-observer admin allowlist add    --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID"
+taskmesh-observer admin allowlist remove --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID"
+taskmesh-observer admin subscription add    --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID" \
+  --event-types review_ready,done
+taskmesh-observer admin subscription remove --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID"
+```
+
+`rotate-token` выдаёт новый токен и сразу инвалидирует старый. `revoke`
+выключает consumer и переводит его deliveries в статусе `pending` или
+`delivered` в `expired` в одной транзакции. Снятие subscription и удаление
+проекта из allowlist так же истекают deliveries этого проекта.
+
+По умолчанию команда печатает plain text. Флаг `--json` включает стабильный
+JSON. Токен печатают только `bootstrap` и `rotate-token`, ровно один раз.
+Каждая admin-операция пишет строку в `observer.observer_audit` в той же
+транзакции, что и сама операция. Строка содержит `consumer_id`, операцию,
+результат и hash канонических параметров; сырые токены и пароли в аудит не
+попадают. Дополнительно команда пишет redacted structured log.
+
 ## 5. Обратный прокси
 
 ```caddy

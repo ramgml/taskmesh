@@ -220,8 +220,12 @@ func (h *Harness) createRoles() {
 			"CREATE ROLE "+quote(role)+" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE")
 		if err != nil {
 			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "42710" {
-				// A concurrent test package created the cluster role first.
+			// A concurrent test binary may create the same cluster role between
+			// roleExists and CREATE ROLE. PostgreSQL then reports either
+			// duplicate_object (42710) or, through the pg_authid_rolname_index
+			// unique index, unique_violation (23505). Both mean "the role is
+			// already there", so both are accepted.
+			if errors.As(err, &pgErr) && (pgErr.Code == "42710" || pgErr.Code == "23505") {
 				continue
 			}
 			h.t.Fatalf("observer testkit: create role %s: %v", role, err)
