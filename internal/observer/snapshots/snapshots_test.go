@@ -41,3 +41,12 @@ func TestFilterNormalizeRejectsUnknownStatus(t *testing.T) {
 		t.Fatal("unknown status was accepted")
 	}
 }
+
+func TestFilterNormalizeRejectsExcessLimit(t *testing.T) {
+	if _, err := (Filter{Limit: MaximumLimit + 1}).Key(); err == nil {
+		t.Fatalf("limit above %d was accepted instead of failing validation", MaximumLimit)
+	}
+	if normalized, err := (Filter{Limit: 0}).Normalize(); err != nil || normalized.Limit != DefaultLimit {
+		t.Fatalf("empty limit = %d, %v; want the default %d", normalized.Limit, err, DefaultLimit)
+	}
+}

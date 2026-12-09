@@ -220,3 +220,76 @@ func snapshotItems(t *testing.T, f *observerFixture, version int64) int {
 func ptr[T any](value T) *T {
 	return &value
 }
+
+// TestSnapshotAllowlistIsEnforced: STORE-022 requires the consumer allowlist
+// at creation and on every page.
+func TestSnapshotAllowlistIsEnforced(t *testing.T) {
+	f := newObserverFixture(t)
+	seedSnapshotTasks(f, t)
+	ctx := context.Background()
+
+	const consumer = "cns_allowlist"
+	f.h.SeedConsumer(testkit.ConsumerSeed{ID: consumer, ProjectAllowlist: []string{fixtureProject}})
+	beta := uuid.MustParse(fixtureSecondProject)
+
+	materializer := snapshots.New(f.h.Pool, snapshots.Options{TTL: time.Hour, Retention: 4})
+
+	// An unfiltered materialization contains only the allowlisted project.
+	version, err := materializer.Create(ctx, consumer, snapshots.Filter{Limit: 50})
+	if err != nil {
+		t.Fatalf("Create(): %v", err)
+	}
+	if got := snapshotItems(t, f, version.SnapshotVersion); got != 3 {
+		t.Fatalf("items = %d, want 3 (the beta task is outside the allowlist)", got)
+	}
+	var foreign int
+	if err := f.h.Pool.QueryRow(ctx,
+		`SELECT count(*) FROM observer.observer_snapshot_items
+		 WHERE snapshot_version = $1 AND project_id <> $2`,
+		version.SnapshotVersion, fixtureProject).Scan(&foreign); err != nil {
+		t.Fatalf("count foreign items: %v", err)
+	}
+	if foreign != 0 {
+		t.Fatalf("items of projects outside the allowlist = %d, want 0", foreign)
+	}
+
+	// The page shows the same tasks and never the beta task.
+	var betaTask bool
+	if err := f.h.Pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM observer.observer_snapshot_items
+		 WHERE snapshot_version = $1 AND task_id = $2)`,
+		version.SnapshotVersion, "e0000000-0000-4000-8000-000000000004").Scan(&betaTask); err != nil {
+		t.Fatalf("check the beta item: %v", err)
+	}
+	if betaTask {
+		t.Fatal("the materialized version contains a task outside the allowlist")
+	}
+	items, _, err := materializer.Page(ctx, consumer, version.SnapshotVersion, "", nil, 50)
+	if err != nil {
+		t.Fatalf("Page(): %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("page items = %d, want 3", len(items))
+	}
+	for _, item := range items {
+		if item.ProjectID.String() != fixtureProject {
+			t.Fatalf("page item %s belongs to %s, outside the allowlist", item.TaskID, item.ProjectID)
+		}
+	}
+
+	// A filter on a project outside the allowlist is refused.
+	_, err = materializer.Create(ctx, consumer, snapshots.Filter{ProjectID: &beta, Limit: 50})
+	if !errors.Is(err, snapshots.ErrFilterForbidden) {
+		t.Fatalf("Create() for a project outside the allowlist = %v, want ErrFilterForbidden", err)
+	}
+
+	// Revoking the project after the version was created revokes the version:
+	// the allowlist is checked on every page, not only at creation.
+	f.h.Exec(`UPDATE observer.observer_consumers SET project_allowlist = '{}' WHERE consumer_id = $1`, consumer)
+	if _, err := materializer.Check(ctx, consumer, version.SnapshotVersion, ""); !errors.Is(err, snapshots.ErrVersionForbidden) {
+		t.Fatalf("Check() after the revocation = %v, want ErrVersionForbidden", err)
+	}
+	if _, _, err := materializer.Page(ctx, consumer, version.SnapshotVersion, "", nil, 50); !errors.Is(err, snapshots.ErrVersionForbidden) {
+		t.Fatalf("Page() after the revocation = %v, want ErrVersionForbidden", err)
+	}
+}

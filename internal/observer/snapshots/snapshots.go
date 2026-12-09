@@ -35,7 +35,8 @@ const MaximumLimit = 200
 var (
 	ErrConsumerNotFound = errors.New("snapshots: consumer not found or disabled")
 	ErrVersionNotFound  = errors.New("snapshots: snapshot version not found")
-	ErrVersionForbidden = errors.New("snapshots: snapshot version belongs to another consumer")
+	ErrVersionForbidden = errors.New("snapshots: snapshot version is not accessible to the consumer")
+	ErrFilterForbidden  = errors.New("snapshots: filter project is not in the consumer allowlist")
 	ErrFilterMismatch   = errors.New("snapshots: filter binding mismatch")
 	ErrVersionExpired   = errors.New("snapshots: snapshot version expired")
 )
@@ -62,7 +63,7 @@ func (f Filter) Normalize() (Filter, error) {
 		out.Limit = DefaultLimit
 	}
 	if out.Limit > MaximumLimit {
-		out.Limit = MaximumLimit
+		return Filter{}, fmt.Errorf("snapshots: limit %d exceeds the maximum %d", f.Limit, MaximumLimit)
 	}
 
 	statuses := make([]string, 0, len(f.Statuses))
@@ -168,6 +169,10 @@ func New(pool *pgxpool.Pool, opts Options) *Materializer {
 
 // Create materializes a new snapshot version in a REPEATABLE READ transaction
 // (STORE-022). The version belongs to the given consumer.
+//
+// The consumer allowlist is enforced twice (STORE-022): a filter project
+// outside the allowlist is refused with ErrFilterForbidden, and an unfiltered
+// materialization contains only the tasks of the allowlisted projects.
 func (m *Materializer) Create(ctx context.Context, consumerID string, filter Filter) (Version, error) {
 	var version Version
 
@@ -180,19 +185,6 @@ func (m *Materializer) Create(ctx context.Context, consumerID string, filter Fil
 		return version, err
 	}
 
-	var enabled bool
-	if err := m.pool.QueryRow(ctx,
-		`SELECT enabled AND revoked_at IS NULL FROM observer.observer_consumers WHERE consumer_id = $1`,
-		consumerID).Scan(&enabled); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return version, ErrConsumerNotFound
-		}
-		return version, fmt.Errorf("snapshots: read consumer: %w", err)
-	}
-	if !enabled {
-		return version, ErrConsumerNotFound
-	}
-
 	now := m.now().UTC()
 	tx, err := m.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
@@ -200,7 +192,19 @@ func (m *Materializer) Create(ctx context.Context, consumerID string, filter Fil
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tasks, err := m.reader.TasksForSnapshot(ctx, tx, normalized.ProjectID, normalized.Statuses)
+	allowlist, err := m.consumerAllowlist(ctx, tx, consumerID)
+	if err != nil {
+		return version, err
+	}
+	projects := allowlist
+	if normalized.ProjectID != nil {
+		if !containsProject(allowlist, *normalized.ProjectID) {
+			return version, ErrFilterForbidden
+		}
+		projects = []string{normalized.ProjectID.String()}
+	}
+
+	tasks, err := m.reader.TasksForSnapshot(ctx, tx, projects, normalized.Statuses)
 	if err != nil {
 		return version, err
 	}
@@ -242,20 +246,28 @@ func (m *Materializer) Create(ctx context.Context, consumerID string, filter Fil
 }
 
 // Check verifies that the version exists, belongs to the consumer, has not
-// expired and matches the filter binding.
+// expired, matches the filter binding and is still covered by the current
+// consumer allowlist (STORE-022: the allowlist is checked on every page, not
+// only at creation).
 func (m *Materializer) Check(ctx context.Context, consumerID string, version int64, filterKey string) (Version, error) {
 	var snapshot Version
+	var enabled bool
+	var allowlist []string
 	if err := m.pool.QueryRow(ctx,
-		`SELECT snapshot_version, consumer_id, filter_key, created_at, expires_at
-		 FROM observer.observer_snapshots WHERE snapshot_version = $1`,
+		`SELECT s.snapshot_version, s.consumer_id, s.filter_key, s.created_at, s.expires_at,
+		        c.enabled AND c.revoked_at IS NULL,
+		        array(SELECT unnest(c.project_allowlist)::text)
+		 FROM observer.observer_snapshots AS s
+		 JOIN observer.observer_consumers AS c ON c.consumer_id = s.consumer_id
+		 WHERE s.snapshot_version = $1`,
 		version).Scan(&snapshot.SnapshotVersion, &snapshot.ConsumerID, &snapshot.FilterKey,
-		&snapshot.CreatedAt, &snapshot.ExpiresAt); err != nil {
+		&snapshot.CreatedAt, &snapshot.ExpiresAt, &enabled, &allowlist); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Version{}, ErrVersionNotFound
 		}
 		return Version{}, fmt.Errorf("snapshots: read version: %w", err)
 	}
-	if snapshot.ConsumerID != consumerID {
+	if snapshot.ConsumerID != consumerID || !enabled {
 		return Version{}, ErrVersionForbidden
 	}
 	if filterKey != "" && snapshot.FilterKey != filterKey {
@@ -264,7 +276,52 @@ func (m *Materializer) Check(ctx context.Context, consumerID string, version int
 	if !snapshot.ExpiresAt.After(m.now().UTC()) {
 		return Version{}, ErrVersionExpired
 	}
+
+	// A project revoked from the allowlist after the version was created
+	// revokes access to the whole version, even when no project filter was
+	// bound (STORE-022).
+	var foreignProject bool
+	if err := m.pool.QueryRow(ctx,
+		`SELECT EXISTS (
+		    SELECT 1 FROM observer.observer_snapshot_items
+		    WHERE snapshot_version = $1 AND NOT (project_id::text = ANY($2)))`,
+		version, allowlist).Scan(&foreignProject); err != nil {
+		return Version{}, fmt.Errorf("snapshots: check the version allowlist: %w", err)
+	}
+	if foreignProject {
+		return Version{}, ErrVersionForbidden
+	}
 	return snapshot, nil
+}
+
+// consumerAllowlist reads the current allowlist of an enabled consumer.
+func (m *Materializer) consumerAllowlist(ctx context.Context, q source.Querier,
+	consumerID string) ([]string, error) {
+	var enabled bool
+	var allowlist []string
+	if err := q.QueryRow(ctx,
+		`SELECT enabled AND revoked_at IS NULL, array(SELECT unnest(project_allowlist)::text)
+		 FROM observer.observer_consumers WHERE consumer_id = $1`,
+		consumerID).Scan(&enabled, &allowlist); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrConsumerNotFound
+		}
+		return nil, fmt.Errorf("snapshots: read consumer: %w", err)
+	}
+	if !enabled {
+		return nil, ErrConsumerNotFound
+	}
+	return allowlist, nil
+}
+
+func containsProject(allowlist []string, projectID uuid.UUID) bool {
+	value := projectID.String()
+	for _, allowed := range allowlist {
+		if allowed == value {
+			return true
+		}
+	}
+	return false
 }
 
 // Page reads one keyset page of a version after the given position.
@@ -346,6 +403,8 @@ func (m *Materializer) Prune(ctx context.Context) (int, error) {
 }
 
 func snapshotItem(version int64, task *source.Task) (Item, error) {
+	// base_commit is deliberately absent: it would come from
+	// tasks.base_commit, which EVT-001a forbids as a source of Git metadata.
 	payload, err := json.Marshal(map[string]any{
 		"task_id":        task.ID.String(),
 		"project_id":     task.ProjectID.String(),
@@ -354,7 +413,6 @@ func snapshotItem(version int64, task *source.Task) (Item, error) {
 		"revision":       task.Revision,
 		"updated_at":     task.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		"current_run_id": nullableUUID(task.CurrentRunID),
-		"base_commit":    nullableString(task.BaseCommit),
 		"review_policy":  task.ReviewPolicy,
 	})
 	if err != nil {
@@ -387,11 +445,4 @@ func nullableUUID(value *uuid.UUID) any {
 		return nil
 	}
 	return value.String()
-}
-
-func nullableString(value *string) any {
-	if value == nil {
-		return nil
-	}
-	return *value
 }

@@ -113,6 +113,9 @@ event_id = UUIDv5(namespace, event_key)
   не сброс durable cursor клиента.
 - `event_cursor`, `delivery_cursor`, `snapshot_cursor` и `read_cursor`
   невзаимозаменяемы. Cursor с чужим префиксом — `invalid_request`.
+- `read_cursor` хранится в БД как `bigint` (схема 00001); формат `src1_` из
+  таблицы выше применяется только если курсор когда-либо будет отдан наружу —
+  сейчас он внутренний и не кодируется.
 - `source_cursor` события не является observer-cursor'ом: это provenance из
   TaskMesh audit либо детерминированный snapshot-ключ. Для snapshot-варианта
   используется `srcsnap1_` + base64url(`{"t":"<task_id>","u":"<RFC3339Nano UTC>"}`);

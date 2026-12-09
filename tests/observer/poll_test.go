@@ -3,10 +3,15 @@
 package observer_test
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
+	observerMigrate "github.com/taskmesh/taskmesh/internal/observer/migrate"
 	"github.com/taskmesh/taskmesh/internal/observer/reconcile"
 	"github.com/taskmesh/taskmesh/internal/observer/testkit"
 )
@@ -174,6 +179,12 @@ func TestPollReviewPolicyNoneProducesNoReviewReady(t *testing.T) {
 		Type:   "task.completed",
 		Data:   map[string]any{"status": "done"},
 	})
+	// done is created only under an explicit subscription (EVT-008); the test
+	// is about review_ready, not about the done gate.
+	f.h.SeedConsumer(testkit.ConsumerSeed{ID: "cns_policy", ProjectAllowlist: []string{fixtureProject}})
+	f.h.SeedSubscription(testkit.SubscriptionSeed{
+		ConsumerID: "cns_policy", ProjectID: fixtureProject, EventTypes: []string{"done"},
+	})
 
 	engine := reconcile.New(f.h.Pool, reconcile.Options{Schema: "public", BatchSize: 10})
 	if _, err := engine.Poll(ctx); err != nil {
@@ -339,6 +350,33 @@ func TestPollSupersedesOldReviewReady(t *testing.T) {
 	if journal != 1 {
 		t.Fatalf("supersede journal rows = %d, want 1", journal)
 	}
+
+	// STORE-023 / notes §9: delivery_cursor equals the mutation_seq of the
+	// last real mutation of the delivery, and the supersede row is that last
+	// mutation.
+	var lastMutation string
+	var lastSequence int64
+	if err := f.h.Pool.QueryRow(ctx,
+		`SELECT mutation, mutation_seq FROM observer.observer_delivery_mutations
+		 WHERE delivery_id = $1 ORDER BY mutation_seq DESC LIMIT 1`,
+		deliveryID).Scan(&lastMutation, &lastSequence); err != nil {
+		t.Fatalf("load the last delivery mutation: %v", err)
+	}
+	if lastMutation != "supersede" || lastSequence != cursor {
+		t.Fatalf("last mutation = %q/%d, want supersede/%d", lastMutation, lastSequence, cursor)
+	}
+	var mismatched int
+	if err := f.h.Pool.QueryRow(ctx,
+		`SELECT count(*) FROM observer.observer_deliveries AS d
+		 JOIN (SELECT delivery_id, max(mutation_seq) AS sequence
+		       FROM observer.observer_delivery_mutations GROUP BY delivery_id) AS m
+		   ON m.delivery_id = d.delivery_id
+		 WHERE d.delivery_cursor <> m.sequence`).Scan(&mismatched); err != nil {
+		t.Fatalf("check the delivery cursor invariant: %v", err)
+	}
+	if mismatched != 0 {
+		t.Fatalf("deliveries with delivery_cursor != max(mutation_seq) = %d, want 0", mismatched)
+	}
 }
 
 func TestPollDoneRequiresExplicitSubscription(t *testing.T) {
@@ -360,11 +398,13 @@ func TestPollDoneRequiresExplicitSubscription(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Poll(): %v", err)
 		}
-		if result.Events != 1 || result.Deliveries != 0 {
-			t.Fatalf("events/deliveries = %d/%d, want 1/0", result.Events, result.Deliveries)
+		// EVT-002/EVT-008: without an explicit subscription the done event is
+		// not created at all, not merely left without a delivery.
+		if result.Events != 0 || result.Deliveries != 0 {
+			t.Fatalf("events/deliveries = %d/%d, want 0/0", result.Events, result.Deliveries)
 		}
-		if got := loadEvent(t, f.h, taskID).EventType; got != "done" {
-			t.Fatalf("event_type = %q, want done", got)
+		if got := eventCount(t, f.h); got != 0 {
+			t.Fatalf("stored events = %d, want 0", got)
 		}
 	})
 
@@ -431,5 +471,233 @@ func TestPollUnknownProjectIsUnrouted(t *testing.T) {
 	}
 	if got := f.h.CountRows("observer.observer_deliveries"); got != 0 {
 		t.Fatalf("delivery rows = %d, want 0", got)
+	}
+}
+
+func TestPollProvenanceIsPerTask(t *testing.T) {
+	f := newObserverFixture(t)
+	ctx := context.Background()
+
+	const matchedTask = "b0000000-0000-4000-8000-000000000001"
+	const gatedTask = "b0000000-0000-4000-8000-000000000002"
+
+	// The matched task has a status-producing record for failed; the gated
+	// task is live failed too, but its own record is the retryable failed
+	// record with resulting_status = ready (EVT-011).
+	f.h.SeedTask(testkit.TaskSeed{ID: matchedTask, ProjectID: fixtureProject, Status: "failed"})
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: matchedTask, Type: "task.failed",
+		Data: map[string]any{"status": "failed"},
+	})
+	var matchedCursor int64
+	if err := f.h.Pool.QueryRow(ctx,
+		`SELECT source_cursor FROM observer_event_metadata WHERE task_id = $1`,
+		matchedTask).Scan(&matchedCursor); err != nil {
+		t.Fatalf("read the audit cursor of the matched task: %v", err)
+	}
+
+	// Point the durable cursor at the start of the audit stream: without it
+	// the first Poll runs snapshot recovery, which materializes the live state
+	// of both tasks and hides the audit gate.
+	f.h.Exec(`INSERT INTO observer.observer_state (id, read_cursor) VALUES (1, 0)
+		ON CONFLICT (id) DO UPDATE SET read_cursor = 0`)
+
+	f.h.SeedTask(testkit.TaskSeed{ID: gatedTask, ProjectID: fixtureProject, Status: "failed"})
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: gatedTask, Type: "task.failed",
+		Data: map[string]any{"status": "ready"},
+	})
+
+	engine := reconcile.New(f.h.Pool, reconcile.Options{Schema: "public", BatchSize: 10})
+	if _, err := engine.Poll(ctx); err != nil {
+		t.Fatalf("Poll(): %v", err)
+	}
+
+	if got := f.h.CountRows("observer.observer_events"); got != 1 {
+		t.Fatalf("stored events = %d, want 1 (only the matched task)", got)
+	}
+	event := loadEvent(t, f.h, matchedTask)
+	if want := fmt.Sprintf("tm_evt_%d", matchedCursor); event.SourceCursor != want {
+		t.Fatalf("source_cursor = %q, want the cursor of the task itself %q", event.SourceCursor, want)
+	}
+	var gated int
+	if err := f.h.Pool.QueryRow(ctx,
+		`SELECT count(*) FROM observer.observer_events WHERE task_id = $1`, gatedTask).Scan(&gated); err != nil {
+		t.Fatalf("count events of the gated task: %v", err)
+	}
+	if gated != 0 {
+		t.Fatalf("events of the gated task = %d, want 0 (EVT-011 gate, no foreign provenance)", gated)
+	}
+}
+
+func TestPollSkipsInvalidHeadCommitWithoutLosingTheBatch(t *testing.T) {
+	f := newObserverFixture(t)
+	ctx := context.Background()
+
+	const validTask = "b0000000-0000-4000-8000-000000000011"
+	const validRun = "b0000000-0000-4000-8000-000000000012"
+	const invalidTask = "b0000000-0000-4000-8000-000000000013"
+	const invalidRun = "b0000000-0000-4000-8000-000000000014"
+
+	f.h.SeedTask(testkit.TaskSeed{ID: validTask, ProjectID: fixtureProject, Status: "review", ReviewPolicy: "required"})
+	f.seedRunWithGit(t, validRun, validTask, 1, 7, fixtureHeadA)
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: validTask, RunID: validRun, Type: "task.reviewed",
+		Data: map[string]any{"status": "review"},
+	})
+
+	// A shortened head_commit cannot form an event_key: the run is skipped
+	// with a warning and the rest of the batch is committed.
+	f.h.SeedTask(testkit.TaskSeed{ID: invalidTask, ProjectID: fixtureProject, Status: "review", ReviewPolicy: "required"})
+	f.seedRunWithGit(t, invalidRun, invalidTask, 1, 7, "abc1234")
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: invalidTask, RunID: invalidRun, Type: "task.reviewed",
+		Data: map[string]any{"status": "review"},
+	})
+
+	var logs bytes.Buffer
+	engine := reconcile.New(f.h.Pool, reconcile.Options{
+		Schema: "public", BatchSize: 10,
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	})
+	result, err := engine.Poll(ctx)
+	if err != nil {
+		t.Fatalf("Poll() aborted the batch: %v", err)
+	}
+	if result.Events != 1 {
+		t.Fatalf("events = %d, want 1 (the valid task)", result.Events)
+	}
+	if got := eventCount(t, f.h); got != 1 {
+		t.Fatalf("stored events = %d, want 1", got)
+	}
+	if got := loadEvent(t, f.h, validTask).EventType; got != "review_ready" {
+		t.Fatalf("valid event_type = %q, want review_ready", got)
+	}
+	if !strings.Contains(logs.String(), invalidTask) {
+		t.Fatalf("warning log does not name the skipped task %s: %s", invalidTask, logs.String())
+	}
+}
+
+func TestPollPersistsRunTaskRevisionAboveInt32(t *testing.T) {
+	f := newObserverFixture(t)
+	ctx := context.Background()
+
+	version, err := observerMigrate.CurrentVersion(ctx, f.h.Pool)
+	if err != nil {
+		t.Fatalf("current schema version: %v", err)
+	}
+	if version != 2 {
+		t.Fatalf("observer schema version = %d, want 2", version)
+	}
+	if err := observerMigrate.CheckVersion(ctx, f.h.Pool); err != nil {
+		t.Fatalf("CheckVersion(): %v", err)
+	}
+
+	const taskID = "b0000000-0000-4000-8000-000000000021"
+	const runID = "b0000000-0000-4000-8000-000000000022"
+	const revision int64 = 1 << 33
+
+	f.h.SeedTask(testkit.TaskSeed{ID: taskID, ProjectID: fixtureProject, Status: "failed"})
+	f.seedRunWithGit(t, runID, taskID, 1, revision, fixtureHeadA)
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: taskID, RunID: runID, Type: "task.failed",
+		Data: map[string]any{"status": "failed"},
+	})
+
+	engine := reconcile.New(f.h.Pool, reconcile.Options{Schema: "public", BatchSize: 10})
+	if _, err := engine.Poll(ctx); err != nil {
+		t.Fatalf("Poll(): %v", err)
+	}
+
+	event := loadEvent(t, f.h, taskID)
+	if event.RunTaskRevision == nil || *event.RunTaskRevision != revision {
+		t.Fatalf("stored run_task_revision = %v, want %d", event.RunTaskRevision, revision)
+	}
+	wantKey := fmt.Sprintf("%s|%s|failed|%s|%d", taskID, runID, fixtureHeadA, revision)
+	if event.EventKey != wantKey {
+		t.Fatalf("event_key = %q, want %q", event.EventKey, wantKey)
+	}
+}
+
+// TestPollSupersedesBeforeIssuingNewDeliveries: a changed fingerprint produces
+// the new actionable event only after the old one is superseded in the same
+// transaction (STORE-018), so the old and the new review_ready are never
+// actionable at the same time.
+func TestPollSupersedesBeforeIssuingNewDeliveries(t *testing.T) {
+	f := newObserverFixture(t)
+	ctx := context.Background()
+
+	const taskID = "b0000000-0000-4000-8000-000000000031"
+	const run1 = "b0000000-0000-4000-8000-000000000032"
+	const run2 = "b0000000-0000-4000-8000-000000000033"
+	const consumerID = "cns_fingerprint"
+
+	f.h.SeedTask(testkit.TaskSeed{ID: taskID, ProjectID: fixtureProject, Status: "review", ReviewPolicy: "required"})
+	f.seedRunWithGit(t, run1, taskID, 1, 7, fixtureHeadA)
+	f.h.SeedConsumer(testkit.ConsumerSeed{ID: consumerID, ProjectAllowlist: []string{fixtureProject}})
+	f.h.SeedSubscription(testkit.SubscriptionSeed{
+		ConsumerID: consumerID, ProjectID: fixtureProject, EventTypes: []string{"review_ready"},
+	})
+	f.h.Exec(`INSERT INTO observer.observer_state (id, read_cursor) VALUES (1, 0)
+		ON CONFLICT (id) DO UPDATE SET read_cursor = 0`)
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: taskID, RunID: run1, Type: "task.reviewed",
+		Data: map[string]any{"status": "review"},
+	})
+
+	engine := reconcile.New(f.h.Pool, reconcile.Options{Schema: "public", BatchSize: 10})
+	if _, err := engine.Poll(ctx); err != nil {
+		t.Fatalf("Poll(): %v", err)
+	}
+
+	// The task stays in review, but a newer canonical run changes the
+	// fingerprint; both records are processed by one poll.
+	f.seedRunWithGit(t, run2, taskID, 2, 9, fixtureHeadB)
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: taskID, RunID: run2, Type: "task.reviewed",
+		Data: map[string]any{"status": "review"},
+	})
+	if _, err := engine.Poll(ctx); err != nil {
+		t.Fatalf("Poll() after the new run: %v", err)
+	}
+
+	var oldSuperseded, newSuperseded *time.Time
+	if err := f.h.Pool.QueryRow(ctx,
+		`SELECT superseded_at FROM observer.observer_events WHERE task_id = $1 AND run_id = $2`,
+		taskID, run1).Scan(&oldSuperseded); err != nil {
+		t.Fatalf("load the old event: %v", err)
+	}
+	if err := f.h.Pool.QueryRow(ctx,
+		`SELECT superseded_at FROM observer.observer_events WHERE task_id = $1 AND run_id = $2`,
+		taskID, run2).Scan(&newSuperseded); err != nil {
+		t.Fatalf("load the new event: %v", err)
+	}
+	if oldSuperseded == nil {
+		t.Fatal("the old review_ready was not superseded")
+	}
+	if newSuperseded != nil {
+		t.Fatal("the new review_ready was superseded")
+	}
+
+	// Exactly one pending actionable delivery: the one of the new event.
+	var actionable int
+	if err := f.h.Pool.QueryRow(ctx,
+		`SELECT count(*) FROM observer.observer_deliveries
+		 WHERE consumer_id = $1 AND status = 'pending' AND superseded_at IS NULL`,
+		consumerID).Scan(&actionable); err != nil {
+		t.Fatalf("count actionable deliveries: %v", err)
+	}
+	if actionable != 1 {
+		t.Fatalf("actionable deliveries = %d, want 1 (only the new event)", actionable)
+	}
+	var oldDeliverySuperseded *time.Time
+	if err := f.h.Pool.QueryRow(ctx,
+		`SELECT d.superseded_at FROM observer.observer_deliveries AS d
+		 JOIN observer.observer_events AS e ON e.event_id = d.event_id
+		 WHERE e.task_id = $1 AND e.run_id = $2`, taskID, run1).Scan(&oldDeliverySuperseded); err != nil {
+		t.Fatalf("load the old delivery: %v", err)
+	}
+	if oldDeliverySuperseded == nil {
+		t.Fatal("the delivery of the old event was not superseded")
 	}
 }

@@ -8,6 +8,7 @@ package events
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -40,7 +41,12 @@ const (
 // Namespace is the fixed UUIDv5 namespace of observer event ids (§4).
 var Namespace = uuid.MustParse("0b6f6c0e-6f2a-5f63-9b0a-6d1f2c3e4a5b")
 
-var headCommitPattern = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+// ErrInvalidState marks a task state that cannot be normalized into a
+// canonical event (for example a head_commit that is not a full 40-hex SHA).
+// A caller may skip such a state and keep processing the rest of the batch.
+var ErrInvalidState = errors.New("events: task state has no canonical event")
+
+var headCommitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // TypeForStatus maps a TaskMesh task status to the observer event type
 // (EVT-002). The second result is false for statuses that never produce an
@@ -276,11 +282,11 @@ func Normalize(in Input) (*Event, bool, error) {
 
 	key, err := fp.Key()
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("%w: %v", ErrInvalidState, err)
 	}
 	eventID, err := fp.ID()
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("%w: %v", ErrInvalidState, err)
 	}
 
 	event := &Event{

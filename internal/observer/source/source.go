@@ -296,17 +296,18 @@ func (r *Reader) TasksPage(ctx context.Context, q Querier, statuses []string,
 	return tasks, nil
 }
 
-// TasksForSnapshot reads every task matching a snapshot filter. A nil
-// project_id means "any project"; an empty status list means "any status".
+// TasksForSnapshot reads every task of the given projects matching a snapshot
+// filter. An empty project list matches nothing: the caller passes the
+// allowlist of the consumer. An empty status list means "any status".
 func (r *Reader) TasksForSnapshot(ctx context.Context, q Querier,
-	projectID *uuid.UUID, statuses []string) ([]Task, error) {
+	projects []string, statuses []string) ([]Task, error) {
 	rows, err := q.Query(ctx,
 		"SELECT id, project_id, title, status, revision, updated_at, current_run_id, base_commit, review_policy "+
 			"FROM "+r.View("observer_task_metadata")+
-			" WHERE ($1::uuid IS NULL OR project_id = $1)"+
+			" WHERE project_id = ANY($1::uuid[])"+
 			"   AND (cardinality($2::text[]) = 0 OR status = ANY($2))"+
 			" ORDER BY updated_at, id",
-		nullableUUIDArg(projectID), statuses)
+		projects, statuses)
 	if err != nil {
 		return nil, fmt.Errorf("source: read snapshot tasks: %w", err)
 	}
@@ -329,6 +330,11 @@ func (r *Reader) TasksForSnapshot(ctx context.Context, q Querier,
 // ReadCursor loads observer_state.read_cursor. The boolean result reports
 // whether a cursor is stored; a nil cursor (loss of the cursor, EVT-013)
 // means snapshot reconciliation is required.
+//
+// The value is stored as a plain bigint (observer migration 00001). The
+// "src1_..." opaque form of OBSERVER_IMPLEMENTATION_NOTES §5 applies only if
+// the cursor is ever exposed outside the observer; internally it stays a
+// bigint and is never encoded.
 func (r *Reader) ReadCursor(ctx context.Context, q Querier, lock bool) (int64, bool, error) {
 	statement := "SELECT read_cursor FROM observer.observer_state WHERE id = 1"
 	if lock {
@@ -424,11 +430,4 @@ func scanAuditRecord(row pgx.Row) (*AuditRecord, error) {
 
 func uuidValue(value pgtype.UUID) uuid.UUID {
 	return uuid.UUID(value.Bytes)
-}
-
-func nullableUUIDArg(value *uuid.UUID) any {
-	if value == nil {
-		return nil
-	}
-	return *value
 }

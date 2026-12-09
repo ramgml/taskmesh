@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -39,6 +40,9 @@ type Options struct {
 	BatchSize int
 	// Now is the clock. Nil means time.Now.
 	Now func() time.Time
+	// Logger receives warnings about states that are skipped instead of
+	// aborting a batch. Nil means slog.Default().
+	Logger *slog.Logger
 }
 
 // Result summarizes processed work.
@@ -60,6 +64,7 @@ type Engine struct {
 	writer *obspostgres.Writer
 	batch  int
 	now    func() time.Time
+	logger *slog.Logger
 }
 
 // New creates a polling engine over one observer pool (OBS-012e).
@@ -72,12 +77,17 @@ func New(pool *pgxpool.Pool, opts Options) *Engine {
 	if now == nil {
 		now = time.Now
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &Engine{
 		pool:   pool,
 		reader: source.NewReader(opts.Schema),
 		writer: obspostgres.NewWriter(pool),
 		batch:  batch,
 		now:    now,
+		logger: logger,
 	}
 }
 
@@ -149,48 +159,53 @@ func (e *Engine) PollBatch(ctx context.Context) (Result, bool, error) {
 	}
 
 	taskIDs := distinctTasks(records)
-	touched := make([]uuid.UUID, 0, len(taskIDs))
 	registry := newTaskRegistry()
 
 	for _, taskID := range taskIDs {
+		// STORE-018: supersede the stale events of this task before any new
+		// delivery is created, in the same transaction. A consumer never sees
+		// the old and the new actionable event at the same time.
+		superseded, err := e.supersedeTask(ctx, tx, registry, taskID)
+		if err != nil {
+			return result, false, err
+		}
+		result.Superseded += superseded
+
 		task, err := registry.task(ctx, e.reader, tx, taskID)
 		if err != nil {
 			if errors.Is(err, source.ErrNotFound) {
-				touched = append(touched, taskID)
 				continue
 			}
 			return result, false, err
 		}
 		if _, ok := events.TypeForStatus(task.Status); !ok {
-			touched = append(touched, taskID)
 			continue
 		}
-		if !statusMatchesBatch(records, task.Status) {
+		if !statusMatchesBatch(records, task.ID, task.Status) {
 			// Live status changed after the audit record; wait for a
-			// consistent record (EVT-011).
-			touched = append(touched, taskID)
+			// consistent record (EVT-011). The gate is per task: a matching
+			// record of another task in the batch proves nothing.
 			continue
 		}
 
 		cursorText := events.SnapshotSourceCursor(task.ID, task.UpdatedAt)
-		if record := matchingRecord(records, task.Status); record != nil {
+		if record := matchingRecord(records, task.ID, task.Status); record != nil {
 			cursorText = events.AuditSourceCursor(record.SourceCursor)
 		}
 		created, err := e.materialize(ctx, tx, task, cursorText)
 		if err != nil {
+			if errors.Is(err, events.ErrInvalidState) {
+				e.logger.Warn("observer: skip a task state with no canonical event",
+					slog.String("task_id", task.ID.String()),
+					slog.Any("error", err))
+				continue
+			}
 			return result, false, err
 		}
 		result.Tasks++
 		result.Events += created.Events
 		result.Deliveries += created.Deliveries
-		touched = append(touched, taskID)
 	}
-
-	superseded, err := e.supersedeTasks(ctx, tx, touched, registry)
-	if err != nil {
-		return result, false, err
-	}
-	result.Superseded += superseded
 
 	lastCursor := records[len(records)-1].SourceCursor
 	if err := e.reader.SaveReadCursor(ctx, tx, lastCursor); err != nil {
@@ -282,11 +297,28 @@ func (e *Engine) reconcileTasks(ctx context.Context) (Result, error) {
 			return total, nil
 		}
 
+		registry := newTaskRegistry()
 		for i := range tasks {
 			task := &tasks[i]
+			// The same rule as in a poll batch: the live check and the
+			// supersede of stale events run before the new event and its
+			// deliveries, in this page's transaction (STORE-018).
+			superseded, err := e.supersedeTask(ctx, tx, registry, task.ID)
+			if err != nil {
+				_ = tx.Rollback(ctx)
+				return total, err
+			}
+			total.Superseded += superseded
+
 			cursorText := events.SnapshotSourceCursor(task.ID, task.UpdatedAt)
 			created, err := e.materialize(ctx, tx, task, cursorText)
 			if err != nil {
+				if errors.Is(err, events.ErrInvalidState) {
+					e.logger.Warn("observer: skip a task state with no canonical event",
+						slog.String("task_id", task.ID.String()),
+						slog.Any("error", err))
+					continue
+				}
 				_ = tx.Rollback(ctx)
 				return total, err
 			}
@@ -412,6 +444,24 @@ func (e *Engine) buildEvent(ctx context.Context, tx pgx.Tx,
 		Now:          e.now(),
 	}
 
+	// review_policy takes no part here: EVT-006 binds review_ready to the live
+	// task.status = review and to a canonical reviewed run only. The policy is
+	// a TaskMesh review setting, not an observer gate, so snapshots do not
+	// filter by status either.
+	if task.Status == events.StatusDone {
+		// EVT-002/EVT-008: done is disabled by default and is created only
+		// when an enabled subscription of the project explicitly lists it.
+		// The subscription set is read on every poll (R6), so a change applies
+		// to the next processed state, never retroactively.
+		subscribed, err := e.doneSubscribed(ctx, tx, task.ProjectID)
+		if err != nil {
+			return nil, false, err
+		}
+		if !subscribed {
+			return nil, false, nil
+		}
+	}
+
 	switch task.Status {
 	case events.StatusReview:
 		runs, err := e.reader.SucceededRuns(ctx, tx, task.ID)
@@ -458,22 +508,39 @@ func (e *Engine) buildEvent(ctx context.Context, tx pgx.Tx,
 	return normalized, ok, nil
 }
 
-// supersedeTasks runs the STORE-018 live check for every unsuperseded event
-// of the touched tasks.
-func (e *Engine) supersedeTasks(ctx context.Context, tx pgx.Tx,
-	taskIDs []uuid.UUID, registry *taskRegistry) (int, error) {
-	if len(taskIDs) == 0 {
-		return 0, nil
+// doneSubscribed reports whether an enabled subscription of the project
+// explicitly includes done (EVT-002, EVT-008). A disabled consumer does not
+// count: its subscriptions cannot enable the event.
+func (e *Engine) doneSubscribed(ctx context.Context, tx pgx.Tx, projectID uuid.UUID) (bool, error) {
+	var subscribed bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS (
+		    SELECT 1
+		    FROM observer.observer_subscriptions AS s
+		    JOIN observer.observer_consumers AS c ON c.consumer_id = s.consumer_id
+		    WHERE s.project_id = $1
+		      AND s.enabled
+		      AND c.enabled
+		      AND c.revoked_at IS NULL
+		      AND 'done' = ANY(s.event_types))`, projectID).Scan(&subscribed); err != nil {
+		return false, fmt.Errorf("reconcile: read done subscriptions of project %s: %w", projectID, err)
 	}
+	return subscribed, nil
+}
 
+// supersedeTask runs the STORE-018 live check for every unsuperseded event of
+// one task. It is called before the new event of the task is materialized, so
+// no delivery of a stale event is issued next to the new one.
+func (e *Engine) supersedeTask(ctx context.Context, tx pgx.Tx,
+	registry *taskRegistry, taskID uuid.UUID) (int, error) {
 	rows, err := tx.Query(ctx,
 		`SELECT ev.event_cursor, ev.event_id, ev.task_id, ev.event_type, ev.status,
 		        ev.run_id, ev.run_task_revision, ev.head_commit, ev.base_commit, ev.result_ref
 		 FROM observer.observer_events AS ev
-		 WHERE ev.task_id = ANY($1) AND ev.superseded_at IS NULL
-		 ORDER BY ev.event_cursor`, taskIDs)
+		 WHERE ev.task_id = $1 AND ev.superseded_at IS NULL
+		 ORDER BY ev.event_cursor`, taskID)
 	if err != nil {
-		return 0, fmt.Errorf("reconcile: read events of touched tasks: %w", err)
+		return 0, fmt.Errorf("reconcile: read events of task %s: %w", taskID, err)
 	}
 	var stored []storedEvent
 	for rows.Next() {
@@ -486,7 +553,7 @@ func (e *Engine) supersedeTasks(ctx context.Context, tx pgx.Tx,
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return 0, fmt.Errorf("reconcile: read events of touched tasks: %w", err)
+		return 0, fmt.Errorf("reconcile: read events of task %s: %w", taskID, err)
 	}
 	rows.Close()
 
@@ -685,19 +752,40 @@ func distinctTasks(records []source.AuditRecord) []uuid.UUID {
 	return ordered
 }
 
-func statusMatchesBatch(records []source.AuditRecord, status string) bool {
-	return matchingRecord(records, status) != nil
+func statusMatchesBatch(records []source.AuditRecord, taskID uuid.UUID, status string) bool {
+	return matchingRecord(records, taskID, status) != nil
 }
 
-func matchingRecord(records []source.AuditRecord, status string) *source.AuditRecord {
+// matchingRecord returns the latest (source_cursor DESC) provenance record of
+// one task (EVT-001b): a status-producing record whose resulting_status equals
+// status. Records of other tasks in the same batch never provide provenance.
+func matchingRecord(records []source.AuditRecord, taskID uuid.UUID, status string) *source.AuditRecord {
 	var matched *source.AuditRecord
 	for i := range records {
 		record := &records[i]
-		if record.ResultingStatus != nil && *record.ResultingStatus == status {
+		if record.TaskID == nil || *record.TaskID != taskID {
+			continue
+		}
+		if record.ResultingStatus == nil || *record.ResultingStatus != status {
+			continue
+		}
+		if !isProvenanceType(record.Type) {
+			continue
+		}
+		if matched == nil || record.SourceCursor > matched.SourceCursor {
 			matched = record
 		}
 	}
 	return matched
+}
+
+func isProvenanceType(eventType string) bool {
+	for _, allowed := range source.ProvenanceEventTypes {
+		if eventType == allowed {
+			return true
+		}
+	}
+	return false
 }
 
 func sameUUID(a, b *uuid.UUID) bool {

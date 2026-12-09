@@ -111,7 +111,9 @@ func TestObserverMigrationDownAndUp(t *testing.T) {
 	}
 	defer func() { _ = provider.Close() }()
 
-	if _, err := provider.Down(ctx); err != nil {
+	// Roll the whole migration set back: Down alone reverts only the latest
+	// migration, and the observer schema now has more than one.
+	if _, err := provider.DownTo(ctx, 0); err != nil {
 		t.Fatalf("down migration: %v", err)
 	}
 

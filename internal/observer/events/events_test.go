@@ -1,6 +1,7 @@
 package events
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -131,14 +132,11 @@ func TestEventKeyMetadataDoesNotChangeIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Key(): %v", err)
 	}
-	// updated_at, source_cursor, attempt and created_at are not part of the
-	// fingerprint; repeating the fingerprint must produce the same key.
-	repeated, err := base.Key()
-	if err != nil {
-		t.Fatalf("Key(): %v", err)
-	}
-	if key != repeated {
-		t.Fatalf("key changed: %q != %q", key, repeated)
+	// The test vector of state A (notes §6.1): updated_at, source_cursor,
+	// attempt and created_at never enter the fingerprint.
+	const wantKey = "11111111-1111-4111-8111-111111111111|22222222-2222-4222-8222-222222222222|review|abcdef0123456789abcdef0123456789abcdef01|7"
+	if key != wantKey {
+		t.Fatalf("Key() = %q, want the state A vector %q", key, wantKey)
 	}
 }
 
@@ -236,6 +234,26 @@ func TestNormalizeReviewRequiresReviewedRun(t *testing.T) {
 	}
 	if ok || event != nil {
 		t.Fatalf("Normalize() review without a run = %+v, %v; want no event", event, ok)
+	}
+}
+
+func TestNormalizeInvalidHeadCommitIsSkippable(t *testing.T) {
+	task := source.Task{ID: mustUUID(t, "11111111-1111-4111-8111-111111111111"), Status: "review",
+		Title: "Task", ProjectID: mustUUID(t, "99999999-9999-4999-8999-999999999999"),
+		UpdatedAt: time.Now().UTC()}
+	runID := mustUUID(t, "22222222-2222-4222-8222-222222222222")
+	run := source.Run{ID: runID, TaskID: task.ID, Status: "succeeded", Attempt: 1, RunTaskRevision: 7}
+	git := source.GitResult{RunID: runID, HeadCommit: "abc1234"}
+
+	_, _, err := Normalize(Input{
+		Task:    task,
+		Project: source.Project{ID: task.ProjectID, Name: "alpha"},
+		Run:     &run,
+		Git:     &git,
+		Now:     time.Now(),
+	})
+	if !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("Normalize() with a shortened head_commit = %v, want ErrInvalidState", err)
 	}
 }
 

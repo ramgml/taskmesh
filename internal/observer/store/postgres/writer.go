@@ -37,11 +37,6 @@ func NewWriter(pool *pgxpool.Pool) *Writer {
 // reports whether the row was actually inserted; an existing event_key is not
 // an error (EVT-004).
 func (w *Writer) InsertEvent(ctx context.Context, tx pgx.Tx, event *events.Event) (bool, error) {
-	runRevision, err := int32OrNil(event.RunTaskRevision)
-	if err != nil {
-		return false, err
-	}
-
 	tag, err := tx.Exec(ctx,
 		`INSERT INTO observer.observer_events
 			(event_id, event_key, event_type, project_id, project_name, task_id, task_title,
@@ -50,7 +45,7 @@ func (w *Writer) InsertEvent(ctx context.Context, tx pgx.Tx, event *events.Event
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18)
 		 ON CONFLICT (event_key) DO NOTHING`,
 		event.EventID, event.EventKey, event.EventType, event.ProjectID, event.ProjectName,
-		event.TaskID, event.TaskTitle, event.Status, runRevision, event.RunID, event.Attempt,
+		event.TaskID, event.TaskTitle, event.Status, event.RunTaskRevision, event.RunID, event.Attempt,
 		event.SourceCursor, event.BaseCommit, event.HeadCommit, event.ResultRef, event.Payload,
 		event.TaskUpdatedAt, event.CreatedAt)
 	if err != nil {
@@ -202,15 +197,4 @@ func insertMutation(ctx context.Context, tx pgx.Tx, sequence int64, deliveryID, 
 		return fmt.Errorf("store: insert delivery mutation: %w", err)
 	}
 	return nil
-}
-
-func int32OrNil(value *int64) (*int32, error) {
-	if value == nil {
-		return nil, nil
-	}
-	if *value < 0 || *value > 1<<31-1 {
-		return nil, fmt.Errorf("store: run_task_revision %d does not fit in integer", *value)
-	}
-	result := int32(*value)
-	return &result, nil
 }
