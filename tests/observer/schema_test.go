@@ -4,14 +4,17 @@ package observer_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pressly/goose/v3"
 
 	observerMigrate "github.com/taskmesh/taskmesh/internal/observer/migrate"
 	"github.com/taskmesh/taskmesh/internal/observer/testkit"
+	observermigrations "github.com/taskmesh/taskmesh/observer/migrations"
 )
 
 // TestObserverSchemaMigratesAndReruns verifies a clean migration and an
@@ -69,6 +72,69 @@ func TestObserverSchemaMigratesAndReruns(t *testing.T) {
 	}
 	if after != before {
 		t.Fatalf("version changed on re-apply: %d -> %d", before, after)
+	}
+}
+
+// TestObserverMigrationDownAndUp verifies that Down removes only the objects
+// created by the migration. The observer schema and the goose version table
+// must survive: goose deletes its version row after Down returns, and a later
+// Up must find the schema and the table in place.
+func TestObserverMigrationDownAndUp(t *testing.T) {
+	h := testkit.New(t, testkit.Options{})
+	ctx := context.Background()
+
+	observerTables := []string{
+		"observer_consumers",
+		"observer_subscriptions",
+		"observer_events",
+		"observer_deliveries",
+		"observer_dispatch_claims",
+		"observer_audit",
+		"observer_idempotency",
+		"observer_claim_tokens",
+		"observer_state",
+		"observer_snapshots",
+		"observer_snapshot_items",
+		"observer_delivery_mutations",
+	}
+
+	db, err := sql.Open("pgx", h.MigrateDSN)
+	if err != nil {
+		t.Fatalf("open the migrator database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, observermigrations.FS,
+		goose.WithTableName(observerMigrate.VersionTable))
+	if err != nil {
+		t.Fatalf("create the migration provider: %v", err)
+	}
+	defer func() { _ = provider.Close() }()
+
+	if _, err := provider.Down(ctx); err != nil {
+		t.Fatalf("down migration: %v", err)
+	}
+
+	for _, table := range observerTables {
+		if observerTableExists(t, h, table) {
+			t.Errorf("table %s.%s still exists after Down", testkit.ObserverSchema, table)
+		}
+	}
+	if !observerTableExists(t, h, "goose_observer_version") {
+		t.Fatal("Down removed observer.goose_observer_version")
+	}
+
+	if err := observerMigrate.Apply(ctx, h.MigrateDSN); err != nil {
+		t.Fatalf("apply after Down: %v", err)
+	}
+
+	for _, table := range observerTables {
+		if !observerTableExists(t, h, table) {
+			t.Errorf("table %s.%s is missing after Down -> Up", testkit.ObserverSchema, table)
+		}
+	}
+	if err := observerMigrate.CheckVersion(ctx, h.Pool); err != nil {
+		t.Fatalf("CheckVersion after Down -> Up: %v", err)
 	}
 }
 
@@ -207,6 +273,30 @@ func TestObserverRuntimeRolePrivileges(t *testing.T) {
 	}
 }
 
+// TestObserverRuntimeRoleRestrictions verifies the narrowed grant matrix
+// (OBS-012b/OBS-013): audit and idempotency are append-only, events and
+// deliveries are never deleted by the runtime, and observer_state stays a
+// singleton (STORE-006, STORE-015, STORE-019).
+func TestObserverRuntimeRoleRestrictions(t *testing.T) {
+	h := testkit.New(t, testkit.Options{})
+
+	asRuntime := func(statement string) error {
+		return h.ExecAsRole(testkit.RuntimeRole, statement)
+	}
+
+	requireSQLState(t, asRuntime(`UPDATE observer.observer_audit SET operation = operation`), "42501")
+	requireSQLState(t, asRuntime(`UPDATE observer.observer_idempotency SET response = response`), "42501")
+	requireSQLState(t, asRuntime(`DELETE FROM observer.observer_events`), "42501")
+	requireSQLState(t, asRuntime(`DELETE FROM observer.observer_deliveries`), "42501")
+	requireSQLState(t, asRuntime(`INSERT INTO observer.observer_state (id) VALUES (2)`), "23514")
+
+	// CheckVersion runs as the runtime role, so it must keep reading the goose
+	// version table after the SELECT grant was narrowed to an explicit list.
+	if err := asRuntime(`SELECT max(version_id) FROM observer.goose_observer_version WHERE is_applied`); err != nil {
+		t.Fatalf("runtime SELECT on observer.goose_observer_version failed: %v", err)
+	}
+}
+
 // TestObserverSchemaOwnership verifies that the migrator, not the runtime,
 // owns the observer schema.
 func TestObserverSchemaOwnership(t *testing.T) {
@@ -257,6 +347,19 @@ func TestCheckVersion(t *testing.T) {
 	if !errors.Is(err, observerMigrate.ErrSchemaVersionMismatch) {
 		t.Fatalf("CheckVersion on a mismatched database = %v, want ErrSchemaVersionMismatch", err)
 	}
+}
+
+func observerTableExists(t *testing.T, h *testkit.Harness, table string) bool {
+	t.Helper()
+
+	var exists bool
+	if err := h.Pool.QueryRow(context.Background(), `SELECT EXISTS (
+		SELECT 1 FROM information_schema.tables
+		WHERE table_schema = $1 AND table_name = $2
+	)`, testkit.ObserverSchema, table).Scan(&exists); err != nil {
+		t.Fatalf("check table %s: %v", table, err)
+	}
+	return exists
 }
 
 func tableIndexes(t *testing.T, h *testkit.Harness, table string) map[string]string {

@@ -86,8 +86,13 @@ CREATE TABLE observer.observer_events (
 );
 
 -- STORE-004: deliveries. delivery_cursor is the mutation_seq of the last real
--- mutation, so the column is filled by the writer, never by a sequence of its
--- own.
+-- mutation. The column has no DEFAULT and no sequence of its own: the writer
+-- must take nextval of the sequence owned by
+-- observer_delivery_mutations.mutation_seq
+-- (observer.observer_delivery_mutations_mutation_seq_seq) and use that value for
+-- the delivery row and the journal row in the same transaction (STORE-023). A
+-- delivery row whose cursor differs from its last mutation_seq is a writer bug,
+-- not a database default.
 CREATE TABLE observer.observer_deliveries (
     delivery_id text PRIMARY KEY,
     delivery_cursor bigint NOT NULL UNIQUE,
@@ -233,10 +238,11 @@ BEGIN
     END IF;
 
     GRANT USAGE ON SCHEMA observer TO taskmesh_observer;
-    GRANT SELECT ON ALL TABLES IN SCHEMA observer TO taskmesh_observer;
 
-    -- State the runtime writes.
-    GRANT INSERT, UPDATE ON
+    -- Explicit read list (OBS-012b/OBS-013): the 12 observer tables plus the
+    -- goose version table, which the runtime needs for CheckVersion on
+    -- startup.
+    GRANT SELECT ON
         observer.observer_consumers,
         observer.observer_subscriptions,
         observer.observer_events,
@@ -247,11 +253,33 @@ BEGIN
         observer.observer_claim_tokens,
         observer.observer_state,
         observer.observer_snapshots,
+        observer.observer_snapshot_items,
+        observer.observer_delivery_mutations,
+        observer.goose_observer_version
+        TO taskmesh_observer;
+
+    -- State the runtime rewrites in place.
+    GRANT INSERT, UPDATE ON
+        observer.observer_consumers,
+        observer.observer_subscriptions,
+        observer.observer_events,
+        observer.observer_deliveries,
+        observer.observer_dispatch_claims,
+        observer.observer_claim_tokens,
+        observer.observer_state,
+        observer.observer_snapshots,
         observer.observer_snapshot_items
         TO taskmesh_observer;
 
-    -- The journal is append-only: SELECT comes from ALL TABLES above, INSERT
-    -- is explicit, UPDATE and DELETE are not granted.
+    -- Audit and idempotency are append-only (STORE-006, STORE-015): INSERT
+    -- only, no UPDATE and no DELETE.
+    GRANT INSERT ON
+        observer.observer_audit,
+        observer.observer_idempotency
+        TO taskmesh_observer;
+
+    -- The journal is append-only too: SELECT is in the explicit list above,
+    -- INSERT is explicit, UPDATE and DELETE are not granted.
     GRANT INSERT ON observer.observer_delivery_mutations TO taskmesh_observer;
 
     -- Retention deletes only these rows; events and journal never go away.
@@ -271,6 +299,28 @@ $$;
 -- +goose Down
 -- +goose StatementBegin
 
-DROP SCHEMA IF EXISTS observer CASCADE;
+-- Drop only the objects created by this migration, in reverse order. The
+-- observer schema and the goose version table stay in place: goose deletes its
+-- version row after this statement, and a later Up must find both. Dropping
+-- the schema here would break goose down/up forever.
+DROP TABLE IF EXISTS observer.observer_delivery_mutations;
+DROP TABLE IF EXISTS observer.observer_snapshot_items;
+DROP TABLE IF EXISTS observer.observer_snapshots;
+DROP TABLE IF EXISTS observer.observer_state;
+DROP TABLE IF EXISTS observer.observer_claim_tokens;
+DROP TABLE IF EXISTS observer.observer_idempotency;
+DROP TABLE IF EXISTS observer.observer_audit;
+DROP TABLE IF EXISTS observer.observer_dispatch_claims;
+DROP TABLE IF EXISTS observer.observer_deliveries;
+DROP TABLE IF EXISTS observer.observer_events;
+DROP TABLE IF EXISTS observer.observer_subscriptions;
+DROP TABLE IF EXISTS observer.observer_consumers;
+
+-- The bigserial columns of the dropped tables own their sequences; these
+-- statements are a no-op for them and keep the contract explicit.
+DROP SEQUENCE IF EXISTS observer.observer_delivery_mutations_mutation_seq_seq;
+DROP SEQUENCE IF EXISTS observer.observer_snapshots_snapshot_version_seq;
+DROP SEQUENCE IF EXISTS observer.observer_events_event_cursor_seq;
+DROP SEQUENCE IF EXISTS observer.observer_audit_audit_id_seq;
 
 -- +goose StatementEnd

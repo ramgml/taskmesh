@@ -464,9 +464,9 @@ components:
             $ref: "#/components/schemas/Error"
     Conflict:
       description: |
-        `conflict` (409): one of `idempotency_conflict`, `stale_revision`,
-        `already_claimed`, `lease_expired`, `stale_claim_token` or
-        `task_not_reviewable`, depending on the endpoint and its state checks.
+        409 Conflict: `idempotency_conflict`, `stale_revision`, `already_claimed`,
+        `lease_expired`, `stale_claim_token`, `task_not_reviewable`. The exact
+        code depends on the endpoint and its state checks.
       content:
         application/json:
           schema:
