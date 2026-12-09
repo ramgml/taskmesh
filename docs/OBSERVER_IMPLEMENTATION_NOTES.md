@@ -93,7 +93,7 @@ event_id = UUIDv5(namespace, event_key)
 | Cursor | Префикс | Payload (base64url от compact JSON) | Назначение |
 |---|---|---|---|
 | `event_cursor` | `evt1_` | `{"seq":<int64>}` | монотонная последовательность событий |
-| `delivery_cursor` | `dlv1_` | `{"seq":<int64>}` | монотонная последовательность мутаций delivery |
+| `delivery_cursor` | `dlv1_` | `{"seq":<int64>}` | монотонная последовательность реальных мутаций delivery |
 | `snapshot_cursor` | `snp1_` | `{"v":<snapshot_version>,"c":"<consumer_id>","u":"<RFC3339Nano UTC>","t":"<task_id>","f":"<filter_key>"}` | позиция внутри версии snapshot |
 | `read_cursor` | `src1_` | `{"cursor":"<TaskMesh source cursor>"}` | durable позиция audit stream; не отдаётся consumer'у |
 
@@ -103,9 +103,9 @@ event_id = UUIDv5(namespace, event_key)
 - `snapshot_cursor` содержит `snapshot_version`, `consumer_id`, `updated_at`,
   `task_id` и filter binding. Cursor другого consumer'а, другой версии,
   истёкшей версии или другого `filter_key` — `invalid_request`.
-- `delivery_cursor` отражает мутации, а не только INSERT. `pending → delivered`,
-  ack, supersede и `expired` получают новый cursor. `delivery_id` и `event_key`
-  не меняются.
+- `delivery_cursor` отражает реальные мутации: создание, ack, supersede и
+  `expired`. Read receipt `pending → delivered` новый cursor не назначает.
+  `delivery_id` и `event_key` не меняются.
 - `delivery_cursor` — нижняя граница `mutation_seq`: валиден любой
   неотрицательный `seq`, даже если строк с ним уже нет; malformed cursor,
   чужой тип или отрицательный `seq` — `invalid_request`.

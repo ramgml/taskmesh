@@ -84,7 +84,7 @@ Canonical-формы ключей и cursor'ов зафиксированы в
 | R2 | `review_ready` использует canonical reviewed run по OBS-012c. `failed`/`blocked`/`cancelled`/`done` берут `run_id` из последнего status-producing audit record, при отсутствии — null. Git metadata — только по связанному Run. `cancelled` без Run не заимствует прежний `succeeded` Run. | Нет догадок о Run по `current_run_id` или по истории задачи; provenance события объяснима и воспроизводима. |
 | R3 | `event_id` — детерминированный UUID из `event_key`. Canonical `event_key`/`result_key` фиксируются implementation note с положительными и отрицательными test vectors. | Повторный poll/restart/reconciliation даёт тот же `event_id`; формат ключей проверяется тестами, а не устной договорённостью. |
 | R4 | `GET /tasks`: версионированный materialized snapshot (`snapshot_version`). Первая страница читается в `REPEATABLE READ`, следующие страницы читают ту же версию. Cursor содержит `snapshot_version`, `(updated_at, task_id)` и filter binding. Retention версии и ошибка unknown/expired cursor фиксируются. | Snapshot консистентен между страницами; смена фильтра или истёкшая версия не смешиваются с валидным курсором. |
-| R5 | `delivery_cursor` — курсор мутаций delivery: `pending → delivered`, ack, supersede и expired получают новый монотонный cursor. `delivery_id` и `event_key` стабильны. `next_delivery_cursor = null` не сбрасывает durable cursor клиента. Superseded не actionable. | Клиент не пропускает изменения статуса и не перечитывает всю историю; повторный GET идемпотентен по delivery. |
+| R5 | `delivery_cursor` — курсор реальных мутаций delivery: создание, ack, supersede и expired получают новый монотонный cursor; read receipt `pending → delivered` cursor не меняет. `delivery_id` и `event_key` стабильны. `next_delivery_cursor = null` не сбрасывает durable cursor клиента. Superseded не actionable. | Клиент не пропускает изменения статуса и не перечитывает всю историю; keyset-страницы не перескакивают из-за read receipt; повторный GET идемпотентен по delivery. |
 | R6 | Subscriptions не ретроактивны: deliveries создаются только для подписок, активных на момент события. Snapshot и claim по `event_id` без delivery остаются доступны. `expired` не воскрешаются, backfill не делается. | Новая подписка не получает старый backlog; восстановление доступа не переписывает историю. |
 | R7 | Live-check claim подтверждает состояние на момент одного согласованного чтения и не блокирует TaskMesh. После изменения TaskMesh claim становится stale, event/delivery помечаются `superseded`, окончательная защита — `task_review`. Race-тест допускает `task_not_reviewable` либо выданный claim с последующим supersede. | Observer не сериализуется с TaskMesh mutations; stale допускается только как явно наблюдаемое и обратимое состояние. |
 | R8 | DB roles: владелец TaskMesh создаёт views; `taskmesh_observer_migrator` владеет схемой observer и применяет её миграции; `taskmesh_observer` runtime имеет `SELECT` только на views и явные права только на observer-таблицы, без DDL и direct table access. Порядок: roles → TaskMesh views migration → observer migration → service. Роли создаются deploy-шагом, не goose. | Права не зависят от порядка миграций goose; runtime не может создать схему или прочитать таблицы TaskMesh напрямую. |
@@ -178,7 +178,10 @@ OBS-IMP-001 → OBS-IMP-002 → OBS-IMP-003 ─┬→ OBS-IMP-004 ─┐
   - `observer_run_git_metadata` — `run_id`, `base_commit`, `head_commit`,
     `result_ref`, `git_profile_id`;
   - `observer_event_metadata` — `source_cursor`, `task_id`, `run_id`, event type,
-    timestamp; alias `cursor AS source_cursor`;
+    `resulting_status` (text, nullable), timestamp; alias
+    `cursor AS source_cursor`. `resulting_status` вычисляется из
+    `task_events.data->>'status'`; для `task.failed` без ключа `status` —
+    fallback `'failed'`, для остальных типов — `data->>'status'` (nullable);
 - views создаются как security-definer (`security_invoker = false`), чтобы
   runtime role читала metadata через привилегии владельца, а не напрямую;
 - deploy-шаг/runbook провижининга ролей: `taskmesh_observer_migrator` (владеет
@@ -322,7 +325,8 @@ REC-005, REC-008, STORE-002a, STORE-003/004/019/020/021/022, RET-003.
 - `GET /v1/observer/tasks` с `status`, `project_id`, `limit`,
   `snapshot_cursor`; версионированный snapshot по R4;
 - `GET /v1/observer/deliveries` с `after`, `limit`; транзакционный переход
-  `pending → delivered` и новый `delivery_cursor` по R5;
+  `pending → delivered` без изменения `delivery_cursor`; новый cursor только при
+  реальных мутациях по R5;
 - `POST /v1/observer/deliveries/{id}/ack` с `request_key`;
 - `GET /v1/observer/healthz` — минимальный unauthenticated ответ;
 - строгое отклонение неизвестных query/body полей (`invalid_request`);

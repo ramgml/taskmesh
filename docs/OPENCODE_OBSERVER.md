@@ -221,9 +221,13 @@ views; direct table `SELECT` для observer role запрещён. Views MUST �
 - `observer_run_git_metadata`: `run_id`, `base_commit`, `head_commit`,
   `result_ref`, `git_profile_id`;
 - `observer_event_metadata`: `source_cursor`, `task_id`, `run_id`, event type,
-  timestamp. Если в TaskMesh колонка называется `cursor`, view MUST отдавать
-  alias `cursor AS source_cursor`; observer read contract использует только
-  `source_cursor`. Payload events читать не требуется.
+  `resulting_status` (text, nullable), timestamp. `resulting_status` вычисляется
+  view из `task_events.data->>'status'`; для `task.failed` без ключа `status` —
+  fallback `'failed'` (attempts_exhausted event из claim), для остальных типов —
+  `data->>'status'` (nullable, если ключа нет). Payload events observer'ом не
+  читается: доступно только это вычисленное поле. Если в TaskMesh колонка
+  называется `cursor`, view MUST отдавать alias `cursor AS source_cursor`;
+  observer read contract использует только `source_cursor`.
 
 **OBS-012a.** Роль observer'а MUST NOT иметь `SELECT` на
 `tasks.instructions`, `tasks.acceptance_criteria`, `tasks.context`,
@@ -377,8 +381,12 @@ Status-producing audit event types: `task.completed`, `task.failed`,
 `task.blocked`, `task.cancelled`, `task.reviewed`.
 
 - `failed`, `blocked`, `cancelled`, `done` — `run_id` MUST браться из последнего
-  (`source_cursor DESC`) status-producing audit record, чей resulting status
-  совпадает с `event.status`. Если запись найдена, но её `run_id` null
+  (`source_cursor DESC`) status-producing audit record в
+  `observer_event_metadata`, у которого
+  `observer_event_metadata.resulting_status` совпадает с `event.status`.
+  Колонка вычисляется view по OBS-012: `task_events.data->>'status'`, а для
+  `task.failed` без ключа `status` — fallback `'failed'`
+  (attempts_exhausted). Если запись найдена, но её `run_id` null
   (например, `task.cancelled`), то `run_id`, `run_task_revision` и Git metadata
   равны null. Если записи нет — тоже null;
 - Git metadata (`base_commit`, `head_commit`, `result_ref`) MUST читаться только
@@ -389,8 +397,9 @@ Status-producing audit event types: `task.completed`, `task.failed`,
 - `review_ready` — единственное исключение: `run_id` берётся из canonical
   reviewed run (EVT-001a, OBS-012c), а не из audit-run.
 
-Snapshot reconciliation **MUST** использовать тот же `observer_event_metadata`
-запрос и то же правило, а не альтернативную эвристику по runs.
+Snapshot reconciliation **MUST** использовать тот же
+`observer_event_metadata.resulting_status` и то же правило, а не альтернативную
+эвристику по runs.
 
 **EVT-002.** `event_type` и `status` связаны, но не взаимозаменяемы:
 
@@ -518,8 +527,11 @@ null` и `run_task_revision: null`; те же значения кодируют�
 
 **EVT-011.** Observer SHOULD использовать audit events TaskMesh как durable
 триггер, но MUST проверять фактический снимок задачи перед созданием
-actionable события. Если audit event и снимок расходятся, приоритет имеет
-снимок TaskMesh.
+actionable события. Живой snapshot решает, создавать ли actionable
+event/status. Provenance Run всегда берётся по EVT-001b из
+`observer_event_metadata`; snapshot и audit не дают двух конкурирующих
+provenance. Если audit event и снимок расходятся по status, actionable-событие
+не создаётся до согласования.
 
 **EVT-012.** Формирование события и вставка в outbox MUST быть
 транзакционными в PostgreSQL observer'а. Событие **MUST NOT** считаться
@@ -609,7 +621,7 @@ observer-строки и `task_updated_at` — технические timestamps
 | Колонка | Смысл |
 |---|---|
 | `delivery_id` | PK |
-| `delivery_cursor` | UNIQUE; монотонный cursor мутаций delivery |
+| `delivery_cursor` | UNIQUE; монотонный cursor реальных мутаций delivery |
 | `event_id` | FK на `observer_events` |
 | `consumer_id` | FK на `observer_consumers` |
 | `status` | `pending`, `delivered`, `acked`, `expired` |
@@ -624,15 +636,16 @@ observer-строки и `task_updated_at` — технические timestamps
 Ограничения: UNIQUE `(event_id, consumer_id)`; UNIQUE `(delivery_cursor)`;
 индекс по `(consumer_id, status, delivery_cursor)`.
 
-`delivery_cursor` **MUST** быть равен `mutation_seq` последней мутации строки
-(STORE-023). При создании delivery и при каждом изменении её состояния
-(`pending → delivered`, ack, supersede, `expired`) в той же транзакции
-добавляется строка `observer_delivery_mutations` и обновляется
-`delivery_cursor`. `delivery_id` и `event_key` при этом **MUST** оставаться
+`delivery_cursor` **MUST** быть равен `mutation_seq` последней реальной мутации
+строки (STORE-023). Новая строка журнала и новый `delivery_cursor` появляются
+только при создании delivery, ack, supersede и `expired`; переход
+`pending → delivered` в `GET /deliveries` — read receipt и обновляет только
+`status`/`delivered_at`, не создавая mutation journal и не меняя cursor.
+`delivery_id` и `event_key` при этом **MUST** оставаться
 неизменными. `next_delivery_cursor = null` означает, что элементов больше нет
 (конец выборки, а не «конец страницы»), и **MUST NOT** сбрасывать durable
 cursor клиента: клиент продолжает со своего сохранённого значения и видит новые
-мутации.
+реальные мутации.
 
 **STORE-005.** `observer_dispatch_claims`:
 
@@ -814,13 +827,16 @@ materialize.
 |---|---|
 | `mutation_seq` | BIGSERIAL PK; монотонная последовательность мутаций |
 | `delivery_id` | FK на `observer_deliveries` |
-| `status` | состояние delivery после мутации |
+| `status` | состояние delivery после мутации: create, ack, supersede, expired |
 | `superseded_at` | nullable; время supersede, если мутация — supersede |
 | `changed_at` | время мутации |
 
 Индекс `(delivery_id, mutation_seq DESC)` и индекс по `mutation_seq`. Строки
 журнала **MUST NOT** обновляться или удаляться; журнал не чистится по TTL.
-`delivery_cursor` строки delivery равен `mutation_seq` её последней мутации.
+Журнал фиксирует только создание, ack, supersede и `expired`;
+`pending → delivered` — read receipt, в журнал не входит и `delivery_cursor`
+не меняет. `delivery_cursor` строки delivery равен `mutation_seq` её последней
+реальной мутации.
 
 ## 6. HTTP API v1
 
@@ -912,7 +928,7 @@ observer API и не подменяются ими.
 | Cursor | Где используется | Смысл |
 |---|---|---|
 | `event_cursor` | event payload | монотонный cursor событий observer'а |
-| `delivery_cursor` | `GET /deliveries?after=`, `next_delivery_cursor` | монотонный cursor мутаций delivery |
+| `delivery_cursor` | `GET /deliveries?after=`, `next_delivery_cursor` | монотонный cursor реальных мутаций delivery |
 | `snapshot_cursor` | `GET /tasks?snapshot_cursor=`, `next_snapshot_cursor` | opaque `snapshot_version` + `(updated_at, task_id)` + filter binding |
 
 Первый запрос `GET /tasks` без cursor создаёт версию snapshot (STORE-022);
@@ -979,26 +995,29 @@ GET /v1/observer/deliveries?after=<delivery_cursor>&limit=50
 
 - `after` — optional opaque `delivery_cursor`; это нижняя граница
   `mutation_seq` (STORE-023). Сервер возвращает текущее состояние каждого
-  delivery consumer'а, у которого последняя мутация больше `after`; если
-  мутаций было несколько, возвращается только последнее состояние, а не вся
-  история. Элементы упорядочены по `delivery_cursor` возрастанию. Если `after`
-  не передан, сервер MAY вернуть самый старый доступный `pending`/`delivered`
-  элемент в пределах лимита;
-- `delivery_cursor` отражает мутации delivery, а не только INSERT: `pending →
-  delivered`, ack, supersede и `expired` получают новый монотонный cursor
-  (STORE-004/STORE-023); `delivery_id` и `event_key` не меняются;
+  delivery consumer'а, у которого последняя реальная мутация больше `after`;
+  если мутаций было несколько, возвращается только последнее состояние, а не
+  вся история. Read receipt `pending → delivered` cursor не двигает. Элементы
+  упорядочены по `delivery_cursor` возрастанию. Если `after` не передан, сервер
+  MAY вернуть самый старый доступный `pending`/`delivered` элемент в пределах
+  лимита;
+- `delivery_cursor` отражает реальные мутации delivery: создание, ack,
+  supersede и `expired` (STORE-004/STORE-023); read receipt `pending →
+  delivered` новый cursor не назначает. `delivery_id` и `event_key` не
+  меняются;
 - ответ: `{"deliveries": [...], "next_delivery_cursor": "..."}`;
-  `next_delivery_cursor` равен cursor последнего возвращённого элемента, если
-  есть ещё элементы; `null` означает, что элементов больше нет (конец выборки,
-  а не «конец страницы») и **MUST NOT** сбрасывать durable cursor клиента;
+  `next_delivery_cursor` равен cursor последнего возвращённого элемента по
+  неизменяемому cursor создания/последней реальной мутации, если есть ещё
+  элементы; `null` означает, что элементов больше нет (конец выборки, а не
+  «конец страницы») и **MUST NOT** сбрасывать durable cursor клиента;
 - каждая delivery содержит `delivery_id`, `delivery_cursor`, `status`,
   `created_at`, `delivered_at`, `acked_at`, `superseded_at`,
   `superseded_reason`, вложенное событие EVT-001 и optional `active_claim` с
   `claim_id`, `status`, `lease_expires_at` и `claim_token` для собственного
   claim этого consumer'а;
 - `pending` delivery при выдаче **MUST** транзакционно переходить в
-  `delivered`, получать `delivered_at` и новый `delivery_cursor`; delivery TTL
-  нет. Повторная выдача
+  `delivered`, получать `delivered_at`, но **MUST NOT** менять
+  `delivery_cursor`; delivery TTL нет. Повторная выдача
   возвращает `delivered` и не создаёт новую delivery, не делает ack и не
   меняет dispatch claim;
 - deliveries других consumer'ов **MUST NOT** возвращаться.
@@ -1012,8 +1031,9 @@ GET /v1/observer/deliveries?after=<delivery_cursor>&limit=50
 валидный cursor с любым неотрицательным `seq` — валидная нижняя граница, даже
 если строк с этим `seq` уже нет; пустой результат — не ошибка. `invalid_request`
 возвращается только для malformed cursor, cursor другого типа или
-отрицательного `seq`. Чужой `delivery_cursor` не раскрывает данные чужой
-delivery.
+отрицательного `seq`. `delivery_cursor` отражает создание, ack, supersede и
+`expired`, но не read receipt `pending → delivered`. Чужой `delivery_cursor`
+не раскрывает данные чужой delivery.
 
 #### `POST /v1/observer/deliveries/{id}/ack`
 
@@ -2082,7 +2102,12 @@ Git metadata null; audit и snapshot одного состояния дают о
 и `event_key`; `cancelled` с audit-записью без run даёт null
 `run_id`/revision/Git; `cancelled` без Run не заимствует прежний `succeeded`
 Run; supersede non-review события сверяет `status` и provenance по EVT-001b,
-а не ищет succeeded run; разные `run_id`/`head_commit`/`run_task_revision` дают
+а не ищет succeeded run; `task.failed` с `resulting_status = 'ready'`
+(retryable) не даёт provenance для failed-события, а `task.failed` без
+`status` даёт fallback `resulting_status = 'failed'` (attempts_exhausted) и
+корректный `run_id`/`event_key`; `task.reviewed` с разными `resulting_status`
+(review vs approve) даёт разный provenance; разные
+`run_id`/`head_commit`/`run_task_revision` дают
 разные `event_key` и `result_key`, а `updated_at`/`source_cursor`/`attempt`
 ключ не меняют; `event_id` детерминирован из `event_key` (EVT-003a).
 
@@ -2095,17 +2120,19 @@ cursor даёт `invalid_request`; страницы разных версий н
 consumer не может прочитать версию первого, даже при совпадении `filter_key`
 (cursor чужого consumer'а — `invalid_request`).
 
-**ACC-OBS-029.** Cursor мутаций delivery: `pending → delivered`, ack, supersede
-и `expired` добавляют строку в `observer_delivery_mutations` и назначают новый
-монотонный `delivery_cursor`; `delivery_id` и `event_key` стабильны;
+**ACC-OBS-029.** Журнал мутаций delivery: создание, ack, supersede и `expired`
+добавляют строку в `observer_delivery_mutations` и назначают новый монотонный
+`delivery_cursor`; read receipt `pending → delivered` строку не добавляет и
+cursor не меняет. `delivery_id` и `event_key` стабильны;
 `next_delivery_cursor = null` означает конец выборки, не сбрасывает durable
-cursor клиента, и клиент видит последующие мутации; `after` работает как
-нижняя граница `mutation_seq`, повторный GET отдаёт только последнее состояние
-каждого delivery; синтаксически валидный cursor с несуществующим `seq` —
-валидная граница и пустой результат, `invalid_request` только для
-malformed/чужого типа/отрицательного seq; superseded delivery не actionable,
-но MAY быть acked
-для очистки inbox.
+cursor клиента; `after` работает как нижняя граница `mutation_seq`, повторный
+GET отдаёт только последнее состояние каждого delivery; синтаксически валидный
+cursor с несуществующим `seq` — валидная граница и пустой результат,
+`invalid_request` только для malformed/чужого типа/отрицательного seq.
+100 pending deliveries при `limit=50`: две страницы возвращают все 100 без
+пропусков, в том числе после перехода в `delivered`; повторная выдача
+допустима только как at-least-once, а не как пропуск. Superseded delivery не
+actionable, но MAY быть acked для очистки inbox.
 
 **ACC-OBS-030.** Subscriptions не ретроактивны: новая или повторно включённая
 subscription не получает старый backlog; `expired` deliveries не воскресают;
