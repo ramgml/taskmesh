@@ -262,3 +262,39 @@ event_id  = 1c83dc12-5bea-5361-bbc8-ff7b60d9ffa0
 
 Инвариант проверяется тестами OBS-IMP-005. DB-trigger для него сознательно не
 вводится: источник истины журнала — writer, а не триггер.
+
+## 10. Канонические метаданные snapshot-строки
+
+`GET /tasks` обязан отдавать `event_id`, `event_key`, `event_type`,
+`project_name` и `reviewed_run_id` для каждой строки: схема
+`TaskSnapshotItem` не допускает `null` в этих полях. Materialized-строка
+`observer_snapshot_items.payload` хранит только состояние задачи, поэтому
+метаданные события разрешаются отдельно.
+
+Порядок разрешения:
+
+1. Если для состояния задачи есть строка в `observer_events`, берутся её
+   `event_id`, `event_key`, `event_type`, `run_task_revision`, `run_id`,
+   `attempt`, `source_cursor`, Git-поля и `created_at`. Это ровно то событие,
+   которое materialize-ил reconcile.
+2. Если события ещё нет (poll не успел, или `done` выключен опцией), строка
+   получает канонический ключ через `events.Normalize`:
+   `Input.Task` собирается из payload строки, `Input.Project` — из
+   `observer_project_metadata`, `Input.Run`/`Input.Git` — по EVT-001a/EVT-001b
+   (`review` — canonical reviewed run по OBS-012c, остальные — provenance
+   через `observer_event_metadata.resulting_status`), `Input.SourceCursor` —
+   `events.SnapshotSourceCursor`. Поэтому `event_key`, найденный через
+   snapshot и через audit, совпадает (EVT-003), а `event_id` выводится из него
+   как UUIDv5 (EVT-003a).
+3. Если `Normalize` вернул `false` (например, `review` без canonical reviewed
+   run), строка в ответ не включается. Пагинация дочитывает версию батчами,
+   пока не наберёт `limit` или пока версия не кончится; `next_snapshot_cursor`
+   считается от последней возвращённой строки.
+
+`project_name` берётся из `observer_project_metadata`, а не из события; имя из
+события используется только как запасной источник, если проект не найден.
+Проект кэшируется на одну страницу.
+
+`created_at` строки без materialized-события равен `created_at` версии
+snapshot, а не текущему времени. Так значение стабильно между страницами и
+повторами одной версии. У строки с событием используется `created_at` события.
