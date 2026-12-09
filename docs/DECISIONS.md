@@ -135,3 +135,13 @@
 - *Публиковать salvage без лимита времени.* Отклонено: публикация не должна задерживать failure-отчёт, иначе задача остаётся в `running` до истечения lease.
 
 **Ограничение.** Salvage остаётся `self_reported`: сервер не проверяет fetchability и ancestry. Если remote недоступен и bundle не загрузился, работа попытки сохраняется только архивом без истории. Bundle-fallback требует доступного source remote: для полной истории нужен `fetch --unshallow`, поэтому при недоступном source работа не публикуется.
+
+## D19. Observer — отдельный read-only сервис
+
+**Решение.** Уведомления о переходах задач реализует отдельный сервис `taskmesh-observer` по OBS-SPEC-001 ([OPENCODE_OBSERVER.md](OPENCODE_OBSERVER.md)). Он работает на собственной схеме `observer` с outbox-таблицами и доставляет metadata-only события consumer'ам по HTTPS. Observer читает TaskMesh только через стабильные read-only views, не выполняет claim, review, requeue, cancel и не меняет TaskMesh state. Доставка at-least-once, дедупликация по `event_key`. Observer не выполняет auto-действий: ни auto-approve, ни auto-merge, ни auto-dispatch. Интеграция опциональна: её отключение не влияет на claim/complete/review и на обязательные профили `R-MCP`, `S-MCP` и `REST/OpenAPI`.
+
+**Причина.** Уведомления и inbox нужны человеку и OpenCode, но не являются частью протокола задач. Отдельный сервис не добавляет Web UI, брокер сообщений и обязательный компонент в baseline. Read-only доступ через views и отдельная схема сохраняют единственный источник истины — PostgreSQL TaskMesh — и не дают observer'у возможности обойти review/fencing. Детерминированные ключи и at-least-once совместимы с рестартами и повторным poll без exactly-once для внешних side effects.
+
+**Цена.** Появляются второй deploy-компонент, отдельные DB-роли `taskmesh_observer_migrator` и `taskmesh_observer`, отдельная схема и миграции. Нужны poll/snapshot reconciliation, версионированный per-consumer snapshot, журнал мутаций delivery (STORE-004, STORE-023) и retention версий snapshot. Snapshot может быть stale относительно TaskMesh, поэтому claim подтверждает состояние только на момент одного чтения, а окончательная защита остаётся за `task_review`.
+
+**Ограничение.** Observer не является обязательным и не входит в baseline. Он не даёт файловой изоляции и не управляет процессами harness. Plugin, TUI и review coordinator остаются вне scope central observer; полная приёмка OBS-SPEC-001 без них не закрывается. Observer не удаляет idempotency records и события по TTL и не выполняет merge или production deploy.
