@@ -234,7 +234,9 @@ observer testkit на temporary database с реальными ролями.
 - `UNIQUE(event_key)` — единственная event uniqueness, composite UNIQUE с
   `updated_at` отсутствует;
 - partial unique index по `result_key` для `status = 'active'` существует;
-- индексы deliveries и snapshots соответствуют запросам API;
+- индексы deliveries — `(consumer_id, delivery_cursor)` для keyset-выборки
+  `GET /deliveries` и `(consumer_id, status, delivery_cursor)` для выборок по
+  статусу и метрик — и snapshots соответствуют запросам API;
 - clean migration и upgrade migration проверены на реальном PostgreSQL;
 - read-only проверка роли из OBS-IMP-002 продолжает проходить.
 
