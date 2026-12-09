@@ -1,0 +1,971 @@
+openapi: 3.1.0
+info:
+  title: TaskMesh Observer API
+  version: "1.0.0"
+  description: |
+    Consumer metadata API v1 of `taskmesh-observer` (OBS-SPEC-001).
+
+    The base path is `/v1/observer` (API-001). Versioned changes inside v1 MUST
+    stay backward compatible. Every request and response is JSON (API-002);
+    unknown request body fields and unknown query parameters are rejected with
+    `invalid_request`.
+
+    Authentication is a bearer token (OBS-016, API-003). `GET
+    /v1/observer/healthz` is the only unauthenticated endpoint. `consumer_id`
+    is derived from the token only and MUST NOT be sent by the client.
+
+    Every mutating endpoint requires a non-empty `request_key` (API-004). The
+    key is unique in the scope `consumer_id + operation + key`; a replay with
+    the same fingerprint returns the stored response, and the same key with a
+    different payload returns `idempotency_conflict`. `GET
+    /v1/observer/deliveries` performs server bookkeeping only and needs no
+    request key.
+
+    Error envelope (API-005):
+
+    ```json
+    {"code": "stale_revision", "message": "human-readable message", "details": {}}
+    ```
+
+    Domain error codes of v1 and the HTTP mapping (API-006, API-007):
+
+    | Code | HTTP |
+    |---|---|
+    | `invalid_request` | 400 |
+    | `unauthorized` | 401 |
+    | `forbidden` | 403 |
+    | `not_found` | 404 |
+    | `idempotency_conflict` | 409 |
+    | `stale_revision` | 409 |
+    | `already_claimed` | 409 |
+    | `lease_expired` | 409 |
+    | `stale_claim_token` | 409 |
+    | `task_not_reviewable` | 409 |
+    | `source_unavailable` | 503 |
+
+    `source_unavailable` means that the live read-only check of the TaskMesh
+    snapshot is impossible; it is a domain outcome of the observer API.
+    `internal_error` and `rate_limited` stay transport-level and are not
+    domain error outcomes. TaskMesh codes are not observer API codes.
+
+    Cursors are opaque strings (API-009). Clients MUST NOT construct them and
+    MUST NOT mix `event_cursor`, `delivery_cursor` and `snapshot_cursor`; a
+    cursor of another type or version is `invalid_request`.
+servers:
+  - url: https://observer.example.com
+    description: Production deployment
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: health
+  - name: observer
+
+paths:
+  /v1/observer/healthz:
+    get:
+      tags: [health]
+      summary: Liveness probe
+      description: |
+        The only unauthenticated endpoint (API-011). The response is minimal:
+        it carries no schema version and no other sensitive detail. Database
+        and schema availability belong to the readiness check of the
+        deployment, not to this probe.
+      security: []
+      responses:
+        "200":
+          description: The observer process is alive.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+
+  /v1/observer/tasks:
+    get:
+      tags: [observer]
+      summary: Snapshot of the tasks available to the consumer
+      description: |
+        API-012/API-013. Without `snapshot_cursor` the first page creates a
+        snapshot version for the authenticated consumer in `REPEATABLE READ`.
+        Later pages read the same materialized version; the version is never
+        recomputed between pages. A cursor of another consumer, an expired or
+        unknown version, or a different filter binding is `invalid_request`.
+
+        Only projects from the consumer allowlist are returned. A `project_id`
+        outside the allowlist is `forbidden`. For snapshot rows `event_cursor`
+        and `source_cursor` MAY be omitted; `event_key` remains sufficient for
+        deduplication.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: Comma-separated TaskMesh statuses to include.
+          style: form
+          explode: false
+          schema:
+            type: array
+            items:
+              type: string
+              enum: [review, failed, blocked, cancelled, done]
+        - name: project_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - $ref: "#/components/parameters/Limit"
+        - name: snapshot_cursor
+          in: query
+          required: false
+          description: Opaque `snapshot_cursor` of the version to continue.
+          schema:
+            $ref: "#/components/schemas/SnapshotCursor"
+      responses:
+        "200":
+          description: A page of the materialized snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskSnapshot"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/observer/deliveries:
+    get:
+      tags: [observer]
+      summary: Deliveries of the authenticated consumer
+      description: |
+        API-014/API-014a/API-015. Returns the current state of each delivery
+        whose last real mutation is above `after`; multiple mutations collapse
+        into the latest state. Read receipt `pending -> delivered` does not
+        move the cursor. Items are ordered by `delivery_cursor` ascending.
+
+        A `pending` delivery is transactionally moved to `delivered` with
+        `delivered_at` on issue, without a new `delivery_cursor`. The response
+        `next_delivery_cursor` is the cursor of the last returned item when more
+        items exist; `null` means there are no more items and MUST NOT reset the
+        client durable cursor. Deliveries of other consumers are never
+        returned; a foreign `delivery_cursor` grants no access.
+
+        This endpoint performs server bookkeeping only: it needs no
+        `request_key` and a repeated GET is idempotent per delivery.
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: Opaque `delivery_cursor` lower bound (`mutation_seq`).
+          schema:
+            $ref: "#/components/schemas/DeliveryCursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: A page of deliveries.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/observer/deliveries/{id}/ack:
+    post:
+      tags: [observer]
+      summary: Acknowledge a delivery
+      description: |
+        API-016/API-017. Only the owner of the delivery may ack it; a foreign
+        delivery is `forbidden`. `pending`/`delivered` become `acked` and a new
+        `delivery_cursor` is assigned; `delivery_id` and `event_key` do not
+        change. A replay with the same `request_key` and payload returns the
+        stored response; a replay of an already `acked` delivery returns
+        `acked`. An `expired` delivery is `invalid_request` with
+        `details.reason = "expired"`. Ack does not complete the review and does
+        not change TaskMesh.
+      parameters:
+        - $ref: "#/components/parameters/DeliveryID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AckRequest"
+      responses:
+        "200":
+          description: The delivery state after the ack.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryState"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/observer/dispatches/claim:
+    post:
+      tags: [observer]
+      summary: Claim a review dispatch
+      description: |
+        API-018/API-019. Exactly one of `delivery_id` and `event_id` is
+        required; they are input parameters only, not the result key. A claim
+        by `event_id` without a delivery requires an enabled subscription of
+        the consumer for the event project, otherwise `forbidden`.
+
+        The claim checks that the event is `review_ready`, not superseded, and
+        performs one consistent read-only live check of the TaskMesh snapshot
+        through the observer views. It never locks or mutates TaskMesh. A live
+        snapshot mismatch supersedes the event and its deliveries and returns
+        `task_not_reviewable`; a mismatch of `expected` only returns
+        `stale_revision` without a claim. An unavailable live snapshot fails
+        closed with `source_unavailable`.
+
+        An expired active claim is closed lazily as `expired` without
+        incrementing `claim_token`. An existing active claim returns
+        `already_claimed`. The canonical `result_key` is
+        `(task_id, run_id, run_task_revision, coalesce(head_commit,''))`.
+
+        A lost claim response is recovered by repeating the same
+        `request_key` and payload (API-022); the same key with another payload
+        is `idempotency_conflict`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClaimRequest"
+      responses:
+        "200":
+          description: The active claim, including the canonical reviewed run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Claim"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /v1/observer/dispatches:
+    get:
+      tags: [observer]
+      summary: Dispatch claim of the consumer by event
+      description: |
+        API-022a. Returns the dispatch claim of the authenticated consumer for
+        `event_id`, including a claim created from an event without a
+        delivery. Selection: the highest `claim_token`; on a tie `active`, then
+        the latest `created_at` (tie-breaker `claim_id`). A foreign claim is
+        `not_found`. The endpoint reconciles a lost claim response.
+      parameters:
+        - name: event_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The selected claim.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Claim"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/observer/dispatches/{id}/heartbeat:
+    post:
+      tags: [observer]
+      summary: Extend the claim lease
+      description: |
+        API-023/API-024. The checks run in order owner -> active/expired ->
+        `claim_token`. When a claim is both expired and the token is stale,
+        `lease_expired` wins. The lease never exceeds the maximum TTL
+        (STORE-017). Heartbeat does not change the TaskMesh lease or Run.
+      parameters:
+        - $ref: "#/components/parameters/ClaimID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HeartbeatRequest"
+      responses:
+        "200":
+          description: The extended lease.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HeartbeatResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/observer/dispatches/{id}/release:
+    post:
+      tags: [observer]
+      summary: Release an active claim
+      description: |
+        API-025/API-026/API-029. Moves an active claim to `released`, frees the
+        exclusivity and does not change TaskMesh. A replay with the same
+        `request_key` is idempotent. `reason` is free text without secrets.
+        The checks run in order owner -> active/expired -> `claim_token`; a
+        foreign claim is `not_found` without revealing existence.
+      parameters:
+        - $ref: "#/components/parameters/ClaimID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReleaseRequest"
+      responses:
+        "200":
+          description: The claim state after the release.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DispatchState"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/observer/dispatches/{id}/complete:
+    post:
+      tags: [observer]
+      summary: Complete an active claim
+      description: |
+        API-027/API-028/API-029. Moves an active claim to `completed` as
+        observer bookkeeping. It does not mean `task_review` succeeded, does
+        not change TaskMesh and does not ack the delivery. A replay with the
+        same `request_key` is idempotent; an already `completed` claim returns
+        its current state. The checks run in order owner -> active/expired ->
+        `claim_token`.
+      parameters:
+        - $ref: "#/components/parameters/ClaimID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompleteRequest"
+      responses:
+        "200":
+          description: The claim state after completion.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DispatchState"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Observer token of the consumer (OBS-016/OBS-017). It is accepted only
+        by the observer metadata API and maps to exactly one `consumer_id`.
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Page size, 1..200 (API-008). A larger value is `invalid_request`.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+    DeliveryID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    ClaimID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+
+  responses:
+    BadRequest:
+      description: |
+        `invalid_request` (400): malformed JSON, an unknown field or query
+        parameter, an invalid limit, a malformed cursor or a cursor of another
+        type. For an `expired` delivery ack `details.reason` is `expired`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: "`unauthorized` (401): the bearer token is missing or invalid."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: |
+        `forbidden` (403): the project is outside the consumer allowlist, the
+        delivery belongs to another consumer, or a claim by event has no
+        enabled subscription for the event project.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: |
+        `not_found` (404): the claim does not exist or belongs to another
+        consumer (existence is not revealed).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: |
+        `conflict` (409): one of `idempotency_conflict`, `stale_revision`,
+        `already_claimed`, `lease_expired`, `stale_claim_token` or
+        `task_not_reviewable`, depending on the endpoint and its state checks.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ServiceUnavailable:
+      description: |
+        `source_unavailable` (503): the live read-only TaskMesh snapshot check
+        is impossible, so the claim fails closed.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+  schemas:
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+
+    ErrorCode:
+      type: string
+      description: |
+        Domain error codes of observer API v1 (API-006). Transport-level
+        `internal_error` and `rate_limited` are not domain outcomes and are not
+        listed here.
+      enum:
+        - invalid_request
+        - unauthorized
+        - forbidden
+        - not_found
+        - idempotency_conflict
+        - stale_revision
+        - already_claimed
+        - lease_expired
+        - stale_claim_token
+        - task_not_reviewable
+        - source_unavailable
+
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          $ref: "#/components/schemas/ErrorCode"
+        message:
+          type: string
+        details:
+          type: object
+          description: Optional structured context; never contains a DSN or a secret.
+          additionalProperties: true
+
+    EventCursor:
+      type: string
+      description: Opaque monotonic observer event cursor (API-009).
+    DeliveryCursor:
+      type: string
+      description: Opaque monotonic cursor of real delivery mutations (API-009).
+    SnapshotCursor:
+      type: string
+      description: |
+        Opaque cursor binding a snapshot version, the `(updated_at, task_id)`
+        position and the filter binding (API-009).
+
+    EventType:
+      type: string
+      enum: [review_ready, failed, blocked, cancelled, done]
+
+    TaskStatus:
+      type: string
+      enum: [review, failed, blocked, cancelled, done]
+
+    ObserverEvent:
+      type: object
+      additionalProperties: false
+      required:
+        - event_id
+        - event_cursor
+        - event_key
+        - event_type
+        - project_id
+        - project_name
+        - task_id
+        - task_title
+        - status
+        - run_task_revision
+        - run_id
+        - attempt
+        - source_cursor
+        - base_commit
+        - head_commit
+        - result_ref
+        - created_at
+      properties:
+        event_id:
+          type: string
+          format: uuid
+        event_cursor:
+          $ref: "#/components/schemas/EventCursor"
+        event_key:
+          type: string
+          description: Stable deduplication fingerprint (EVT-003).
+        event_type:
+          $ref: "#/components/schemas/EventType"
+        project_id:
+          type: string
+          format: uuid
+        project_name:
+          type: string
+        task_id:
+          type: string
+          format: uuid
+        task_title:
+          type: string
+        status:
+          $ref: "#/components/schemas/TaskStatus"
+        run_task_revision:
+          type: [integer, "null"]
+          description: Snapshot of `task_runs.task_revision`; null without a run.
+        run_id:
+          type: [string, "null"]
+          format: uuid
+        attempt:
+          type: [integer, "null"]
+        source_cursor:
+          type: string
+          description: Provenance position in the TaskMesh audit stream.
+        base_commit:
+          type: [string, "null"]
+        head_commit:
+          type: [string, "null"]
+        result_ref:
+          type: [string, "null"]
+        created_at:
+          type: string
+          format: date-time
+        task_updated_at:
+          type: [string, "null"]
+          format: date-time
+          description: Display metadata; not part of `event_key`.
+
+    TaskSnapshotItem:
+      type: object
+      additionalProperties: false
+      required:
+        - event_id
+        - event_key
+        - event_type
+        - project_id
+        - project_name
+        - task_id
+        - task_title
+        - status
+        - run_task_revision
+        - run_id
+        - attempt
+        - base_commit
+        - head_commit
+        - result_ref
+        - created_at
+        - reviewed_run_id
+      properties:
+        event_id:
+          type: string
+          format: uuid
+        event_cursor:
+          $ref: "#/components/schemas/EventCursor"
+        event_key:
+          type: string
+          description: Stable deduplication fingerprint (EVT-003).
+        event_type:
+          $ref: "#/components/schemas/EventType"
+        project_id:
+          type: string
+          format: uuid
+        project_name:
+          type: string
+        task_id:
+          type: string
+          format: uuid
+        task_title:
+          type: string
+        status:
+          $ref: "#/components/schemas/TaskStatus"
+        run_task_revision:
+          type: [integer, "null"]
+        run_id:
+          type: [string, "null"]
+          format: uuid
+        reviewed_run_id:
+          type: [string, "null"]
+          format: uuid
+          description: Canonical reviewed run (OBS-012c) of the snapshot row.
+        attempt:
+          type: [integer, "null"]
+        source_cursor:
+          type: string
+          description: MAY be omitted for snapshot rows.
+        base_commit:
+          type: [string, "null"]
+        head_commit:
+          type: [string, "null"]
+        result_ref:
+          type: [string, "null"]
+        created_at:
+          type: string
+          format: date-time
+        task_updated_at:
+          type: [string, "null"]
+          format: date-time
+
+    TaskSnapshot:
+      type: object
+      additionalProperties: false
+      required: [snapshot_version, next_snapshot_cursor, tasks]
+      properties:
+        snapshot_version:
+          type: integer
+          description: Version of the materialized snapshot (STORE-022).
+        next_snapshot_cursor:
+          oneOf:
+            - $ref: "#/components/schemas/SnapshotCursor"
+            - type: "null"
+          description: Cursor of the next page; null at the end of the version.
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/TaskSnapshotItem"
+
+    DeliveryStatus:
+      type: string
+      enum: [pending, delivered, acked, expired]
+
+    ClaimStatus:
+      type: string
+      enum: [active, released, completed, expired]
+
+    ClaimSummary:
+      type: object
+      additionalProperties: false
+      required: [claim_id, status, lease_expires_at, claim_token]
+      properties:
+        claim_id:
+          type: string
+        status:
+          $ref: "#/components/schemas/ClaimStatus"
+        lease_expires_at:
+          type: string
+          format: date-time
+        claim_token:
+          type: integer
+          minimum: 1
+
+    Delivery:
+      type: object
+      additionalProperties: false
+      required:
+        - delivery_id
+        - delivery_cursor
+        - status
+        - created_at
+        - delivered_at
+        - acked_at
+        - superseded_at
+        - superseded_reason
+        - event
+      properties:
+        delivery_id:
+          type: string
+        delivery_cursor:
+          $ref: "#/components/schemas/DeliveryCursor"
+        status:
+          $ref: "#/components/schemas/DeliveryStatus"
+        created_at:
+          type: string
+          format: date-time
+        delivered_at:
+          type: [string, "null"]
+          format: date-time
+        acked_at:
+          type: [string, "null"]
+          format: date-time
+        superseded_at:
+          type: [string, "null"]
+          format: date-time
+        superseded_reason:
+          type: [string, "null"]
+        event:
+          $ref: "#/components/schemas/ObserverEvent"
+        active_claim:
+          allOf:
+            - $ref: "#/components/schemas/ClaimSummary"
+          description: |
+            Present only for an active claim of this consumer; it carries
+            `claim_token` for the consumer's own claim.
+
+    DeliveryList:
+      type: object
+      additionalProperties: false
+      required: [deliveries, next_delivery_cursor]
+      properties:
+        deliveries:
+          type: array
+          items:
+            $ref: "#/components/schemas/Delivery"
+        next_delivery_cursor:
+          oneOf:
+            - $ref: "#/components/schemas/DeliveryCursor"
+            - type: "null"
+          description: |
+            Cursor of the last returned item when more items exist. Null means
+            there are no more items; it MUST NOT reset the client cursor.
+
+    RequestKey:
+      type: string
+      minLength: 1
+      description: |
+        Idempotency key unique in `consumer_id + operation + key` scope
+        (API-004, STORE-015).
+
+    AckRequest:
+      type: object
+      additionalProperties: false
+      required: [request_key]
+      properties:
+        request_key:
+          $ref: "#/components/schemas/RequestKey"
+
+    DeliveryState:
+      type: object
+      additionalProperties: false
+      required: [delivery_id, status]
+      properties:
+        delivery_id:
+          type: string
+        status:
+          $ref: "#/components/schemas/DeliveryStatus"
+
+    ExpectedResult:
+      type: object
+      additionalProperties: false
+      required: [run_task_revision, run_id, base_commit, head_commit, result_ref]
+      properties:
+        run_task_revision:
+          type: integer
+        run_id:
+          type: string
+          format: uuid
+        base_commit:
+          type: string
+        head_commit:
+          type: string
+        result_ref:
+          type: string
+
+    ClaimRequest:
+      type: object
+      additionalProperties: false
+      required: [request_key, expected]
+      description: Exactly one of `delivery_id` and `event_id` is required.
+      oneOf:
+        - required: [delivery_id]
+          not:
+            required: [event_id]
+        - required: [event_id]
+          not:
+            required: [delivery_id]
+      properties:
+        request_key:
+          $ref: "#/components/schemas/RequestKey"
+        delivery_id:
+          type: string
+        event_id:
+          type: string
+          format: uuid
+        expected:
+          $ref: "#/components/schemas/ExpectedResult"
+
+    Claim:
+      type: object
+      additionalProperties: false
+      required:
+        - claim_id
+        - delivery_id
+        - event_id
+        - consumer_id
+        - status
+        - lease_expires_at
+        - claim_token
+        - task_id
+        - run_id
+        - reviewed_run_id
+        - run_task_revision
+        - current_task_revision
+        - head_commit
+      properties:
+        claim_id:
+          type: string
+        delivery_id:
+          type: [string, "null"]
+          description: Null for a claim created by `event_id`.
+        event_id:
+          type: string
+          format: uuid
+        consumer_id:
+          type: string
+        status:
+          $ref: "#/components/schemas/ClaimStatus"
+        lease_expires_at:
+          type: string
+          format: date-time
+        claim_token:
+          type: integer
+          minimum: 1
+        task_id:
+          type: string
+          format: uuid
+        run_id:
+          type: string
+          format: uuid
+        reviewed_run_id:
+          type: string
+          format: uuid
+        run_task_revision:
+          type: integer
+        current_task_revision:
+          type: [integer, "null"]
+          description: |
+            Advisory `tasks.revision` observed during the live check. It MAY be
+            null and MAY be stale; the coordinator MUST NOT use it as the
+            expected revision.
+        head_commit:
+          type: string
+
+    DispatchState:
+      type: object
+      additionalProperties: false
+      required: [claim_id, status]
+      properties:
+        claim_id:
+          type: string
+        status:
+          $ref: "#/components/schemas/ClaimStatus"
+
+    HeartbeatRequest:
+      type: object
+      additionalProperties: false
+      required: [request_key, claim_token]
+      properties:
+        request_key:
+          $ref: "#/components/schemas/RequestKey"
+        claim_token:
+          type: integer
+          minimum: 1
+
+    HeartbeatResponse:
+      type: object
+      additionalProperties: false
+      required: [claim_id, status, lease_expires_at, claim_token]
+      properties:
+        claim_id:
+          type: string
+        status:
+          $ref: "#/components/schemas/ClaimStatus"
+        lease_expires_at:
+          type: string
+          format: date-time
+        claim_token:
+          type: integer
+          minimum: 1
+
+    ReleaseRequest:
+      type: object
+      additionalProperties: false
+      required: [request_key, claim_token]
+      properties:
+        request_key:
+          $ref: "#/components/schemas/RequestKey"
+        claim_token:
+          type: integer
+          minimum: 1
+        reason:
+          type: string
+          description: Free text without secrets.
+
+    CompleteRequest:
+      type: object
+      additionalProperties: false
+      required: [request_key, claim_token]
+      properties:
+        request_key:
+          $ref: "#/components/schemas/RequestKey"
+        claim_token:
+          type: integer
+          minimum: 1
+        note:
+          type: string
+          description: Free text without secrets.

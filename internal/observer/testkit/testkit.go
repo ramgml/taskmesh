@@ -67,6 +67,8 @@ type Options struct {
 type Harness struct {
 	// Pool is a superuser pool bound to the temporary database.
 	Pool *pgxpool.Pool
+	// DSN is the superuser connection string of the temporary database.
+	DSN string
 	// MigrateDSN is the taskmesh_observer_migrator connection string of the
 	// temporary database.
 	MigrateDSN string
@@ -130,6 +132,10 @@ func New(t *testing.T, opts Options) *Harness {
 	h.MigrateDSN, err = migratorDSN(baseDSN, database)
 	if err != nil {
 		t.Fatalf("observer testkit: build the migrator DSN: %v", err)
+	}
+	h.DSN, err = databaseDSN(baseDSN, database)
+	if err != nil {
+		t.Fatalf("observer testkit: build the database DSN: %v", err)
 	}
 
 	pool, err := newPool(baseDSN, database)
@@ -311,6 +317,29 @@ func roleExists(pool *pgxpool.Pool, role string) bool {
 		return false
 	}
 	return exists
+}
+
+// databaseDSN builds the connection string of the temporary database.
+func databaseDSN(baseDSN, database string) (string, error) {
+	if strings.HasPrefix(baseDSN, "postgres://") || strings.HasPrefix(baseDSN, "postgresql://") {
+		parsed, err := url.Parse(baseDSN)
+		if err != nil {
+			return "", fmt.Errorf("parse the DSN: %w", err)
+		}
+		parsed.Path = "/" + database
+		return parsed.String(), nil
+	}
+
+	fields := strings.Fields(baseDSN)
+	out := make([]string, 0, len(fields)+1)
+	for _, field := range fields {
+		if strings.HasPrefix(field, "dbname=") {
+			continue
+		}
+		out = append(out, field)
+	}
+	out = append(out, "dbname="+database)
+	return strings.Join(out, " "), nil
 }
 
 // migratorDSN builds the connection string of the migrator role: the
