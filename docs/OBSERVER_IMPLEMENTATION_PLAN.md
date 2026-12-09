@@ -200,7 +200,7 @@ OBS-IMP-001 → OBS-IMP-002 → OBS-IMP-003 ─┬→ OBS-IMP-004 ─┐
 - миграция идемпотентна в чистом окружении и проверена на существующей
   TaskMesh БД.
 
-**Spec:** OBS-012, OBS-012a–d, OBS-013–015, ACC-OBS-011.
+**Spec:** OBS-012, OBS-012a–e, OBS-013–015, ACC-OBS-011, ACC-OBS-031.
 
 ### OBS-IMP-003 — Foundation сервиса и схема observer
 
@@ -235,7 +235,8 @@ observer testkit на temporary database с реальными ролями.
 - clean migration и upgrade migration проверены на реальном PostgreSQL;
 - read-only проверка роли из OBS-IMP-002 продолжает проходить.
 
-**Spec:** OBS-010, DEP-OBS-004/005/006/007, STORE-001…019, API-001/002/006/007.
+**Spec:** OBS-010, OBS-012b/012e/013a, DEP-OBS-004/005/006/007,
+STORE-001…023, API-001/002/006/007, ACC-OBS-031.
 
 ### OBS-IMP-004 — Consumer auth и admin CLI
 
@@ -297,16 +298,16 @@ tests. Consumer API handlers не входят.
 
 **Критерии:**
 
-- ACC-OBS-004, ACC-OBS-016, ACC-OBS-018, ACC-OBS-019, ACC-OBS-020 и
-  server-side часть ACC-OBS-005;
+- ACC-OBS-004, ACC-OBS-016, ACC-OBS-018, ACC-OBS-019, ACC-OBS-020,
+  ACC-OBS-027, ACC-OBS-028, ACC-OBS-030 и server-side часть ACC-OBS-005;
 - audit и snapshot одного fingerprint'а дают один `event_key`/`event_id`;
   изменение `tasks.updated_at` без смены fingerprint'а не создаёт событие;
 - `task.completed` при `review_policy = none` не создаёт `review_ready`;
 - old `review_ready` после `changes_requested` помечается superseded;
 - повторный poll после рестарта не создаёт дубликатов.
 
-**Spec:** EVT-001…013, OBS-012c/012d, ROUTE-001…005, REC-005, STORE-003/004/019,
-RET-003.
+**Spec:** EVT-001…013, EVT-001b, EVT-003a, OBS-012c/012d, ROUTE-001…005,
+REC-005, REC-008, STORE-002a, STORE-003/004/019/020/021/022, RET-003.
 
 ### OBS-IMP-006 — Read API, ack и идемпотентность
 
@@ -337,7 +338,7 @@ RET-003.
 
 - ACC-OBS-001, ACC-OBS-003 (server part), ACC-OBS-004, ACC-OBS-005 (server
   part), ACC-OBS-013, ACC-OBS-014, ACC-OBS-016, ACC-OBS-018, ACC-OBS-019,
-  ACC-OBS-022, ACC-OBS-025;
+  ACC-OBS-022, ACC-OBS-025, ACC-OBS-028, ACC-OBS-029;
 - повторный GET deliveries идемпотентен по delivery и не создаёт вторую
   delivery;
 - `expired` delivery на ack даёт `invalid_request` с `details.reason`;
@@ -345,8 +346,8 @@ RET-003.
   inbox;
 - ack не меняет TaskMesh.
 
-**Spec:** API-002…017, STORE-004/006/007/008/015, OBSSEC-003/005/006/007,
-RET-004.
+**Spec:** API-002…017, STORE-004/006/007/008/015/020/021/022/023,
+OBSSEC-003/005/006/007, RET-004.
 
 ### OBS-IMP-007 — Dispatch claims
 
@@ -383,8 +384,8 @@ RET-004.
 - после release другой consumer может claim; после complete claim не active;
 - истёкший claim не восстанавливается heartbeat'ом.
 
-**Spec:** API-018…029, STORE-005/012/013/014/016/017/018, REC-003/004/006,
-OBS-012c.
+**Spec:** API-018…029, STORE-004/005/012/013/014/016/017/018/023,
+REC-003/004/006/008, OBS-012c.
 
 ### OBS-IMP-008 — Deployment, metrics и recovery
 
@@ -434,10 +435,11 @@ example, Makefile build targets, `docs/OBSERVER.md`, backup/restore runbook.
 - прогон baseline TaskMesh suites для доказательства отсутствия регрессий.
 
 Применимые ACC-OBS: **001, 003 (server part), 004, 005 (server part), 007,
-008, 011, 013–025**.
+008, 011, 013–025, 027–031**.
 
 Явно non-applicable до plugin/coordinator: **002, 006, 009, 010, 012, 026**, а
-также plugin/UI-части ACC-OBS-003/005/006 и любые проверки TUI, follow binding,
+также plugin/UI-части ACC-OBS-003/005/006 (серверные части 003/005/006
+применимы) и любые проверки TUI, follow binding,
 reviewer subagent и `task_review` pipeline.
 
 **Критерии:**

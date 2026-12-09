@@ -18,8 +18,10 @@
   отсутствует, и значение, равное пустой строке, кодируются одинаково.
 - Регистр не нормализуется observer'ом: компоненты берутся в том виде, в каком
   их отдаёт TaskMesh view.
-- Формат **MUST** вычисляться в коде observer'а (Go), а не через PostgreSQL
-  `DEFAULT`, `nextval`, `gen_random_uuid()` или другой DB-side генератор.
+- `event_key`, `result_key` и `event_id` **MUST** вычисляться в коде observer'а
+  (Go), а не через PostgreSQL `DEFAULT`, `gen_random_uuid()` или другой DB-side
+  генератор. Cursor-последовательности MAY использовать PostgreSQL
+  `BIGSERIAL`/`nextval`.
 - Точный формат не меняет свойства уникальности SPEC: один state fingerprint
   даёт один `event_key`, разные fingerprint'ы — разные ключи.
 
@@ -48,8 +50,9 @@
 - `head_commit` не сокращается: `abc1234` запрещён, нужен полный SHA.
 - `tasks.updated_at`, `task_updated_at`, `source_cursor`, `attempt`,
   `created_at` и observer-`updated_at` в ключ не входят.
-- Ключ не содержит версии в строке. Метка «v1» — версия этого документа; смена
-  формата допускается только если она сохраняет свойства уникальности SPEC.
+- Ключ не содержит версии в строке. Метка «v1» — версия этого документа.
+  Формат v1 заморожен после первого deploy: изменение — breaking migration с
+  пересчётом и дедупликацией существующих ключей; в v1 оно не допускается.
 
 ## 3. `result_key` v1
 
@@ -91,26 +94,35 @@ event_id = UUIDv5(namespace, event_key)
 |---|---|---|---|
 | `event_cursor` | `evt1_` | `{"seq":<int64>}` | монотонная последовательность событий |
 | `delivery_cursor` | `dlv1_` | `{"seq":<int64>}` | монотонная последовательность мутаций delivery |
-| `snapshot_cursor` | `snp1_` | `{"v":<snapshot_version>,"u":"<RFC3339Nano UTC>","t":"<task_id>","f":"<filter_key>"}` | позиция внутри версии snapshot |
+| `snapshot_cursor` | `snp1_` | `{"v":<snapshot_version>,"c":"<consumer_id>","u":"<RFC3339Nano UTC>","t":"<task_id>","f":"<filter_key>"}` | позиция внутри версии snapshot |
 | `read_cursor` | `src1_` | `{"cursor":"<TaskMesh source cursor>"}` | durable позиция audit stream; не отдаётся consumer'у |
 
 Правила:
 
 - `base64url` — без padding (`-` и `_` вместо `+` и `/`).
-- `snapshot_cursor` содержит `snapshot_version`, `updated_at`, `task_id` и
-  filter binding. Cursor другой версии, истёкшей версии или другого
-  `filter_key` — `invalid_request`.
+- `snapshot_cursor` содержит `snapshot_version`, `consumer_id`, `updated_at`,
+  `task_id` и filter binding. Cursor другого consumer'а, другой версии,
+  истёкшей версии или другого `filter_key` — `invalid_request`.
 - `delivery_cursor` отражает мутации, а не только INSERT. `pending → delivered`,
   ack, supersede и `expired` получают новый cursor. `delivery_id` и `event_key`
   не меняются.
-- `next_delivery_cursor = null` означает конец страницы, а не сброс durable
-  cursor клиента.
+- `delivery_cursor` — нижняя граница `mutation_seq`: валиден любой
+  неотрицательный `seq`, даже если строк с ним уже нет; malformed cursor,
+  чужой тип или отрицательный `seq` — `invalid_request`.
+- `next_delivery_cursor = null` означает конец выборки (элементов больше нет), а
+  не сброс durable cursor клиента.
 - `event_cursor`, `delivery_cursor`, `snapshot_cursor` и `read_cursor`
   невзаимозаменяемы. Cursor с чужим префиксом — `invalid_request`.
 - `source_cursor` события не является observer-cursor'ом: это provenance из
   TaskMesh audit либо детерминированный snapshot-ключ. Для snapshot-варианта
-  используется `snap1_` + base64url(`{"t":"<task_id>","u":"<RFC3339Nano UTC>"}`);
+  используется `srcsnap1_` + base64url(`{"t":"<task_id>","u":"<RFC3339Nano UTC>"}`);
   `source_cursor` в `event_key` не входит.
+
+Пример `snapshot_cursor` (payload до base64url):
+
+```json
+{"v":42,"c":"cns_7f1e","u":"2026-12-08T10:15:28.123456789Z","t":"11111111-1111-4111-8111-111111111111","f":"0f1c9e8b7a6d5c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a291807f6e5d4c3"}
+```
 
 ### 5.1. `filter_key` для snapshot
 
@@ -124,8 +136,11 @@ project=<uuid|*>;status=<sorted csv|*>;limit=<int>
 - `*` означает отсутствие фильтра.
 - `limit` входит в binding: смена `limit` при переданном `snapshot_cursor`
   возвращает `invalid_request`, а не новую страницу.
-- `filter_key` хешируется вместе с версией; клиент получает его только внутри
-  opaque `snapshot_cursor`.
+- `consumer_id` в `filter_key` не входит: consumer — отдельная колонка
+  `observer_snapshots.consumer_id` и отдельный компонент `"c"` в cursor'е.
+- `filter_key` — SHA-256 hash canonical-строки выше в lowercase hex (64
+  символа). В `observer_snapshots.filter_key` и в cursor-компоненте `"f"`
+  хранится только hash, не исходная строка.
 
 ## 6. Test vectors
 
@@ -149,7 +164,7 @@ event_id   = 560cfa76-7da4-58ce-8069-e88213c6978b
 result_key = 11111111-1111-4111-8111-111111111111|22222222-2222-4222-8222-222222222222|7|abcdef0123456789abcdef0123456789abcdef01
 ```
 
-Audit event и snapshot, найденные по отдельности, обязаны дать этот же
+Audit event и snapshot, найденные по отдельности, обязаны дать этот же `run_id`,
 `event_key` и `event_id`.
 
 Изменение `tasks.updated_at`, `source_cursor`, `attempt` или
@@ -170,8 +185,10 @@ event_key = 33333333-3333-4333-8333-333333333333||cancelled||
 event_id  = 94af2792-e433-51af-9256-b99f4972d63f
 ```
 
-Двойной разделитель и пустой хвост — canonical empty, а не ошибка. `cancelled`
-без Run не подставляет `run_id`/`head_commit` прежнего `succeeded` Run.
+Двойной разделитель и пустой хвост — canonical empty, а не ошибка. Если
+`task.cancelled` audit record существует, но `run_id` в нём null, результат
+тот же: `run_id`, revision и Git metadata равны null. `cancelled` без Run не
+подставляет `run_id`/`head_commit` прежнего `succeeded` Run.
 
 ### 6.2. Отрицательные
 
@@ -202,12 +219,17 @@ event_id  = 1c83dc12-5bea-5361-bbc8-ff7b60d9ffa0
   невалидный ключ;
 - `delivery_cursor` передан в `GET /tasks?snapshot_cursor=...` — `invalid_request`;
 - `event_cursor` передан как `delivery_cursor` — `invalid_request`;
-- `snapshot_cursor` другой версии или другого `filter_key` — `invalid_request`;
-- `snapshot_cursor` после `expires_at` версии — `invalid_request`.
+- `snapshot_cursor` другой версии, другого `filter_key` или чужого
+  `consumer_id` — `invalid_request`;
+- `snapshot_cursor` после `expires_at` версии — `invalid_request`;
+- `delivery_cursor` с несуществующим, но неотрицательным `seq` — валидная
+  нижняя граница и пустой результат, а не ошибка;
+- `delivery_cursor` с отрицательным `seq` или malformed payload —
+  `invalid_request`.
 
 ## 7. Ограничения
 
 Эти notes фиксируют выбранный формат. Они не расширяют non-goals, не добавляют
-новых полей события и не меняют требования EVT-001…EVT-013, STORE-001…STORE-022
+новых полей события и не меняют требования EVT-001…EVT-013, STORE-001…STORE-023
 и API-001…API-029. Имена и сигнатуры OpenCode V2 plugin SDK сюда не входят и
 проверяются при реализации plugin'а.
