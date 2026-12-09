@@ -383,7 +383,7 @@ func tamperSnapshotVersion(t *testing.T, cursor string, delta int64) string {
 func TestAPIAckIdempotency(t *testing.T) {
 	f := newObserverFixture(t)
 	server, store := startAPI(t, f, nil)
-	consumer, token := newAPIConsumer(t, store, "acker", uuid.MustParse(fixtureProject))
+	_, token := newAPIConsumer(t, store, "acker", uuid.MustParse(fixtureProject))
 
 	const taskID = "10000000-0000-4000-8000-000000000002"
 	const runID = "20000000-0000-4000-8000-000000000002"
@@ -467,7 +467,6 @@ func TestAPIAckIdempotency(t *testing.T) {
 	if journalCount(t, f.h, deliveryID) != journalBefore+1 {
 		t.Fatal("a repeat ack of an acked delivery created a journal row")
 	}
-	_ = consumer
 }
 
 // TestAPIAckStateErrors verifies expired and superseded deliveries and the
@@ -642,7 +641,7 @@ func TestAPINoDuplicatesAndSecrets(t *testing.T) {
 
 	f := newObserverFixture(t)
 	server, store := startAPI(t, f, logger)
-	consumer, token := newAPIConsumer(t, store, "dedup", uuid.MustParse(fixtureProject))
+	_, token := newAPIConsumer(t, store, "dedup", uuid.MustParse(fixtureProject))
 
 	const taskID = "50000000-0000-4000-8000-000000000001"
 	const runID = "60000000-0000-4000-8000-000000000001"
@@ -679,7 +678,6 @@ func TestAPINoDuplicatesAndSecrets(t *testing.T) {
 	if strings.Contains(logs.String(), token) {
 		t.Fatal("the structured log contains the raw bearer token")
 	}
-	_ = consumer
 }
 
 // TestAPINoSubscriptionNoDelivery verifies ACC-OBS-018 on the server side: an
