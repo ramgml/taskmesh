@@ -1,0 +1,719 @@
+//go:build integration
+
+package observer_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	observerauth "github.com/taskmesh/taskmesh/internal/observer/auth"
+	"github.com/taskmesh/taskmesh/internal/observer/httpapi"
+	"github.com/taskmesh/taskmesh/internal/observer/reconcile"
+	"github.com/taskmesh/taskmesh/internal/observer/snapshots"
+	obspostgres "github.com/taskmesh/taskmesh/internal/observer/store/postgres"
+	"github.com/taskmesh/taskmesh/internal/observer/testkit"
+)
+
+// startAPI builds the public listener handler against the fixture database.
+func startAPI(t *testing.T, f *observerFixture, logger *slog.Logger) (*httptest.Server, *observerauth.Store) {
+	t.Helper()
+
+	store := runtimeStore(t, f.h, logger)
+	handler := httpapi.NewPublicHandler(httpapi.PublicOptions{
+		Auth: store,
+		Snapshots: snapshots.New(f.h.Pool, snapshots.Options{
+			Schema: "public",
+			TTL:    time.Hour,
+		}),
+		Deliveries:   obspostgres.NewAPI(f.h.Pool),
+		SnapshotTail: obspostgres.NewAPI(f.h.Pool),
+		Logger:       logger,
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	return server, store
+}
+
+// newAPIConsumer creates a consumer with an explicit allowlist and a
+// review_ready subscription for every project.
+func newAPIConsumer(t *testing.T, store *observerauth.Store, name string,
+	projects ...uuid.UUID) (observerauth.Consumer, string) {
+	t.Helper()
+
+	subscriptions := make([]observerauth.SubscriptionOptions, 0, len(projects))
+	for _, project := range projects {
+		subscriptions = append(subscriptions, observerauth.SubscriptionOptions{
+			ProjectID:  project,
+			EventTypes: observerauth.DefaultEventTypes,
+		})
+	}
+	result, err := store.Bootstrap(context.Background(), observerauth.BootstrapOptions{
+		DisplayName:   name,
+		Projects:      projects,
+		Subscriptions: subscriptions,
+	})
+	if err != nil {
+		t.Fatalf("Bootstrap(%s): %v", name, err)
+	}
+	return result.Consumer, result.Token
+}
+
+type httpResult struct {
+	Status int
+	Body   []byte
+}
+
+func apiRequest(t *testing.T, server *httptest.Server, method, path, token, body string) httpResult {
+	t.Helper()
+
+	request, err := http.NewRequest(method, server.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("new request %s %s: %v", method, path, err)
+	}
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	if body != "" {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer response.Body.Close()
+	payload, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("read %s %s: %v", method, path, err)
+	}
+	return httpResult{Status: response.StatusCode, Body: payload}
+}
+
+func decodeJSON(t *testing.T, result httpResult, dst any) {
+	t.Helper()
+	if err := json.Unmarshal(result.Body, dst); err != nil {
+		t.Fatalf("decode %q: %v", result.Body, err)
+	}
+}
+
+type eventPayload struct {
+	EventID     string  `json:"event_id"`
+	EventKey    string  `json:"event_key"`
+	EventType   string  `json:"event_type"`
+	ProjectID   string  `json:"project_id"`
+	TaskID      string  `json:"task_id"`
+	TaskTitle   string  `json:"task_title"`
+	Status      string  `json:"status"`
+	HeadCommit  *string `json:"head_commit"`
+	ProjectName string  `json:"project_name"`
+}
+
+type deliveryPayload struct {
+	DeliveryID     string       `json:"delivery_id"`
+	DeliveryCursor string       `json:"delivery_cursor"`
+	Status         string       `json:"status"`
+	DeliveredAt    *string      `json:"delivered_at"`
+	SupersededAt   *string      `json:"superseded_at"`
+	Event          eventPayload `json:"event"`
+}
+
+type deliveryListPayload struct {
+	Deliveries         []deliveryPayload `json:"deliveries"`
+	NextDeliveryCursor *string           `json:"next_delivery_cursor"`
+}
+
+type snapshotItemPayload struct {
+	EventID       string  `json:"event_id"`
+	EventKey      string  `json:"event_key"`
+	EventType     string  `json:"event_type"`
+	ProjectID     string  `json:"project_id"`
+	ProjectName   string  `json:"project_name"`
+	TaskID        string  `json:"task_id"`
+	TaskTitle     string  `json:"task_title"`
+	Status        string  `json:"status"`
+	ReviewedRunID *string `json:"reviewed_run_id"`
+	RunID         *string `json:"run_id"`
+	HeadCommit    *string `json:"head_commit"`
+}
+
+type snapshotPayload struct {
+	SnapshotVersion    int64                 `json:"snapshot_version"`
+	NextSnapshotCursor *string               `json:"next_snapshot_cursor"`
+	Tasks              []snapshotItemPayload `json:"tasks"`
+}
+
+func seedReviewState(f *observerFixture, t *testing.T, taskID, runID, projectID, head string,
+	updatedAt time.Time) {
+	t.Helper()
+	f.h.SeedTask(testkit.TaskSeed{
+		ID: taskID, ProjectID: projectID, Status: "review", ReviewPolicy: "required",
+		Revision: 8, UpdatedAt: updatedAt,
+	})
+	f.seedRunWithGit(t, runID, taskID, 1, 7, head)
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID:    taskID,
+		RunID:     runID,
+		Type:      "task.reviewed",
+		Data:      map[string]any{"status": "review", "revision": 8},
+		CreatedAt: updatedAt,
+	})
+}
+
+func pollOnce(f *observerFixture, t *testing.T) {
+	t.Helper()
+	engine := reconcile.New(f.h.Pool, reconcile.Options{Schema: "public", BatchSize: 50})
+	if _, err := engine.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll(): %v", err)
+	}
+}
+
+func deliveryRow(t *testing.T, h *testkit.Harness, deliveryID string) (string, int64, *time.Time) {
+	t.Helper()
+	var status string
+	var cursor int64
+	var deliveredAt *time.Time
+	if err := h.Pool.QueryRow(context.Background(),
+		`SELECT status, delivery_cursor, delivered_at
+		 FROM observer.observer_deliveries WHERE delivery_id = $1`, deliveryID).
+		Scan(&status, &cursor, &deliveredAt); err != nil {
+		t.Fatalf("read delivery %s: %v", deliveryID, err)
+	}
+	return status, cursor, deliveredAt
+}
+
+func journalCount(t *testing.T, h *testkit.Harness, deliveryID string) int {
+	t.Helper()
+	var count int
+	if err := h.Pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM observer.observer_delivery_mutations WHERE delivery_id = $1`,
+		deliveryID).Scan(&count); err != nil {
+		t.Fatalf("count mutations of %s: %v", deliveryID, err)
+	}
+	return count
+}
+
+func auditCount(t *testing.T, h *testkit.Harness) int {
+	t.Helper()
+	return h.CountRows("observer.observer_audit")
+}
+
+// TestAPIDeliveriesReadReceipt verifies API-014/STORE-004: issuing a delivery
+// moves pending to delivered without a journal row and without a new cursor,
+// and a repeated GET is idempotent per delivery.
+func TestAPIDeliveriesReadReceipt(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	consumer, token := newAPIConsumer(t, store, "reader", uuid.MustParse(fixtureProject))
+
+	const taskID = "10000000-0000-4000-8000-000000000001"
+	const runID = "20000000-0000-4000-8000-000000000001"
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	seedReviewState(f, t, taskID, runID, fixtureProject, fixtureHeadA, base)
+	pollOnce(f, t)
+
+	var deliveryID string
+	var initialCursor int64
+	if err := f.h.Pool.QueryRow(context.Background(),
+		`SELECT delivery_id, delivery_cursor FROM observer.observer_deliveries
+		 WHERE consumer_id = $1`, consumer.ID).Scan(&deliveryID, &initialCursor); err != nil {
+		t.Fatalf("read the seeded delivery: %v", err)
+	}
+	beforeJournal := journalCount(t, f.h, deliveryID)
+
+	first := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath, token, "")
+	if first.Status != http.StatusOK {
+		t.Fatalf("GET deliveries = %d: %s", first.Status, first.Body)
+	}
+	var page deliveryListPayload
+	decodeJSON(t, first, &page)
+	if len(page.Deliveries) != 1 {
+		t.Fatalf("deliveries = %d, want 1", len(page.Deliveries))
+	}
+	if page.Deliveries[0].DeliveryID != deliveryID {
+		t.Fatalf("delivery id = %q, want %q", page.Deliveries[0].DeliveryID, deliveryID)
+	}
+	if page.Deliveries[0].Status != "delivered" {
+		t.Fatalf("status = %q, want delivered", page.Deliveries[0].Status)
+	}
+	if page.Deliveries[0].DeliveredAt == nil {
+		t.Fatal("delivered_at is null after the read receipt")
+	}
+	if page.NextDeliveryCursor != nil {
+		t.Fatalf("next_delivery_cursor = %v, want null", *page.NextDeliveryCursor)
+	}
+	if page.Deliveries[0].Event.EventID == "" || page.Deliveries[0].Event.EventKey == "" {
+		t.Fatal("the nested event has no identity")
+	}
+
+	status, cursor, deliveredAt := deliveryRow(t, f.h, deliveryID)
+	if status != "delivered" || deliveredAt == nil {
+		t.Fatalf("stored status = %q, delivered_at = %v", status, deliveredAt)
+	}
+	if cursor != initialCursor {
+		t.Fatalf("read receipt moved delivery_cursor: %d -> %d", initialCursor, cursor)
+	}
+	if got := journalCount(t, f.h, deliveryID); got != beforeJournal {
+		t.Fatalf("read receipt added a journal row: %d -> %d", beforeJournal, got)
+	}
+
+	second := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath, token, "")
+	var repeated deliveryListPayload
+	decodeJSON(t, second, &repeated)
+	if len(repeated.Deliveries) != 1 || repeated.Deliveries[0].DeliveryID != deliveryID {
+		t.Fatalf("repeated GET returned a different delivery set: %+v", repeated.Deliveries)
+	}
+	if got := f.h.CountRows("observer.observer_deliveries"); got != 1 {
+		t.Fatalf("deliveries = %d, want 1", got)
+	}
+}
+
+// TestAPIDeliveriesPagination verifies the keyset page and cursor separation
+// (API-015, ACC-OBS-025, ACC-OBS-029).
+func TestAPIDeliveriesPagination(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	_, token := newAPIConsumer(t, store, "pager", uuid.MustParse(fixtureProject))
+
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 3; i++ {
+		taskID := uuid.NewString()
+		runID := uuid.NewString()
+		head := strings.Repeat("a", 39) + string(rune('0'+i))
+		seedReviewState(f, t, taskID, runID, fixtureProject, head, base.Add(time.Duration(i)*time.Second))
+	}
+	pollOnce(f, t)
+
+	first := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath+"?limit=2", token, "")
+	var page deliveryListPayload
+	decodeJSON(t, first, &page)
+	if len(page.Deliveries) != 2 || page.NextDeliveryCursor == nil {
+		t.Fatalf("first page = %d deliveries, next = %v", len(page.Deliveries), page.NextDeliveryCursor)
+	}
+
+	second := apiRequest(t, server, http.MethodGet,
+		httpapi.DeliveriesPath+"?limit=2&after="+*page.NextDeliveryCursor, token, "")
+	var next deliveryListPayload
+	decodeJSON(t, second, &next)
+	if len(next.Deliveries) != 1 || next.NextDeliveryCursor != nil {
+		t.Fatalf("second page = %d deliveries, next = %v", len(next.Deliveries), next.NextDeliveryCursor)
+	}
+	seen := map[string]bool{}
+	for _, delivery := range append(page.Deliveries, next.Deliveries...) {
+		if seen[delivery.DeliveryID] {
+			t.Fatalf("delivery %s was returned twice", delivery.DeliveryID)
+		}
+		seen[delivery.DeliveryID] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("paged deliveries = %d, want 3", len(seen))
+	}
+
+	// A syntactically valid cursor with a sequence that no longer exists is a
+	// valid lower bound (API-015).
+	empty := apiRequest(t, server, http.MethodGet,
+		httpapi.DeliveriesPath+"?after=dlv1_"+encodeSeq(t, 999999), token, "")
+	var emptyPage deliveryListPayload
+	decodeJSON(t, empty, &emptyPage)
+	if empty.Status != http.StatusOK || len(emptyPage.Deliveries) != 0 {
+		t.Fatalf("unknown sequence = %d, deliveries = %d", empty.Status, len(emptyPage.Deliveries))
+	}
+
+	// A cursor of another type is invalid_request.
+	wrongType := apiRequest(t, server, http.MethodGet,
+		httpapi.DeliveriesPath+"?after=evt1_"+encodeSeq(t, 1), token, "")
+	if wrongType.Status != http.StatusBadRequest ||
+		!strings.Contains(string(wrongType.Body), `"code":"invalid_request"`) {
+		t.Fatalf("wrong cursor type = %d: %s", wrongType.Status, wrongType.Body)
+	}
+}
+
+// encodeSeq builds the base64url JSON sequence payload used by tests to build
+// a syntactically valid unknown sequence.
+func encodeSeq(t *testing.T, seq int64) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]int64{"seq": seq})
+	if err != nil {
+		t.Fatalf("encode seq: %v", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// tamperSnapshotVersion decodes a valid snapshot cursor, rewrites its version
+// and re-encodes it. The result is well formed but points to an unknown
+// version.
+func tamperSnapshotVersion(t *testing.T, cursor string, delta int64) string {
+	t.Helper()
+	const prefix = "snp1_"
+	if !strings.HasPrefix(cursor, prefix) {
+		t.Fatalf("cursor %q has no %s prefix", cursor, prefix)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cursor[len(prefix):])
+	if err != nil {
+		t.Fatalf("decode cursor: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("decode cursor JSON: %v", err)
+	}
+	version, ok := payload["v"].(float64)
+	if !ok {
+		t.Fatalf("cursor payload has no version: %v", payload)
+	}
+	payload["v"] = int64(version) + delta
+	raw, err = json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("encode cursor JSON: %v", err)
+	}
+	return prefix + base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// TestAPIAckIdempotency verifies idempotent ack, replay before state checks,
+// the journal row and the idempotency conflict (ACC-OBS-014, ACC-OBS-029).
+func TestAPIAckIdempotency(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	consumer, token := newAPIConsumer(t, store, "acker", uuid.MustParse(fixtureProject))
+
+	const taskID = "10000000-0000-4000-8000-000000000002"
+	const runID = "20000000-0000-4000-8000-000000000002"
+	seedReviewState(f, t, taskID, runID, fixtureProject, fixtureHeadB,
+		time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC))
+	pollOnce(f, t)
+
+	page := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath, token, "")
+	var list deliveryListPayload
+	decodeJSON(t, page, &list)
+	if len(list.Deliveries) != 1 {
+		t.Fatalf("deliveries = %d, want 1", len(list.Deliveries))
+	}
+	deliveryID := list.Deliveries[0].DeliveryID
+	_, cursorBefore, _ := deliveryRow(t, f.h, deliveryID)
+	journalBefore := journalCount(t, f.h, deliveryID)
+
+	ackPath := httpapi.DeliveriesPath + "/" + deliveryID + "/ack"
+	first := apiRequest(t, server, http.MethodPost, ackPath, token, `{"request_key":"ack-1"}`)
+	if first.Status != http.StatusOK {
+		t.Fatalf("ack = %d: %s", first.Status, first.Body)
+	}
+	status, cursorAfter, _ := deliveryRow(t, f.h, deliveryID)
+	if status != "acked" {
+		t.Fatalf("status = %q, want acked", status)
+	}
+	if cursorAfter <= cursorBefore {
+		t.Fatalf("ack did not advance delivery_cursor: %d -> %d", cursorBefore, cursorAfter)
+	}
+	if journalCount(t, f.h, deliveryID) != journalBefore+1 {
+		t.Fatal("ack did not append exactly one journal row")
+	}
+	auditAfterFirst := auditCount(t, f.h)
+
+	replay := apiRequest(t, server, http.MethodPost, ackPath, token, `{"request_key":"ack-1"}`)
+	if replay.Status != http.StatusOK || string(replay.Body) != string(first.Body) {
+		t.Fatalf("replay = %d %s, want the stored %s", replay.Status, replay.Body, first.Body)
+	}
+	if journalCount(t, f.h, deliveryID) != journalBefore+1 {
+		t.Fatal("idempotent replay created a second journal row")
+	}
+	if auditCount(t, f.h) != auditAfterFirst {
+		t.Fatal("idempotent replay wrote a second audit row")
+	}
+	if _, cursorReplay, _ := deliveryRow(t, f.h, deliveryID); cursorReplay != cursorAfter {
+		t.Fatal("idempotent replay moved delivery_cursor")
+	}
+
+	// Same key, another delivery is an idempotency conflict.
+	otherTask := "10000000-0000-4000-8000-000000000003"
+	otherRun := "20000000-0000-4000-8000-000000000003"
+	seedReviewState(f, t, otherTask, otherRun, fixtureProject, fixtureHeadA,
+		time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	pollOnce(f, t)
+	all := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath, token, "")
+	var after deliveryListPayload
+	decodeJSON(t, all, &after)
+	var otherID string
+	for _, delivery := range after.Deliveries {
+		if delivery.DeliveryID != deliveryID {
+			otherID = delivery.DeliveryID
+		}
+	}
+	if otherID == "" {
+		t.Fatal("the second delivery is missing")
+	}
+	conflict := apiRequest(t, server, http.MethodPost,
+		httpapi.DeliveriesPath+"/"+otherID+"/ack", token, `{"request_key":"ack-1"}`)
+	if conflict.Status != http.StatusConflict ||
+		!strings.Contains(string(conflict.Body), `"code":"idempotency_conflict"`) {
+		t.Fatalf("conflict = %d: %s", conflict.Status, conflict.Body)
+	}
+
+	// A fresh key on an already acked delivery returns acked without a
+	// second mutation.
+	repeat := apiRequest(t, server, http.MethodPost, ackPath, token, `{"request_key":"ack-2"}`)
+	if repeat.Status != http.StatusOK ||
+		!strings.Contains(string(repeat.Body), `"status":"acked"`) {
+		t.Fatalf("repeat ack = %d: %s", repeat.Status, repeat.Body)
+	}
+	if journalCount(t, f.h, deliveryID) != journalBefore+1 {
+		t.Fatal("a repeat ack of an acked delivery created a journal row")
+	}
+	_ = consumer
+}
+
+// TestAPIAckStateErrors verifies expired and superseded deliveries and the
+// ownership rules (API-017, OBSSEC-003).
+func TestAPIAckStateErrors(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	_, token := newAPIConsumer(t, store, "owner", uuid.MustParse(fixtureProject))
+	_, otherToken := newAPIConsumer(t, store, "stranger", uuid.MustParse(fixtureProject))
+
+	const taskID = "10000000-0000-4000-8000-000000000004"
+	const runID = "20000000-0000-4000-8000-000000000004"
+	seedReviewState(f, t, taskID, runID, fixtureProject, fixtureHeadA,
+		time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC))
+	pollOnce(f, t)
+
+	page := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath, token, "")
+	var list deliveryListPayload
+	decodeJSON(t, page, &list)
+	if len(list.Deliveries) != 1 {
+		t.Fatalf("deliveries = %d, want 1", len(list.Deliveries))
+	}
+	deliveryID := list.Deliveries[0].DeliveryID
+
+	foreign := apiRequest(t, server, http.MethodPost,
+		httpapi.DeliveriesPath+"/"+deliveryID+"/ack", otherToken, `{"request_key":"k-foreign"}`)
+	if foreign.Status != http.StatusForbidden {
+		t.Fatalf("foreign ack = %d: %s", foreign.Status, foreign.Body)
+	}
+	missing := apiRequest(t, server, http.MethodPost,
+		httpapi.DeliveriesPath+"/dlv_missing/ack", token, `{"request_key":"k-missing"}`)
+	if missing.Status != http.StatusNotFound {
+		t.Fatalf("missing delivery ack = %d: %s", missing.Status, missing.Body)
+	}
+
+	// A superseded delivery may be acked for inbox cleanup.
+	f.h.Exec(`UPDATE observer.observer_deliveries
+		SET superseded_at = now(), superseded_reason = 'state_changed'
+		WHERE delivery_id = $1`, deliveryID)
+	superseded := apiRequest(t, server, http.MethodPost,
+		httpapi.DeliveriesPath+"/"+deliveryID+"/ack", token, `{"request_key":"k-superseded"}`)
+	if superseded.Status != http.StatusOK {
+		t.Fatalf("superseded ack = %d: %s", superseded.Status, superseded.Body)
+	}
+
+	// An expired delivery is invalid_request with details.reason.
+	f.h.Exec(`UPDATE observer.observer_deliveries
+		SET status = 'expired', acked_at = NULL WHERE delivery_id = $1`, deliveryID)
+	expired := apiRequest(t, server, http.MethodPost,
+		httpapi.DeliveriesPath+"/"+deliveryID+"/ack", token, `{"request_key":"k-expired"}`)
+	if expired.Status != http.StatusBadRequest {
+		t.Fatalf("expired ack = %d: %s", expired.Status, expired.Body)
+	}
+	var envelope struct {
+		Code    string         `json:"code"`
+		Details map[string]any `json:"details"`
+	}
+	decodeJSON(t, expired, &envelope)
+	if envelope.Code != "invalid_request" || envelope.Details["reason"] != "expired" {
+		t.Fatalf("expired envelope = %+v", envelope)
+	}
+}
+
+// TestAPISnapshotVersioningAndBindings verifies the versioned snapshot, the
+// filter binding and the consumer binding (API-012/API-013, ACC-OBS-028).
+func TestAPISnapshotVersioningAndBindings(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	_, token := newAPIConsumer(t, store, "snapshotter", uuid.MustParse(fixtureProject))
+	_, otherToken := newAPIConsumer(t, store, "snapshotter2", uuid.MustParse(fixtureProject))
+
+	base := time.Date(2026, 12, 8, 14, 0, 0, 0, time.UTC)
+	taskA1 := "30000000-0000-4000-8000-000000000001"
+	taskA2 := "30000000-0000-4000-8000-000000000002"
+	taskB := "30000000-0000-4000-8000-000000000003"
+	taskRunning := "30000000-0000-4000-8000-000000000004"
+	seedReviewState(f, t, taskA1, "40000000-0000-4000-8000-000000000001", fixtureProject, fixtureHeadA, base)
+	seedReviewState(f, t, taskA2, "40000000-0000-4000-8000-000000000002", fixtureProject, fixtureHeadB, base.Add(time.Second))
+	seedReviewState(f, t, taskB, "40000000-0000-4000-8000-000000000003", fixtureSecondProject, fixtureHeadA, base.Add(2*time.Second))
+	// A non-actionable status never appears in a snapshot response.
+	f.h.SeedTask(testkit.TaskSeed{
+		ID: taskRunning, ProjectID: fixtureProject, Status: "running",
+		UpdatedAt: base.Add(3 * time.Second),
+	})
+	pollOnce(f, t)
+
+	first := apiRequest(t, server, http.MethodGet, httpapi.TasksPath+"?limit=1", token, "")
+	if first.Status != http.StatusOK {
+		t.Fatalf("GET tasks = %d: %s", first.Status, first.Body)
+	}
+	var page snapshotPayload
+	decodeJSON(t, first, &page)
+	if page.SnapshotVersion <= 0 {
+		t.Fatalf("snapshot_version = %d", page.SnapshotVersion)
+	}
+	if len(page.Tasks) != 1 || page.NextSnapshotCursor == nil {
+		t.Fatalf("first page = %d tasks, next = %v", len(page.Tasks), page.NextSnapshotCursor)
+	}
+	for _, task := range page.Tasks {
+		if task.ProjectID != fixtureProject {
+			t.Fatalf("foreign project %s leaked into the snapshot", task.ProjectID)
+		}
+		if task.EventKey == "" || task.EventID == "" || task.ProjectName == "" {
+			t.Fatalf("snapshot item lacks event metadata: %+v", task)
+		}
+	}
+
+	second := apiRequest(t, server, http.MethodGet,
+		httpapi.TasksPath+"?limit=1&snapshot_cursor="+*page.NextSnapshotCursor, token, "")
+	var secondPage snapshotPayload
+	decodeJSON(t, second, &secondPage)
+	if secondPage.SnapshotVersion != page.SnapshotVersion {
+		t.Fatalf("second page changed the version: %d != %d",
+			secondPage.SnapshotVersion, page.SnapshotVersion)
+	}
+	if len(secondPage.Tasks) != 1 || secondPage.NextSnapshotCursor != nil {
+		t.Fatalf("second page = %d tasks, next = %v",
+			len(secondPage.Tasks), secondPage.NextSnapshotCursor)
+	}
+	seen := map[string]bool{}
+	for _, task := range append(page.Tasks, secondPage.Tasks...) {
+		if task.TaskID == taskB {
+			t.Fatal("a task of a project outside the allowlist was returned")
+		}
+		if task.TaskID == taskRunning {
+			t.Fatal("a non-actionable task status was returned")
+		}
+		seen[task.TaskID] = true
+	}
+	if len(seen) != 2 {
+		t.Fatalf("paged tasks = %d, want 2", len(seen))
+	}
+
+	// A changing filter binding is invalid_request.
+	changedLimit := apiRequest(t, server, http.MethodGet,
+		httpapi.TasksPath+"?limit=2&snapshot_cursor="+*page.NextSnapshotCursor, token, "")
+	if changedLimit.Status != http.StatusBadRequest {
+		t.Fatalf("changed limit = %d: %s", changedLimit.Status, changedLimit.Body)
+	}
+	changedStatus := apiRequest(t, server, http.MethodGet,
+		httpapi.TasksPath+"?limit=1&status=failed&snapshot_cursor="+*page.NextSnapshotCursor, token, "")
+	if changedStatus.Status != http.StatusBadRequest {
+		t.Fatalf("changed status = %d: %s", changedStatus.Status, changedStatus.Body)
+	}
+	// A cursor of another consumer is invalid_request even with the same
+	// filter.
+	foreignCursor := apiRequest(t, server, http.MethodGet,
+		httpapi.TasksPath+"?limit=1&snapshot_cursor="+*page.NextSnapshotCursor, otherToken, "")
+	if foreignCursor.Status != http.StatusBadRequest {
+		t.Fatalf("foreign cursor = %d: %s", foreignCursor.Status, foreignCursor.Body)
+	}
+	// An unknown or expired version is invalid_request.
+	forged := apiRequest(t, server, http.MethodGet,
+		httpapi.TasksPath+"?limit=1&snapshot_cursor="+tamperSnapshotVersion(t, *page.NextSnapshotCursor, 1000), token, "")
+	if forged.Status != http.StatusBadRequest {
+		t.Fatalf("unknown version = %d: %s", forged.Status, forged.Body)
+	}
+	// A project outside the allowlist is forbidden.
+	forbiddenProject := apiRequest(t, server, http.MethodGet,
+		httpapi.TasksPath+"?project_id="+fixtureSecondProject, token, "")
+	if forbiddenProject.Status != http.StatusForbidden {
+		t.Fatalf("foreign project filter = %d: %s", forbiddenProject.Status, forbiddenProject.Body)
+	}
+}
+
+// TestAPINoDuplicatesAndSecrets verifies deduplication across repeated polls,
+// ACC-OBS-016, and that responses and logs never contain the raw token
+// (ACC-OBS-004, ACC-OBS-013).
+func TestAPINoDuplicatesAndSecrets(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, logger)
+	consumer, token := newAPIConsumer(t, store, "dedup", uuid.MustParse(fixtureProject))
+
+	const taskID = "50000000-0000-4000-8000-000000000001"
+	const runID = "60000000-0000-4000-8000-000000000001"
+	seedReviewState(f, t, taskID, runID, fixtureProject, fixtureHeadA,
+		time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC))
+	pollOnce(f, t)
+	pollOnce(f, t)
+
+	if got := f.h.CountRows("observer.observer_deliveries"); got != 1 {
+		t.Fatalf("repeated poll created %d deliveries, want 1", got)
+	}
+	page := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath, token, "")
+	var list deliveryListPayload
+	decodeJSON(t, page, &list)
+	if len(list.Deliveries) != 1 {
+		t.Fatalf("deliveries = %d, want 1", len(list.Deliveries))
+	}
+	if list.Deliveries[0].Event.EventKey == "" {
+		t.Fatal("the delivery event has no event_key")
+	}
+
+	ackPath := httpapi.DeliveriesPath + "/" + list.Deliveries[0].DeliveryID + "/ack"
+	ack := apiRequest(t, server, http.MethodPost, ackPath, token,
+		`{"request_key":"`+token+`"}`)
+	if ack.Status != http.StatusOK {
+		t.Fatalf("ack = %d: %s", ack.Status, ack.Body)
+	}
+
+	for _, payload := range [][]byte{page.Body, ack.Body} {
+		if bytes.Contains(payload, []byte(token)) {
+			t.Fatal("a response body contains the raw bearer token")
+		}
+	}
+	if strings.Contains(logs.String(), token) {
+		t.Fatal("the structured log contains the raw bearer token")
+	}
+	_ = consumer
+}
+
+// TestAPINoSubscriptionNoDelivery verifies ACC-OBS-018 on the server side: an
+// allowlisted consumer without a subscription receives no delivery.
+func TestAPINoSubscriptionNoDelivery(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+
+	result, err := store.Bootstrap(context.Background(), observerauth.BootstrapOptions{
+		DisplayName: "unsubscribed",
+		Projects:    []uuid.UUID{uuid.MustParse(fixtureProject)},
+	})
+	if err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+
+	const taskID = "50000000-0000-4000-8000-000000000002"
+	const runID = "60000000-0000-4000-8000-000000000002"
+	seedReviewState(f, t, taskID, runID, fixtureProject, fixtureHeadB,
+		time.Date(2026, 12, 8, 16, 0, 0, 0, time.UTC))
+	pollOnce(f, t)
+
+	if got := f.h.CountRows("observer.observer_events"); got != 1 {
+		t.Fatalf("events = %d, want 1", got)
+	}
+	page := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath, result.Token, "")
+	var list deliveryListPayload
+	decodeJSON(t, page, &list)
+	if len(list.Deliveries) != 0 {
+		t.Fatalf("an unsubscribed consumer received %d deliveries", len(list.Deliveries))
+	}
+}
+
+// base64RawURL is a helper shared by the tests that build a cursor payload.
+func base64RawURL(raw []byte) string {
+	return base64.RawURLEncoding.EncodeToString(raw)
+}

@@ -155,3 +155,55 @@ func TestLoadRejectsRelativeAdminSocket(t *testing.T) {
 		t.Fatalf("LoadFrom with a relative admin socket = %v", err)
 	}
 }
+
+func TestLoadRuntimeDefaults(t *testing.T) {
+	cfg, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+		"TASKMESH_OBSERVER_DATABASE_DSN": "postgres://observer@127.0.0.1/taskmesh",
+	}))
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if cfg.Poll.Interval != 5*time.Second || cfg.Poll.Batch != 100 {
+		t.Fatalf("poll defaults = %s/%d", cfg.Poll.Interval, cfg.Poll.Batch)
+	}
+	if cfg.API.BodyLimitBytes != 65536 || cfg.API.RateLimitPerMinute != 600 {
+		t.Fatalf("api defaults = %d/%d", cfg.API.BodyLimitBytes, cfg.API.RateLimitPerMinute)
+	}
+}
+
+func TestLoadRuntimeSettings(t *testing.T) {
+	cfg, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+		"TASKMESH_OBSERVER_DATABASE_DSN":          "postgres://observer@127.0.0.1/taskmesh",
+		"TASKMESH_OBSERVER_POLL_INTERVAL":         "2s",
+		"TASKMESH_OBSERVER_POLL_BATCH":            "250",
+		"TASKMESH_OBSERVER_BODY_LIMIT_BYTES":      "131072",
+		"TASKMESH_OBSERVER_RATE_LIMIT_PER_MINUTE": "120",
+	}))
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if cfg.Poll.Interval != 2*time.Second || cfg.Poll.Batch != 250 {
+		t.Fatalf("poll = %s/%d", cfg.Poll.Interval, cfg.Poll.Batch)
+	}
+	if cfg.API.BodyLimitBytes != 131072 || cfg.API.RateLimitPerMinute != 120 {
+		t.Fatalf("api = %d/%d", cfg.API.BodyLimitBytes, cfg.API.RateLimitPerMinute)
+	}
+}
+
+func TestLoadRuntimeSettingsBounds(t *testing.T) {
+	cases := map[string]string{
+		"TASKMESH_OBSERVER_POLL_INTERVAL":         "0s",
+		"TASKMESH_OBSERVER_POLL_BATCH":            "0",
+		"TASKMESH_OBSERVER_BODY_LIMIT_BYTES":      "262145",
+		"TASKMESH_OBSERVER_RATE_LIMIT_PER_MINUTE": "0",
+	}
+	for name, value := range cases {
+		_, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+			"TASKMESH_OBSERVER_DATABASE_DSN": "postgres://observer@127.0.0.1/taskmesh",
+			name:                             value,
+		}))
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Fatalf("LoadFrom with %s=%s = %v", name, value, err)
+		}
+	}
+}
