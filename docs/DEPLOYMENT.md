@@ -205,8 +205,10 @@ taskmesh-observer admin subscription remove --consumer-id "$CONSUMER_ID" --proje
 
 По умолчанию команда печатает plain text. Флаг `--json` включает стабильный
 JSON. Токен печатают только `bootstrap` и `rotate-token`, ровно один раз.
-Записи admin-операций содержат `consumer_id`, операцию и результат, но не
-токены.
+Каждая admin-операция пишет строку в `observer.observer_audit` в той же
+транзакции, что и сама операция. Строка содержит `consumer_id`, операцию,
+результат и hash канонических параметров; сырые токены и пароли в аудит не
+попадают. Дополнительно команда пишет redacted structured log.
 
 ## 5. Обратный прокси
 

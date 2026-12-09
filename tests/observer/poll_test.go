@@ -586,8 +586,12 @@ func TestPollPersistsRunTaskRevisionAboveInt32(t *testing.T) {
 	if err != nil {
 		t.Fatalf("current schema version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("observer schema version = %d, want 2", version)
+	expectedVersion, err := observerMigrate.ExpectedVersion()
+	if err != nil {
+		t.Fatalf("expected schema version: %v", err)
+	}
+	if version != expectedVersion {
+		t.Fatalf("observer schema version = %d, want %d", version, expectedVersion)
 	}
 	if err := observerMigrate.CheckVersion(ctx, f.h.Pool); err != nil {
 		t.Fatalf("CheckVersion(): %v", err)

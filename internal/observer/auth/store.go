@@ -2,9 +2,12 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -204,11 +207,17 @@ func (s *Store) Bootstrap(ctx context.Context, opts BootstrapOptions) (Bootstrap
 		created = append(created, result)
 	}
 
+	if err := s.audit(ctx, tx, consumerID, "bootstrap", "created",
+		auditHash(consumerID, displayName, projectAllowlistKey(projects),
+			subscriptionsKey(subscriptions))); err != nil {
+		return BootstrapResult{}, err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return BootstrapResult{}, fmt.Errorf("observer auth: commit bootstrap: %w", err)
 	}
 
-	s.audit(ctx, consumerID, "bootstrap", "created")
+	s.logAudit(ctx, consumerID, "bootstrap", "created")
 
 	return BootstrapResult{
 		Consumer: Consumer{
@@ -235,7 +244,13 @@ func (s *Store) RotateToken(ctx context.Context, consumerID string) (string, err
 		return "", err
 	}
 
-	tag, err := s.pool.Exec(ctx, `
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return "", fmt.Errorf("observer auth: begin rotate token: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
 		UPDATE observer.observer_consumers
 		SET token_hash = $2, token_prefix = $3, updated_at = now()
 		WHERE consumer_id = $1`, consumerID, hash, prefix)
@@ -246,7 +261,16 @@ func (s *Store) RotateToken(ctx context.Context, consumerID string) (string, err
 		return "", ErrNotFound
 	}
 
-	s.audit(ctx, consumerID, "rotate_token", "rotated")
+	if err := s.audit(ctx, tx, consumerID, "rotate_token", "rotated",
+		auditHash(consumerID)); err != nil {
+		return "", err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("observer auth: commit rotate token: %w", err)
+	}
+
+	s.logAudit(ctx, consumerID, "rotate_token", "rotated")
 	return token, nil
 }
 
@@ -280,11 +304,16 @@ func (s *Store) Revoke(ctx context.Context, consumerID string) (int, error) {
 		return 0, err
 	}
 
+	if err := s.audit(ctx, tx, consumerID, "revoke", "revoked",
+		auditHash(consumerID)); err != nil {
+		return 0, err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("observer auth: commit revoke: %w", err)
 	}
 
-	s.audit(ctx, consumerID, "revoke", "revoked")
+	s.logAudit(ctx, consumerID, "revoke", "revoked")
 	return expired, nil
 }
 
@@ -317,10 +346,15 @@ func (s *Store) AddProject(ctx context.Context, consumerID string, projectID uui
 		}
 	}
 
+	if err := s.audit(ctx, tx, consumerID, "allowlist", "added",
+		auditHash(consumerID, projectID.String())); err != nil {
+		return err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("observer auth: commit allowlist add: %w", err)
 	}
-	s.audit(ctx, consumerID, "allowlist_add", projectID.String())
+	s.logAudit(ctx, consumerID, "allowlist", "added")
 	return nil
 }
 
@@ -369,10 +403,15 @@ func (s *Store) RemoveProject(ctx context.Context, consumerID string, projectID 
 		return fmt.Errorf("observer auth: remove project: %w", err)
 	}
 
+	if err := s.audit(ctx, tx, consumerID, "allowlist", "removed",
+		auditHash(consumerID, projectID.String())); err != nil {
+		return err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("observer auth: commit allowlist remove: %w", err)
 	}
-	s.audit(ctx, consumerID, "allowlist_remove", projectID.String())
+	s.logAudit(ctx, consumerID, "allowlist", "removed")
 	return nil
 }
 
@@ -419,10 +458,15 @@ func (s *Store) AddSubscription(ctx context.Context, consumerID string, projectI
 		return fmt.Errorf("observer auth: add subscription: %w", err)
 	}
 
+	if err := s.audit(ctx, tx, consumerID, "subscription", "added",
+		auditHash(consumerID, projectID.String(), strings.Join(types, ","))); err != nil {
+		return err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("observer auth: commit subscription add: %w", err)
 	}
-	s.audit(ctx, consumerID, "subscription_add", projectID.String())
+	s.logAudit(ctx, consumerID, "subscription", "added")
 	return nil
 }
 
@@ -460,10 +504,15 @@ func (s *Store) RemoveSubscription(ctx context.Context, consumerID string, proje
 		return ErrNotFound
 	}
 
+	if err := s.audit(ctx, tx, consumerID, "subscription", "removed",
+		auditHash(consumerID, projectID.String())); err != nil {
+		return err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("observer auth: commit subscription remove: %w", err)
 	}
-	s.audit(ctx, consumerID, "subscription_remove", projectID.String())
+	s.logAudit(ctx, consumerID, "subscription", "removed")
 	return nil
 }
 
@@ -516,15 +565,30 @@ func (s *Store) Subscriptions(ctx context.Context, consumerID string) ([]Subscri
 	return out, nil
 }
 
-// audit records an administrative operation without any token value.
+// audit appends a durable administrative audit record inside the transaction
+// of the operation itself, so the record commits or rolls back with it.
 //
-// observer_audit admits only consumer operations (ack, claim, heartbeat,
-// release, complete) by its CHECK constraint, and the observer migrations are
-// owned by OBS-IMP-003. Administrative audit therefore goes to the structured,
-// redacted log with the same fields (consumer_id, operation, result). An
-// additive migration can move these records into a table later without
-// changing the call sites.
-func (s *Store) audit(ctx context.Context, consumerID, operation, result string) {
+// requestKeyHash is the SHA-256 hex digest of the canonical, token-free
+// parameter string of the operation. It is empty when the operation has no
+// parameters to hash.
+func (s *Store) audit(ctx context.Context, tx pgx.Tx, consumerID, operation, result,
+	requestKeyHash string) error {
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO observer.observer_audit
+			(consumer_id, operation, request_key_hash, result)
+		VALUES ($1, $2, $3, $4)`,
+		consumerID, operation, requestKeyHash, result); err != nil {
+		return fmt.Errorf("observer auth: write the audit record: %w", err)
+	}
+	return nil
+}
+
+// logAudit writes the structured, redacted log line of an administrative
+// operation. The durable record is written by audit in the operation
+// transaction; the log is a second, non-authoritative channel. Token values
+// are never passed here.
+func (s *Store) logAudit(ctx context.Context, consumerID, operation, result string) {
 	if s.logger == nil {
 		return
 	}
@@ -532,6 +596,43 @@ func (s *Store) audit(ctx context.Context, consumerID, operation, result string)
 		slog.String("consumer_id", consumerID),
 		slog.String("operation", operation),
 		slog.String("result", result))
+}
+
+// auditHash builds the token-free request key hash of an admin operation.
+func auditHash(parts ...string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	canonical := make([]string, 0, len(parts))
+	for _, part := range parts {
+		canonical = append(canonical, strings.TrimSpace(part))
+	}
+	sum := sha256.Sum256([]byte(strings.Join(canonical, "|")))
+	return hex.EncodeToString(sum[:])
+}
+
+// projectAllowlistKey renders the allowlist as a stable, order-independent
+// parameter of the bootstrap audit hash.
+func projectAllowlistKey(projects []uuid.UUID) string {
+	values := make([]string, 0, len(projects))
+	for _, project := range projects {
+		values = append(values, project.String())
+	}
+	sort.Strings(values)
+	return strings.Join(values, ",")
+}
+
+// subscriptionsKey renders the bootstrap subscriptions as a stable,
+// order-independent parameter of the audit hash.
+func subscriptionsKey(subscriptions []SubscriptionOptions) string {
+	lines := make([]string, 0, len(subscriptions))
+	for _, subscription := range subscriptions {
+		types := append([]string(nil), subscription.EventTypes...)
+		sort.Strings(types)
+		lines = append(lines, subscription.ProjectID.String()+":"+strings.Join(types, ","))
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, ";")
 }
 
 // expireDeliveries moves the pending and delivered deliveries of a consumer

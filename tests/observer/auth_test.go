@@ -421,9 +421,11 @@ func TestObserverAuthRemoveSubscriptionExpiresProjectDeliveries(t *testing.T) {
 	assertAuthDeliveryStatus(t, h, "dlv_b", "expired")
 }
 
-// TestObserverAuthAuditOmitsTokens verifies that administrative audit records
-// carry the consumer, the operation and the result only.
-func TestObserverAuthAuditOmitsTokens(t *testing.T) {
+// TestObserverAuthAuditDurable verifies that administrative operations write
+// durable rows into observer.observer_audit in the operation transaction. The
+// rows name the consumer and the operation, never carry a raw token, and stay
+// append-only for the runtime role.
+func TestObserverAuthAuditDurable(t *testing.T) {
 	h := testkit.New(t, testkit.Options{})
 
 	var logs bytes.Buffer
@@ -439,11 +441,75 @@ func TestObserverAuthAuditOmitsTokens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Bootstrap: %v", err)
 	}
+	added := uuid.New()
+	if err := store.AddProject(ctx, result.Consumer.ID, added); err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+	if err := store.AddSubscription(ctx, result.Consumer.ID, added, []string{"review_ready"}); err != nil {
+		t.Fatalf("AddSubscription: %v", err)
+	}
 	rotated, err := store.RotateToken(ctx, result.Consumer.ID)
 	if err != nil {
 		t.Fatalf("RotateToken: %v", err)
 	}
+	if _, err := store.Revoke(ctx, result.Consumer.ID); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
 
+	rows, err := h.Pool.Query(ctx, `
+		SELECT consumer_id, operation, request_key_hash, result
+		FROM observer.observer_audit
+		WHERE consumer_id = $1
+		ORDER BY audit_id`, result.Consumer.ID)
+	if err != nil {
+		t.Fatalf("read the durable audit rows: %v", err)
+	}
+	defer rows.Close()
+
+	wantOperations := map[string]bool{
+		"bootstrap":    false,
+		"allowlist":    false,
+		"subscription": false,
+		"rotate_token": false,
+		"revoke":       false,
+	}
+	var auditDump strings.Builder
+	for rows.Next() {
+		var consumerID, operation, requestKeyHash, auditResult string
+		if err := rows.Scan(&consumerID, &operation, &requestKeyHash, &auditResult); err != nil {
+			t.Fatalf("scan the durable audit row: %v", err)
+		}
+		if consumerID != result.Consumer.ID {
+			t.Fatalf("audit row consumer_id = %q, want %q", consumerID, result.Consumer.ID)
+		}
+		if requestKeyHash == "" {
+			t.Fatalf("audit row %q has an empty request_key_hash", operation)
+		}
+		if _, ok := wantOperations[operation]; ok {
+			wantOperations[operation] = true
+		}
+		auditDump.WriteString(consumerID + "|" + operation + "|" + requestKeyHash + "|" + auditResult + "\n")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate the durable audit rows: %v", err)
+	}
+	for operation, found := range wantOperations {
+		if !found {
+			t.Errorf("observer_audit has no row for operation %q", operation)
+		}
+	}
+
+	for _, secret := range []string{result.Token, rotated} {
+		if strings.Contains(auditDump.String(), secret) {
+			t.Fatalf("observer_audit contains a raw token: %q", auditDump.String())
+		}
+		randomPart := strings.TrimPrefix(secret, observerauth.TokenScheme)
+		if randomPart != "" && strings.Contains(auditDump.String(), randomPart[:12]) {
+			t.Fatalf("observer_audit contains a usable token prefix: %q", auditDump.String())
+		}
+	}
+
+	// The structured log stays as a second, redacted channel.
 	output := logs.String()
 	if !strings.Contains(output, "observer admin operation") {
 		t.Fatalf("audit log is missing: %q", output)
@@ -451,15 +517,12 @@ func TestObserverAuthAuditOmitsTokens(t *testing.T) {
 	if !strings.Contains(output, result.Consumer.ID) {
 		t.Fatalf("audit log does not name the consumer: %q", output)
 	}
-	for _, secret := range []string{result.Token, rotated} {
-		if strings.Contains(output, secret) {
-			t.Fatalf("audit log contains a raw token: %q", output)
-		}
-		if randomPart := strings.TrimPrefix(secret, observerauth.TokenScheme); randomPart != "" &&
-			strings.Contains(output, randomPart[:12]) {
-			t.Fatalf("audit log contains a usable token prefix: %q", output)
-		}
-	}
+
+	// audit remains append-only for the runtime role.
+	requireSQLState(t, h.ExecAsRole(testkit.RuntimeRole,
+		`UPDATE observer.observer_audit SET result = result`), "42501")
+	requireSQLState(t, h.ExecAsRole(testkit.RuntimeRole,
+		`DELETE FROM observer.observer_audit`), "42501")
 }
 
 func insertAuthEvent(t *testing.T, h *testkit.Harness, eventID uuid.UUID, projectID uuid.UUID) {
