@@ -138,8 +138,16 @@ func runAdmin(args []string, out io.Writer) error {
 
 // adminArgs moves the add/remove subcommand of allowlist and subscription
 // behind the flags. The flag package stops parsing at the first non-flag
-// argument, so both "admin allowlist add --consumer-id ID" and
-// "admin allowlist --consumer-id ID add" must work.
+// argument, so the canonical form
+//
+//	admin allowlist add --consumer-id ID ...
+//
+// is rewritten to
+//
+//	admin allowlist --consumer-id ID ... add
+//
+// before flag.Parse runs. Only this canonical order is supported: the
+// subcommand must directly follow the group name.
 func adminArgs(args []string) []string {
 	if len(args) < 2 {
 		return args[1:]
@@ -171,6 +179,8 @@ type adminOutput struct {
 	Token             string           `json:"token,omitempty"`
 	ExpiredDeliveries int              `json:"expired_deliveries,omitempty"`
 	Projects          []string         `json:"projects,omitempty"`
+	ProjectID         string           `json:"project_id,omitempty"`
+	Removed           bool             `json:"removed,omitempty"`
 	Operation         string           `json:"operation,omitempty"`
 }
 
@@ -377,13 +387,33 @@ func adminSubscription(ctx context.Context, out io.Writer, store *observerauth.S
 		Command:    "subscription",
 		Operation:  operation,
 		ConsumerID: consumerID,
-		Projects:   projectStrings(projectIDs),
 	}
+	if operation == "remove" {
+		// A removed subscription has no event set or enabled flag to show:
+		// report the explicit removal result instead.
+		payload.Removed = true
+		if len(projectIDs) == 1 {
+			payload.ProjectID = projectIDs[0].String()
+		} else {
+			payload.Projects = projectStrings(projectIDs)
+		}
+		return writeAdminOutput(out, asJSON, payload, func(w io.Writer) {
+			if payload.ProjectID != "" {
+				fmt.Fprintf(w, "subscription removed for consumer %s: %s\n", consumerID,
+					payload.ProjectID)
+				return
+			}
+			fmt.Fprintf(w, "subscription removed for consumer %s: %s\n", consumerID,
+				strings.Join(payload.Projects, ","))
+		})
+	}
+
+	payload.Projects = projectStrings(projectIDs)
 	for _, projectID := range projectIDs {
 		payload.Subscriptions = append(payload.Subscriptions, subscriptionJS{
 			ProjectID:  projectID.String(),
 			EventTypes: types,
-			Enabled:    operation == "add",
+			Enabled:    true,
 		})
 	}
 	return writeAdminOutput(out, asJSON, payload, func(w io.Writer) {

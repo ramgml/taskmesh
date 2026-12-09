@@ -499,13 +499,35 @@ func TestObserverAuthAuditDurable(t *testing.T) {
 		}
 	}
 
+	if result.Consumer.TokenPrefix == "" {
+		t.Fatal("Bootstrap returned an empty token prefix")
+	}
+	auditText := auditDump.String()
+
+	// Neither a raw token nor any prefix material may reach the durable audit
+	// rows or the structured log.
 	for _, secret := range []string{result.Token, rotated} {
-		if strings.Contains(auditDump.String(), secret) {
-			t.Fatalf("observer_audit contains a raw token: %q", auditDump.String())
+		if strings.Contains(auditText, secret) {
+			t.Fatalf("observer_audit contains a raw token: %q", auditText)
 		}
-		randomPart := strings.TrimPrefix(secret, observerauth.TokenScheme)
-		if randomPart != "" && strings.Contains(auditDump.String(), randomPart[:12]) {
-			t.Fatalf("observer_audit contains a usable token prefix: %q", auditDump.String())
+		if strings.Contains(logs.String(), secret) {
+			t.Fatalf("the audit log contains a raw token: %q", logs.String())
+		}
+	}
+	// Compare against the actual token prefix (scheme plus 6 random bytes,
+	// i.e. 8 base64url characters), not an arbitrary slice of the token.
+	for _, candidate := range []string{
+		result.Consumer.TokenPrefix,
+		strings.TrimPrefix(result.Consumer.TokenPrefix, observerauth.TokenScheme),
+	} {
+		if candidate == "" {
+			continue
+		}
+		if strings.Contains(auditText, candidate) {
+			t.Fatalf("observer_audit contains the token prefix %q", candidate)
+		}
+		if strings.Contains(logs.String(), candidate) {
+			t.Fatalf("the audit log contains the token prefix %q", candidate)
 		}
 	}
 
@@ -525,18 +547,183 @@ func TestObserverAuthAuditDurable(t *testing.T) {
 		`DELETE FROM observer.observer_audit`), "42501")
 }
 
+// TestObserverAuthRevokeIsIdempotent verifies that a second and a third revoke
+// of the same consumer succeed, keep the original revoked_at and do not append
+// new expired journal rows.
+func TestObserverAuthRevokeIsIdempotent(t *testing.T) {
+	h := testkit.New(t, testkit.Options{})
+	store := runtimeStore(t, h, nil)
+	ctx := context.Background()
+
+	fixture := bootstrapConsumer(t, store, "revoke-repeated")
+
+	eventPending := uuid.New()
+	insertAuthEvent(t, h, eventPending, fixture.project)
+	eventDelivered := uuid.New()
+	insertAuthEvent(t, h, eventDelivered, fixture.project)
+	insertAuthDelivery(t, h, "dlv_pending", eventPending, fixture.consumer.ID, "pending")
+	insertAuthDelivery(t, h, "dlv_delivered", eventDelivered, fixture.consumer.ID, "delivered")
+
+	firstExpired, err := store.Revoke(ctx, fixture.consumer.ID)
+	if err != nil {
+		t.Fatalf("first Revoke: %v", err)
+	}
+	if firstExpired != 2 {
+		t.Fatalf("first Revoke expired %d deliveries, want 2", firstExpired)
+	}
+	revokedAt := readAuthRevokedAt(t, h, fixture.consumer.ID)
+	journalAfterFirst := countAuthDeliveryJournal(t, h, fixture.consumer.ID)
+	if journalAfterFirst != 4 {
+		t.Fatalf("journal after the first revoke = %d, want 4 (2 creates + 2 expired)",
+			journalAfterFirst)
+	}
+
+	for attempt := 2; attempt <= 3; attempt++ {
+		expired, err := store.Revoke(ctx, fixture.consumer.ID)
+		if err != nil {
+			t.Fatalf("Revoke attempt %d: %v", attempt, err)
+		}
+		if expired != 0 {
+			t.Fatalf("Revoke attempt %d expired %d deliveries, want 0", attempt, expired)
+		}
+		if got := readAuthRevokedAt(t, h, fixture.consumer.ID); got != revokedAt {
+			t.Fatalf("Revoke attempt %d changed revoked_at: %q -> %q", attempt, revokedAt, got)
+		}
+		if got := countAuthDeliveryJournal(t, h, fixture.consumer.ID); got != journalAfterFirst {
+			t.Fatalf("Revoke attempt %d grew the journal: %d -> %d", attempt,
+				journalAfterFirst, got)
+		}
+	}
+
+	if _, err := store.Authenticate(ctx, fixture.token); !errors.Is(err, observerauth.ErrRevoked) {
+		t.Fatalf("token after repeated revoke = %v, want ErrRevoked", err)
+	}
+}
+
+// TestObserverAuthSubscriptionNarrowingExpiresRemovedTypes verifies R5: when
+// AddSubscription replaces the event set with a narrower one, the pending and
+// delivered deliveries of the removed types expire with a new journal row.
+func TestObserverAuthSubscriptionNarrowingExpiresRemovedTypes(t *testing.T) {
+	h := testkit.New(t, testkit.Options{})
+	store := runtimeStore(t, h, nil)
+	ctx := context.Background()
+
+	// The bootstrap default covers review_ready, failed, blocked, cancelled.
+	fixture := bootstrapConsumer(t, store, "narrowing")
+
+	eventKept := uuid.New()
+	insertAuthEventOfType(t, h, eventKept, fixture.project, "review_ready")
+	eventFailed := uuid.New()
+	insertAuthEventOfType(t, h, eventFailed, fixture.project, "failed")
+	eventBlocked := uuid.New()
+	insertAuthEventOfType(t, h, eventBlocked, fixture.project, "blocked")
+
+	insertAuthDelivery(t, h, "dlv_kept", eventKept, fixture.consumer.ID, "pending")
+	insertAuthDelivery(t, h, "dlv_failed", eventFailed, fixture.consumer.ID, "delivered")
+	insertAuthDelivery(t, h, "dlv_blocked", eventBlocked, fixture.consumer.ID, "pending")
+
+	if err := store.AddSubscription(ctx, fixture.consumer.ID, fixture.project,
+		[]string{"review_ready"}); err != nil {
+		t.Fatalf("AddSubscription narrowing: %v", err)
+	}
+
+	assertAuthDeliveryStatus(t, h, "dlv_kept", "pending")
+	assertAuthDeliveryStatus(t, h, "dlv_failed", "expired")
+	assertAuthDeliveryStatus(t, h, "dlv_blocked", "expired")
+
+	var keptMutations int
+	if err := h.Pool.QueryRow(ctx, `
+		SELECT count(*) FROM observer.observer_delivery_mutations
+		WHERE delivery_id = 'dlv_kept'`).Scan(&keptMutations); err != nil {
+		t.Fatalf("count the retained journal: %v", err)
+	}
+	if keptMutations != 1 {
+		t.Fatalf("dlv_kept journal rows = %d, want 1", keptMutations)
+	}
+
+	for _, deliveryID := range []string{"dlv_failed", "dlv_blocked"} {
+		var cursor int64
+		if err := h.Pool.QueryRow(ctx, `
+			SELECT delivery_cursor FROM observer.observer_deliveries
+			WHERE delivery_id = $1`, deliveryID).Scan(&cursor); err != nil {
+			t.Fatalf("read %s cursor: %v", deliveryID, err)
+		}
+		var mutation string
+		var seq int64
+		if err := h.Pool.QueryRow(ctx, `
+			SELECT mutation, mutation_seq
+			FROM observer.observer_delivery_mutations
+			WHERE delivery_id = $1
+			ORDER BY mutation_seq DESC LIMIT 1`, deliveryID).Scan(&mutation, &seq); err != nil {
+			t.Fatalf("read %s journal: %v", deliveryID, err)
+		}
+		if mutation != "expired" {
+			t.Fatalf("%s last mutation = %q, want expired", deliveryID, mutation)
+		}
+		if cursor != seq {
+			t.Fatalf("%s delivery_cursor = %d, journal mutation_seq = %d", deliveryID, cursor, seq)
+		}
+	}
+
+	subscriptions, err := store.Subscriptions(ctx, fixture.consumer.ID)
+	if err != nil {
+		t.Fatalf("Subscriptions: %v", err)
+	}
+	if len(subscriptions) != 1 ||
+		strings.Join(subscriptions[0].EventTypes, ",") != "review_ready" {
+		t.Fatalf("subscription after narrowing = %+v", subscriptions)
+	}
+}
+
 func insertAuthEvent(t *testing.T, h *testkit.Harness, eventID uuid.UUID, projectID uuid.UUID) {
+	t.Helper()
+
+	insertAuthEventOfType(t, h, eventID, projectID, "review_ready")
+}
+
+func insertAuthEventOfType(t *testing.T, h *testkit.Harness, eventID, projectID uuid.UUID,
+	eventType string) {
+
 	t.Helper()
 
 	if _, err := h.Pool.Exec(context.Background(), `
 		INSERT INTO observer.observer_events
 			(event_id, event_key, event_type, project_id, project_name, task_id, task_title,
 			 status, source_cursor)
-		VALUES ($1, $2, 'review_ready', $3, 'alpha', $4, 'Task', 'review', $5)`,
-		eventID.String(), eventID.String()+"|auth", projectID.String(),
+		VALUES ($1, $2, $3, $4, 'alpha', $5, 'Task', 'review', $6)`,
+		eventID.String(), eventID.String()+"|auth", eventType, projectID.String(),
 		uuid.New().String(), "src1_"+eventID.String()); err != nil {
 		t.Fatalf("insert event %s: %v", eventID, err)
 	}
+}
+
+func readAuthRevokedAt(t *testing.T, h *testkit.Harness, consumerID string) string {
+	t.Helper()
+
+	var revokedAt *string
+	if err := h.Pool.QueryRow(context.Background(), `
+		SELECT revoked_at::text FROM observer.observer_consumers
+		WHERE consumer_id = $1`, consumerID).Scan(&revokedAt); err != nil {
+		t.Fatalf("read revoked_at: %v", err)
+	}
+	if revokedAt == nil {
+		t.Fatal("revoked_at is NULL after revoke")
+	}
+	return *revokedAt
+}
+
+func countAuthDeliveryJournal(t *testing.T, h *testkit.Harness, consumerID string) int {
+	t.Helper()
+
+	var count int
+	if err := h.Pool.QueryRow(context.Background(), `
+		SELECT count(*)
+		FROM observer.observer_delivery_mutations m
+		JOIN observer.observer_deliveries d ON d.delivery_id = m.delivery_id
+		WHERE d.consumer_id = $1`, consumerID).Scan(&count); err != nil {
+		t.Fatalf("count the delivery journal: %v", err)
+	}
+	return count
 }
 
 func insertAuthDelivery(t *testing.T, h *testkit.Harness, deliveryID string, eventID uuid.UUID,

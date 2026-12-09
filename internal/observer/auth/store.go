@@ -126,8 +126,10 @@ func (s *Store) Authenticate(ctx context.Context, rawToken string) (Consumer, er
 	if err != nil {
 		return Consumer{}, fmt.Errorf("observer auth: authenticate: %w", err)
 	}
-	// Constant-time comparison protects against a timing side channel even
-	// though the lookup itself already matched on the hash.
+	// The row is found through the unique token_hash index, so PostgreSQL
+	// already compared the hashes. The token carries 256 bits of entropy,
+	// which makes the hash unguessable; TokensEqual re-checks the returned
+	// value in constant time as a cheap extra guard.
 	if !TokensEqual(storedHash, hash) {
 		return Consumer{}, ErrInvalidToken
 	}
@@ -458,6 +460,13 @@ func (s *Store) AddSubscription(ctx context.Context, consumerID string, projectI
 		return fmt.Errorf("observer auth: add subscription: %w", err)
 	}
 
+	// Narrowing the event set must expire the deliveries of the removed
+	// types, otherwise the consumer keeps receiving events it no longer
+	// subscribes to (R5).
+	if _, err := expireDeliveriesExceptTypes(ctx, tx, consumerID, projectID, types); err != nil {
+		return err
+	}
+
 	if err := s.audit(ctx, tx, consumerID, "subscription", "added",
 		auditHash(consumerID, projectID.String(), strings.Join(types, ","))); err != nil {
 		return err
@@ -644,6 +653,25 @@ func subscriptionsKey(subscriptions []SubscriptionOptions) string {
 func expireDeliveries(ctx context.Context, tx pgx.Tx, consumerID string,
 	projectID *uuid.UUID) (int, error) {
 
+	return expireDeliveriesWithFilter(ctx, tx, consumerID, projectID, nil)
+}
+
+// expireDeliveriesExceptTypes expires the pending and delivered deliveries of
+// one project whose event type is no longer part of the subscription. It is
+// used when AddSubscription narrows the event set (R5).
+func expireDeliveriesExceptTypes(ctx context.Context, tx pgx.Tx, consumerID string,
+	projectID uuid.UUID, keepEventTypes []string) (int, error) {
+
+	return expireDeliveriesWithFilter(ctx, tx, consumerID, &projectID, keepEventTypes)
+}
+
+// expireDeliveriesWithFilter is the shared implementation of the delivery
+// expiry rules. A non-nil projectID limits the scope to one project; a non-nil
+// keepEventTypes keeps the deliveries of those event types active and expires
+// the rest.
+func expireDeliveriesWithFilter(ctx context.Context, tx pgx.Tx, consumerID string,
+	projectID *uuid.UUID, keepEventTypes []string) (int, error) {
+
 	query := `
 		SELECT d.delivery_id
 		FROM observer.observer_deliveries d
@@ -651,8 +679,12 @@ func expireDeliveries(ctx context.Context, tx pgx.Tx, consumerID string,
 		WHERE d.consumer_id = $1 AND d.status IN ('pending', 'delivered')`
 	args := []any{consumerID}
 	if projectID != nil {
-		query += ` AND e.project_id = $2::uuid`
 		args = append(args, projectID.String())
+		query += fmt.Sprintf(` AND e.project_id = $%d::uuid`, len(args))
+	}
+	if keepEventTypes != nil {
+		args = append(args, keepEventTypes)
+		query += fmt.Sprintf(` AND NOT (e.event_type = ANY($%d::text[]))`, len(args))
 	}
 	query += ` ORDER BY d.delivery_id FOR UPDATE OF d`
 
