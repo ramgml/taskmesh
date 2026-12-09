@@ -1,10 +1,23 @@
 # TaskMesh observer и интеграция с OpenCode V2
 
 - **ID:** OBS-SPEC-001
-- **Статус:** Draft integration spec v0.4
-- **Дата:** 2026-12-08 (ревизия 4)
+- **Статус:** Accepted integration spec v0.5
+- **Дата:** 2026-12-08 (ревизия 5)
 - **Нормативная база:** [SPEC.md](SPEC.md), [DECISIONS.md](DECISIONS.md), [AGENT_PROTOCOL.md](AGENT_PROTOCOL.md)
 - **Область:** опциональная интеграция; не является частью baseline TaskMesh.
+
+История ревизии:
+
+- **v0.4 — Draft.** Зафиксированы observer, outbox, snapshot/delivery cursor'ы и
+  dispatch claim.
+- **v0.5 — Accepted (OBS-IMP-001).** Приняты решения R1–R12: nullable
+  `run_task_revision` без Run; provenance Run по правилу R2; детерминированный
+  `event_id`; версионированный snapshot; cursor мутаций delivery;
+  неретроактивные subscriptions; live-check без блокировки TaskMesh; отдельные
+  DB-роли; admin-only metrics/readiness; replay до state checks. §16 закрыт.
+  Canonical-формы и test vectors вынесены в
+  [OBSERVER_IMPLEMENTATION_NOTES.md](OBSERVER_IMPLEMENTATION_NOTES.md). OpenCode
+  plugin, TUI и review coordinator остаются вне scope central observer.
 
 Слова **MUST**, **MUST NOT**, **SHOULD** и **MAY** используются в значении
 [SPEC.md §1](SPEC.md#1-нормативный-язык). Требования имеют стабильные
@@ -181,7 +194,9 @@ Observer **MUST NOT** быть частью процесса `taskmesh-server`.
 
 **OBS-010.** Observer **MUST** иметь собственную схему `observer` (или
 эквивалентный выделенный namespace) для outbox-таблиц. Схема TaskMesh **MUST
-NOT** использоваться для записи observer'ом.
+NOT** использоваться для записи observer'ом. Схемой `observer` владеет и
+миграции применяет отдельная роль `taskmesh_observer_migrator` (OBS-013a);
+runtime-роль `taskmesh_observer` не имеет DDL.
 
 **OBS-011.** Plugin **MUST** быть отдельным пакетом OpenCode V2 (server + RPC +
 TUI) и **MUST NOT** входить в core TaskMesh, `taskmesh-mcp` или
@@ -214,11 +229,17 @@ views; direct table `SELECT` для observer role запрещён. Views MUST �
 свободный текст Git-результатов и artifacts. Эти поля не нужны для
 notification/inbox и не должны быть доступны observer'у.
 
-**OBS-012b.** Роль observer'а MAY иметь `USAGE` на схему TaskMesh,
-`INSERT`/`UPDATE` только на собственные таблицы `observer_*`, а также
-`USAGE`/`CREATE` в выделенной схеме observer'а в объёме, необходимом
-миграциям observer'а. Column grants внутри views — деталь реализации views,
-а не разрешение на direct table `SELECT`.
+**OBS-012b.** Должны существовать две отдельные DB-роли:
+
+- `taskmesh_observer_migrator` — владеет схемой `observer` и применяет её
+  миграции; DDL есть только у неё;
+- `taskmesh_observer` — runtime: `USAGE` на схему TaskMesh и схему `observer`,
+  `SELECT` только на пять views OBS-012, явные `INSERT`/`UPDATE`/`DELETE`
+  только на observer-таблицы, без DDL и без direct table access к таблицам
+  TaskMesh.
+
+Роли создаёт deploy-шаг, а не goose-миграция. Column grants внутри views — деталь
+реализации views, а не разрешение на direct table `SELECT`.
 
 **OBS-012c.** Для review observer MUST вычислять канонический **reviewed run**
 из `observer_run_metadata`:
@@ -250,13 +271,31 @@ notification/inbox и не должны быть доступны observer'у.
 
 Эти значения MAY различаться и **MUST NOT** подменять друг друга.
 
+**OBS-012e.** Runtime использует один DB pool на одной БД, чтобы читать views и
+писать observer outbox в одной транзакции. Отдельный DSN, второе соединение или
+распределённая транзакция для этой операции **MUST NOT** требоваться.
+
 **OBS-013.** Права роли MUST реализовывать OBS-004: роль observer'а MUST NOT
 иметь `INSERT`, `UPDATE`, `DELETE` или `TRUNCATE` на таблицы TaskMesh и MUST
 NOT менять ownership, locks, events, reviews или idempotency records TaskMesh.
+Это ограничение действует и для `taskmesh_observer_migrator`: она владеет только
+схемой `observer`.
+
+**OBS-013a.** Порядок провижининга и запуска MUST быть таким:
+
+1. deploy-шаг создаёт роли `taskmesh_observer_migrator` и `taskmesh_observer`;
+2. применяется TaskMesh migration, создающая views OBS-012;
+3. `taskmesh_observer_migrator` применяет миграции схемы `observer`;
+4. запускается `taskmesh-observer.service`.
+
+Роли **MUST NOT** создаваться внутри goose-миграции. Runtime **MUST NOT**
+создавать схему или применять миграции при старте.
 
 **OBS-014.** Views из OBS-012 MUST создаваться отдельной миграцией TaskMesh
 как часть этой интеграции; это отдельная задача TaskMesh, а не изменение
-observer'а. `docs/IMPLEMENTATION_PLAN.md` в этой ветке не меняется; зависимость
+observer'а. Эта миграция выполняется после провижининга ролей и до миграции
+схемы observer (OBS-013a). `docs/IMPLEMENTATION_PLAN.md` в этой ветке не
+меняется; зависимость
 от TaskMesh migration views фиксируется только в этой спецификации. Имена views
 и точный набор колонок — стабильный read contract observer'а. Observer MUST NOT
 читать таблицы TaskMesh напрямую в обход views.
@@ -304,7 +343,7 @@ MUST NOT приниматься API TaskMesh, MCP, Git remote или review acti
 | `task_id` | UUID | да | Задача |
 | `task_title` | string | да | Заголовок задачи (метаданные) |
 | `status` | enum | да | Фактический статус TaskMesh на момент формирования: `review`, `failed`, `blocked`, `cancelled`, `done` |
-| `run_task_revision` | integer | да | Снимок revision из `task_runs.task_revision` reviewed run'а |
+| `run_task_revision` | integer или null | да | Снимок revision из `task_runs.task_revision` связанного Run'а; null, если `run_id` null |
 | `run_id` | UUID или null | да | Run, к которому относится событие, если применимо |
 | `attempt` | integer или null | да | Номер попытки Run, если применимо; metadata, не входит в `event_key` |
 | `source_cursor` | opaque string | да | Стабильная позиция источника (TaskMesh audit cursor) или детерминированный snapshot-ключ |
@@ -320,6 +359,20 @@ run, а `base_commit`/`head_commit`/`result_ref` — из `run_git_results` то
 run. `tasks.base_commit` **MUST NOT** использоваться для события: это может
 быть база следующего run. `run_task_revision` — идентичность результата и MAY
 отличаться от `tasks.revision`/`current_task_revision` на момент review.
+
+**EVT-001b.** Provenance Run для остальных типов события нормативен:
+
+- `failed`, `blocked`, `cancelled`, `done` — `run_id` MUST браться из последнего
+  status-producing audit record задачи; если такого Run нет, `run_id = null` и
+  `run_task_revision = null`;
+- Git metadata (`base_commit`, `head_commit`, `result_ref`) MUST читаться только
+  по связанному Run; при `run_id = null` эти поля равны null;
+- `cancelled` без Run **MUST NOT** заимствовать прежний `succeeded` Run;
+- `tasks.current_run_id` **MUST NOT** использоваться как источник `run_id`
+  события.
+
+Отсутствие Run не отменяет событие: оно формируется с nullable `run_id` и
+`run_task_revision` и кодируется canonical empty в `event_key` (EVT-003).
 
 **EVT-002.** `event_type` и `status` связаны, но не взаимозаменяемы:
 
@@ -339,7 +392,12 @@ task_id + run_id + status + head_commit + run_task_revision
 
 Отсутствующие значения кодируются канонически (canonical empty); `head_commit` —
 полным SHA без сокращений; `run_task_revision` — целочисленный снимок
-`task_runs.task_revision` Run'а, к которому относится событие (OBS-012d).
+`task_runs.task_revision` Run'а, к которому относится событие (OBS-012d), либо
+canonical empty, если `run_id = null` (R1). Точный canonical-формат v1, порядок
+полей, кодирование empty и test vectors зафиксированы в
+[OBSERVER_IMPLEMENTATION_NOTES.md](OBSERVER_IMPLEMENTATION_NOTES.md); формат
+MUST NOT зависеть от PostgreSQL. `event_key` и `result_key` MUST использовать
+одну дисциплину canonical empty.
 `tasks.updated_at` **MUST NOT**
 входить в `event_key`: это технический timestamp, который меняется на любом
 UPDATE задачи и не является transition discriminator. `created_at`/`updated_at`
@@ -351,6 +409,13 @@ fingerprint, обнаруженный через audit event или через s
 `updated_at`) **MUST NOT** создаваться. `event_key` — каноническое строковое
 представление fingerprint'а. Эквивалентная стабильная форма допускается только
 если она сохраняет те же свойства уникальности и дедупликации.
+
+**EVT-003a.** `event_id` MUST быть детерминированным UUID, вычисленным как
+UUIDv5 от canonical `event_key` с фиксированным namespace observer'а. Namespace
+и canonical-строка заданы в
+[OBSERVER_IMPLEMENTATION_NOTES.md](OBSERVER_IMPLEMENTATION_NOTES.md). Один
+`event_key` MUST давать один `event_id` при повторном poll, рестарте и
+snapshot reconciliation; формат MUST NOT зависеть от PostgreSQL.
 
 **EVT-004.** Один и тот же state fingerprint (EVT-003) **MUST** всегда давать
 один `event_key`, одно событие `observer_events` и одну delivery на consumer.
@@ -423,6 +488,12 @@ delivery.
 }
 ```
 
+Событие без Run (`cancelled`/`blocked`/`failed`/`done`) использует `run_id:
+null` и `run_task_revision: null`; те же значения кодируются canonical empty в
+`event_key`, а Git metadata также null (EVT-001b). Идентификаторы в примере
+сокращены для читаемости; canonical-форма — в
+[OBSERVER_IMPLEMENTATION_NOTES.md](OBSERVER_IMPLEMENTATION_NOTES.md).
+
 ### 4.3. Источник и формирование
 
 **EVT-011.** Observer SHOULD использовать audit events TaskMesh как durable
@@ -477,6 +548,12 @@ OBS-SPEC-001; они не являются существующей схемой
 allowlist **MUST** отклоняться. Delivery создаётся только если enabled и
 consumer, и subscription.
 
+**STORE-002a.** Subscriptions **MUST NOT** быть ретроактивными. Delivery
+создаётся только для subscription/consumer, enabled на момент создания события.
+Новая или повторно включённая subscription **MUST NOT** получать backfill
+старых событий; `expired` deliveries **MUST NOT** воскресать. Snapshot и claim
+по `event_id` без delivery остаются доступны (R6).
+
 **STORE-003.** `observer_events`:
 
 | Колонка | Смысл |
@@ -488,7 +565,7 @@ consumer, и subscription.
 | `project_id`, `project_name` | проект |
 | `task_id`, `task_title` | задача |
 | `status` | TaskMesh status на момент события |
-| `run_task_revision` | снимок revision run'а |
+| `run_task_revision` | nullable; снимок revision связанного Run'а; null при отсутствии Run |
 | `run_id`, `attempt` | Run и номер попытки, nullable; attempt — metadata |
 | `source_cursor` | provenance metadata; не входит в `event_key` |
 | `base_commit`, `head_commit`, `result_ref` | Git metadata, nullable |
@@ -510,7 +587,7 @@ observer-строки и `task_updated_at` — технические timestamps
 | Колонка | Смысл |
 |---|---|
 | `delivery_id` | PK |
-| `delivery_cursor` | BIGSERIAL UNIQUE; монотонный cursor доставок |
+| `delivery_cursor` | UNIQUE; монотонный cursor мутаций delivery |
 | `event_id` | FK на `observer_events` |
 | `consumer_id` | FK на `observer_consumers` |
 | `status` | `pending`, `delivered`, `acked`, `expired` |
@@ -525,6 +602,14 @@ observer-строки и `task_updated_at` — технические timestamps
 Ограничения: UNIQUE `(event_id, consumer_id)`; UNIQUE `(delivery_cursor)`;
 индекс по `(consumer_id, status, delivery_cursor)`.
 
+`delivery_cursor` **MUST** назначаться заново при создании delivery и при
+каждом изменении её состояния: `pending → delivered`, ack, supersede и
+`expired`. `delivery_id` и `event_key` при этом **MUST** оставаться
+неизменными. BIGSERIAL с назначением только при INSERT не реализует это
+требование; конкретный генератор — деталь реализации. `next_delivery_cursor =
+null` (конец страницы) **MUST NOT** сбрасывать durable cursor клиента: клиент
+продолжает со своего сохранённого значения и видит новые мутации.
+
 **STORE-005.** `observer_dispatch_claims`:
 
 | Колонка | Смысл |
@@ -533,7 +618,7 @@ observer-строки и `task_updated_at` — технические timestamps
 | `delivery_id` | FK на delivery, nullable при claim по event |
 | `event_id` | FK на событие |
 | `consumer_id` | владелец claim |
-| `result_key` | NOT NULL string/hash из `(task_id, run_id, run_task_revision, coalesce(head_commit,''))`; единственный ключ результата |
+| `result_key` | NOT NULL canonical string из `(task_id, run_id, run_task_revision, coalesce(head_commit,''))` с единой дисциплиной canonical empty (см. [OBSERVER_IMPLEMENTATION_NOTES.md](OBSERVER_IMPLEMENTATION_NOTES.md)); единственный ключ результата |
 | `task_id`, `run_id`, `run_task_revision`, `head_commit` | ожидаемый результат |
 | `status` | `active`, `released`, `completed`, `expired` |
 | `lease_expires_at` | серверное время |
@@ -568,9 +653,11 @@ observer-строки и `task_updated_at` — технические timestamps
 **STORE-009.** `event_cursor`, `delivery_cursor`, `snapshot_cursor` и
 `observer_state.read_cursor` — разные opaque-значения. Observer **MUST NOT**
 переиспользовать любой из них после рестарта или архивации. `event_cursor`
-монотонен по событиям, `delivery_cursor` — по deliveries, `snapshot_cursor`
-кодирует `(updated_at, task_id)` только для пагинации snapshot'а (не identity
-события), `read_cursor` — позицию TaskMesh audit stream.
+монотонен по событиям, `delivery_cursor` — по мутациям deliveries,
+`snapshot_cursor` кодирует `snapshot_version`, позицию `(updated_at, task_id)` и
+filter binding и действует только внутри своей версии snapshot'а (не identity
+события), `read_cursor` — позицию TaskMesh audit stream. Cursor'ы типизированы:
+подмена одного типа другим **MUST** отклоняться с `invalid_request`.
 
 **STORE-010.** Retention unacked deliveries — см. RET-001. Статус `expired`
 используется только при потере доступа consumer'а и не удаляет запись.
@@ -614,7 +701,7 @@ TTL или обслуживанием: потеря записи меняет и
 
 | Колонка | Смысл |
 |---|---|
-| `result_key` | PK; canonical string/hash `(task_id, run_id, run_task_revision, coalesce(head_commit,''))` |
+| `result_key` | PK; canonical string `(task_id, run_id, run_task_revision, coalesce(head_commit,''))` с единой дисциплиной canonical empty (см. [OBSERVER_IMPLEMENTATION_NOTES.md](OBSERVER_IMPLEMENTATION_NOTES.md)) |
 | `last_token` | последний выданный `claim_token` |
 | `updated_at` | timestamp |
 
@@ -632,7 +719,8 @@ claim, observer **MUST** сравнить событие с живым TaskMesh 
 snapshot больше не соответствует событию (`status`, canonical reviewed run
 (OBS-012c), `run_task_revision`, `head_commit` или `result_ref` изменились),
 observer **MUST** пометить `observer_events.superseded_at` и все его
-deliveries (`superseded_at`, `superseded_reason`). Superseded event и delivery
+deliveries (`superseded_at`, `superseded_reason`) с новым `delivery_cursor`
+(STORE-004). Superseded event и delivery
 остаются в истории, но **MUST NOT** быть actionable: `GET /deliveries` MUST
 NOT предлагать их как actionable, claim по ним **MUST NOT** выдаваться. Claim
 дополнительно повторяет live-проверку (API-019), даже если poll ещё не успел
@@ -649,6 +737,37 @@ NOT предлагать их как actionable, claim по ним **MUST NOT** 
 
 `observer_state.read_cursor` — единственный durable read cursor observer'а;
 per-event `source_cursor` и `event_cursor`/`delivery_cursor` его не заменяют.
+
+**STORE-020.** `observer_snapshots` (версии materialized snapshot):
+
+| Колонка | Смысл |
+|---|---|
+| `snapshot_version` | PK; монотонная версия снимка |
+| `filter_key` | canonical fingerprint фильтра запроса |
+| `created_at` | время создания версии |
+| `expires_at` | срок хранения версии |
+
+**STORE-021.** `observer_snapshot_items` (materialized metadata-only строки):
+
+| Колонка | Смысл |
+|---|---|
+| `snapshot_version` | FK на `observer_snapshots` |
+| `task_id` | задача |
+| `project_id` | проект |
+| `updated_at` | `tasks.updated_at` materialized строки |
+| `payload` | metadata-поля EVT-001, без свободного текста и artifacts |
+
+PK `(snapshot_version, task_id)`; индекс `(snapshot_version, updated_at,
+task_id)`.
+
+**STORE-022.** Первая страница `GET /tasks` создаёт версию snapshot в
+транзакции `REPEATABLE READ` и фиксирует `filter_key`. Последующие страницы
+читают materialized строки той же `snapshot_version` и не пересчитывают задачи.
+Версии хранятся до `expires_at` по политике deployment. Cursor с неизвестной,
+истёкшей версией или другим filter binding **MUST** отклоняться с
+`invalid_request`; смешивать страницы разных версий или фильтров запрещено.
+Snapshot содержит только metadata: instructions, acceptance criteria, diff и
+artifacts в версии не materialize.
 
 ## 6. HTTP API v1
 
@@ -672,7 +791,10 @@ endpoint — `unauthorized` (401).
 canonical fingerprint и сохранённый response в `observer_idempotency`
 (STORE-015). Повтор с тем же fingerprint возвращает сохранённый response. Тот
 же key с другим payload или target resource **MUST** возвращать
-`idempotency_conflict`. Записи **MUST NOT** удаляться по TTL.
+`idempotency_conflict`. Записи **MUST NOT** удаляться по TTL. Replay
+идемпотентного запроса **MUST** выполняться до state checks: повтор возвращает
+сохранённый ответ, даже если lease, статус delivery или claim уже изменились
+(R11).
 
 Исключение: `GET /v1/observer/deliveries` выполняет server bookkeeping переход
 `pending → delivered`; это не domain-мутация, request_key не требуется, а
@@ -737,11 +859,14 @@ observer API и не подменяются ими.
 | Cursor | Где используется | Смысл |
 |---|---|---|
 | `event_cursor` | event payload | монотонный cursor событий observer'а |
-| `delivery_cursor` | `GET /deliveries?after=`, `next_delivery_cursor` | монотонный cursor строк deliveries |
-| `snapshot_cursor` | `GET /tasks?snapshot_cursor=`, `next_snapshot_cursor` | opaque `(updated_at, task_id)` |
+| `delivery_cursor` | `GET /deliveries?after=`, `next_delivery_cursor` | монотонный cursor мутаций delivery |
+| `snapshot_cursor` | `GET /tasks?snapshot_cursor=`, `next_snapshot_cursor` | opaque `snapshot_version` + `(updated_at, task_id)` + filter binding |
 
-Клиент **MUST NOT** конструировать любой из cursor'ов самостоятельно и **MUST
-NOT** использовать один тип вместо другого.
+Первый запрос `GET /tasks` без cursor создаёт версию snapshot (STORE-022);
+следующие страницы MUST использовать `snapshot_cursor` той же версии. Клиент
+**MUST NOT** конструировать любой из cursor'ов самостоятельно и **MUST NOT**
+использовать один тип вместо другого; cursor другого типа или чужой версии —
+`invalid_request`.
 
 **API-010.** API **MUST NOT** поддерживать long-poll. Plugin опрашивает
 endpoint'ы с интервалом из §8.
@@ -777,11 +902,17 @@ GET /v1/observer/tasks?status=review,failed&project_id=<uuid>&limit=50&snapshot_
   `event_type`, `run_task_revision`, `task_updated_at`, `reviewed_run_id` и canonical
   reviewed run metadata; для snapshot `event_cursor`/`source_cursor` MAY быть
   опущен, если `event_key` сохранён и достаточен для дедупликации;
+- ответ содержит `snapshot_version` созданной или читаемой версии;
 - пагинация — `snapshot_cursor`; ответ содержит `next_snapshot_cursor`
-  (nullable).
+  (nullable). Первый запрос без `snapshot_cursor` создаёт версию в
+  `REPEATABLE READ` (STORE-022); смена `status`/`project_id`/`limit` вместе с
+  переданным `snapshot_cursor` другого filter binding возвращает
+  `invalid_request`.
 
-**API-013.** Snapshot **MUST** быть согласованным на момент запроса и **MUST
-NOT** содержать задачи проектов вне allowlist.
+**API-013.** Snapshot **MUST** быть согласованным на момент создания версии и
+**MUST NOT** содержать задачи проектов вне allowlist. Все страницы одной
+`snapshot_version` отражают один materialized набор строк; между страницами
+версия не пересчитывается. Истёкшая или неизвестная версия — `invalid_request`.
 
 #### `GET /v1/observer/deliveries`
 
@@ -794,14 +925,20 @@ GET /v1/observer/deliveries?after=<delivery_cursor>&limit=50
 - `after` — optional opaque `delivery_cursor`; если не передан, сервер MAY
   вернуть самый старый доступный `pending`/`delivered` элемент в пределах
   лимита;
-- ответ: `{"deliveries": [...], "next_delivery_cursor": "..."}`;
+- `delivery_cursor` отражает мутации delivery, а не только INSERT: `pending →
+  delivered`, ack, supersede и `expired` получают новый монотонный cursor
+  (STORE-004); `delivery_id` и `event_key` не меняются;
+- ответ: `{"deliveries": [...], "next_delivery_cursor": "..."}`; `null` в
+  `next_delivery_cursor` означает конец текущей страницы и **MUST NOT**
+  сбрасывать durable cursor клиента;
 - каждая delivery содержит `delivery_id`, `delivery_cursor`, `status`,
   `created_at`, `delivered_at`, `acked_at`, `superseded_at`,
   `superseded_reason`, вложенное событие EVT-001 и optional `active_claim` с
   `claim_id`, `status`, `lease_expires_at` и `claim_token` для собственного
   claim этого consumer'а;
 - `pending` delivery при выдаче **MUST** транзакционно переходить в
-  `delivered` и получать `delivered_at`; delivery TTL нет. Повторная выдача
+  `delivered`, получать `delivered_at` и новый `delivery_cursor`; delivery TTL
+  нет. Повторная выдача
   возвращает `delivered` и не создаёт новую delivery, не делает ack и не
   меняет dispatch claim;
 - deliveries других consumer'ов **MUST NOT** возвращаться.
@@ -812,8 +949,10 @@ GET /v1/observer/deliveries?after=<delivery_cursor>&limit=50
 
 **API-015.** `delivery_cursor` не привязан к consumer'у как к секрету:
 привязка обеспечивается строкой delivery с `consumer_id`. Испорченный
-`delivery_cursor` — `invalid_request`; чужой `delivery_cursor` не раскрывает
-её данные.
+`delivery_cursor`, cursor другого типа или неизвестная мутация —
+`invalid_request`; чужой `delivery_cursor` не раскрывает её данные. Курсор
+мутации остаётся валидным и после смены статуса: клиент видит новое состояние,
+а не ошибку.
 
 #### `POST /v1/observer/deliveries/{id}/ack`
 
@@ -826,7 +965,8 @@ GET /v1/observer/deliveries?after=<delivery_cursor>&limit=50
 **API-017.** Ack:
 
 - доступен только владельцу delivery; чужая delivery — `forbidden`;
-- `pending`/`delivered` → `acked`;
+- `pending`/`delivered` → `acked`; ack назначает новый `delivery_cursor`
+  (STORE-004), `delivery_id`/`event_key` не меняются;
 - повтор с тем же `request_key`/payload возвращает сохранённый ответ;
 - повтор по уже `acked` delivery возвращает 200/`acked`;
 - `expired` delivery — `invalid_request` с `details.reason = "expired"`;
@@ -861,7 +1001,8 @@ GET /v1/observer/deliveries?after=<delivery_cursor>&limit=50
 2. проверить, что `event_type = review_ready`, event и delivery не
    `superseded`; иначе `task_not_reviewable`;
 3. выполнить обязательную ленивую сверку с фактическим TaskMesh snapshot через
-   read-only views:
+   read-only views; сверка **MUST** быть одним согласованным чтением и **MUST
+   NOT** блокировать TaskMesh (без locks и без `SERIALIZABLE` против TaskMesh):
    - `task.status = review`; иначе пометить event/delivery `superseded` и
      вернуть `task_not_reviewable`;
    - вычислить canonical reviewed run по OBS-012c; сравнение его
@@ -887,7 +1028,12 @@ GET /v1/observer/deliveries?after=<delivery_cursor>&limit=50
    `claim_token` для этого ключа, создать active claim и вернуть его с
    `reviewed_run_id` и canonical run metadata.
 
-Сверка выполняется observer'ом read-only; она **MUST NOT** менять TaskMesh.
+Сверка выполняется observer'ом read-only; она **MUST NOT** менять TaskMesh и
+**MUST NOT** сериализоваться с TaskMesh mutations. Claim подтверждает состояние
+только на момент одного согласованного чтения: после изменения TaskMesh claim
+становится stale, event и delivery помечаются `superseded`, а окончательная
+защита остаётся за TaskMesh review (`task_review`). Race-тест **MUST**
+допускать `task_not_reviewable` либо выданный claim с последующим supersede.
 
 **API-020.** Успешный ответ:
 
@@ -1499,6 +1645,14 @@ snapshot одного fingerprint'а дают один `event_key`; измене
 **REC-007.** Ack не равен review completed. Только TaskMesh `task_review` и
 последующее чтение `task_get`/events подтверждают состояние задачи.
 
+**REC-008.** Live-check claim **MUST NOT** блокировать TaskMesh и подтверждает
+состояние только на момент одного согласованного чтения. После изменения
+TaskMesh claim становится stale, event и delivery помечаются `superseded`
+(STORE-018), а окончательная защита остаётся за TaskMesh review. Race-тест
+claim с TaskMesh mutation **MUST** допускать `task_not_reviewable` либо выданный
+claim с последующим supersede; скрытая сериализация или блокировка TaskMesh
+запрещена.
+
 ## 11. Безопасность
 
 **OBSSEC-001.** Действует least privilege: observer DB role read-only к
@@ -1586,9 +1740,14 @@ API. Результат reviewer — рекомендация; `task_review` в�
 | `observer_api_errors_total` | ошибки API по коду |
 | `observer_poll_duration_seconds` | длительность poll TaskMesh |
 
+Метрики **MUST** отдаваться только на loopback admin listener/CLI. Consumer API
+**MUST NOT** отдавать метрики, даже аутентифицированному consumer'у (R10).
+
 **RET-004.** Логи MUST быть structured и redacted. Readiness **MUST**
 проверять доступность БД, наличие схемы observer'а и возможность читать
-TaskMesh views.
+TaskMesh views. Readiness **MUST** быть доступна только на loopback admin
+listener/CLI, не через consumer API. Публичный `/v1/observer/healthz` остаётся
+минимальным liveness-ответом без проверки БД и схемы (R10).
 
 **RET-005.** Backup observer'а MUST выполняться вместе с PostgreSQL TaskMesh
 одним согласованным снимком. Restore MUST восстанавливать `observer_*`
@@ -1599,6 +1758,12 @@ TaskMesh views.
 `event_cursor` диапазоне для unacked deliveries. Если событие архивируется,
 metadata, необходимая для его delivery, MUST оставаться доступной до
 ack/expiry.
+
+**RET-007.** Версии snapshot (`observer_snapshots`/`observer_snapshot_items`)
+хранятся до `expires_at` по политике deployment; после истечения версия MAY
+удаляться. Cursor истёкшей или удалённой версии **MUST** возвращать
+`invalid_request`. Удаление версии snapshot **MUST NOT** затрагивать
+`observer_events`, deliveries и idempotency records.
 
 ## 13. Развёртывание
 
@@ -1617,10 +1782,13 @@ vhost/subdomain предпочтителен; path-based routing допуска�
 
 **DEP-OBS-004.** Схема `observer` и её миграции — см. OBS-010. Миграции
 observer'а MUST быть отдельными от миграций TaskMesh; используется отдельная
-таблица версии схемы observer'а.
+таблица версии схемы observer'а. Схемой владеет `taskmesh_observer_migrator`;
+runtime-роль `taskmesh_observer` DDL не имеет и схему не создаёт.
 
 **DEP-OBS-005.** Миграции observer'а MUST применяться отдельной командой или
-отдельным шагом deploy, а не автоматически при старте TaskMesh API.
+отдельным шагом deploy, а не автоматически при старте TaskMesh API. Порядок
+deploy: roles → TaskMesh views migration → observer migration → service. Роли
+создаёт deploy-шаг, не goose (OBS-013a).
 
 **DEP-OBS-006.** Service MUST поддерживать graceful shutdown: прекратить
 приём новых запросов, завершить текущую транзакцию, не оставлять
@@ -1628,7 +1796,9 @@ observer'а MUST быть отдельными от миграций TaskMesh; �
 
 **DEP-OBS-007.** Health checks MUST включать публичный
 `/v1/observer/healthz` (liveness, минимальный ответ) и отдельную
-readiness-проверку deployment, которая проверяет БД/схему. systemd SHOULD
+readiness-проверку deployment, которая проверяет БД/схему. Readiness и metrics
+**MUST** быть доступны только на loopback admin listener/CLI, не через
+consumer API (R10). systemd SHOULD
 использовать `Restart=always` и ограничения (`ProtectSystem`,
 `NoNewPrivileges`, отдельный user).
 
@@ -1637,7 +1807,9 @@ readiness-проверку deployment, которая проверяет БД/с
 Неизвестные **request**-поля по-прежнему отклоняются.
 
 **DEP-OBS-009.** Observer MUST NOT публиковать PostgreSQL наружу. DB
-connection — только из приватной сети/локального сокета.
+connection — только из приватной сети/локального сокета. Runtime использует
+один pool на одной БД, чтобы `SELECT` из views и запись observer outbox шли в
+одной транзакции; второй DSN или второе соединение не требуется (OBS-012e).
 
 **DEP-OBS-010.** Plugin MUST устанавливаться как отдельный OpenCode V2
 пакет. Observer token задаётся через secret-fd/secret store или env и **MUST
@@ -1834,6 +2006,40 @@ allowlist и subscription, выводит token ровно один раз; rota
 - coordinator не вызывает observer API; `complete`/ack выполняет plugin только
   после подтверждённого `task_review`.
 
+**ACC-OBS-027.** Событие без Run: `failed`/`blocked`/`cancelled`/`done` без
+связанного Run создаёт событие с `run_id = null` и `run_task_revision = null`,
+Git metadata null; canonical empty в `event_key` совпадает для audit и snapshot
+одного состояния; `cancelled` без Run не заимствует прежний `succeeded` Run;
+разные `run_id`/`head_commit`/`run_task_revision` дают разные `event_key` и
+`result_key`, а `updated_at`/`source_cursor`/`attempt` ключ не меняют;
+`event_id` детерминирован из `event_key` (EVT-003a).
+
+**ACC-OBS-028.** Версионированный snapshot: первая страница `GET /tasks`
+создаёт `snapshot_version` в `REPEATABLE READ`; следующие страницы читают ту же
+версию и не пересчитывают задачи; cursor содержит `snapshot_version`,
+`(updated_at, task_id)` и filter binding; неизвестный, истёкший или чужой
+filter binding cursor даёт `invalid_request`; страницы разных версий не
+смешиваются.
+
+**ACC-OBS-029.** Cursor мутаций delivery: `pending → delivered`, ack, supersede
+и `expired` назначают новый монотонный `delivery_cursor`; `delivery_id` и
+`event_key` стабильны; `next_delivery_cursor = null` не сбрасывает durable
+cursor клиента, и он видит последующие мутации; superseded delivery не
+actionable, но MAY быть acked для очистки inbox; cursor другого типа
+отклоняется.
+
+**ACC-OBS-030.** Subscriptions не ретроактивны: новая или повторно включённая
+subscription не получает старый backlog; `expired` deliveries не воскресают;
+backfill отсутствует; snapshot и claim по `event_id` без delivery остаются
+доступны.
+
+**ACC-OBS-031.** DB-роли и порядок: `taskmesh_observer_migrator` владеет схемой
+`observer` и применяет миграции; `taskmesh_observer` имеет `SELECT` только на
+пять views и DML только на observer-таблицы, без DDL и direct table access к
+TaskMesh; роли создаёт deploy-шаг, не goose; порядок roles → TaskMesh views
+migration → observer migration → service соблюдён; runtime читает views и
+пишет outbox в одной транзакции одного pool.
+
 ## 15. Non-goals и будущее
 
 **FUT-001.** Состав non-goals MVP (Jev, auto-dispatch, auto-approve,
@@ -1853,33 +2059,42 @@ broker, per-project watcher-токены) зафиксирован в OBS-007. F
 обходит SHA/ancestry проверки.
 
 **FUT-004.** Этот документ **MUST NOT** менять смысл [SPEC.md](SPEC.md).
-При принятии интеграции MUST быть добавлена ссылка из SPEC/README или
-отдельный ADR отдельной задачей; до этого OBS-SPEC-001 имеет статус Draft.
+Интеграция принята как опциональная (v0.5, Accepted); ссылки добавлены в
+SPEC §31, README и [DECISIONS.md](DECISIONS.md) (D18). Принятие **MUST NOT**
+добавлять observer в обязательные профили TaskMesh.
 
 **FUT-005.** Будущие hooks/API OpenCode V2, отличающиеся от описанных здесь,
 MUST проверяться по актуальной документации OpenCode и не должны менять
 нормативные гарантии этого документа без новой версии OBS-SPEC.
 
-## 16. Открытые вопросы для принятия
+**FUT-006.** Следующие пункты ревизии v0.4 осознанно отложены и не являются
+открытыми MUST:
 
-Non-goals и будущие ограничения зафиксированы в
-[§15](#15-non-goals-и-будущее).
+- имена и сигнатуры OpenCode V2 plugin SDK проверяются при реализации (FUT-005);
+- retention `acked` deliveries и `observer_audit` (например, 90 дней)
+  утверждается при deployment в пределах RET-002;
+- bundle fallback (FUT-003) MAY отсутствовать; без него coordinator обязан
+  явно отказать в review без remote-доступа;
+- способ хранения reviewer/Git credentials в coordinator'е (secret store, SSH
+  agent с ограничением) выбирается при реализации; расширение
+  permission-профиля reviewer требует security review (§9).
 
-1. Точный формат canonical-строки `event_key` (порядок и кодирование
-   отсутствующих значений) фиксируется в implementation note Go observer'а.
-   Набор полей fingerprint'а (`task_id`, `run_id`, `status`, `head_commit`,
-   `run_task_revision`) и запрет `tasks.updated_at`, `source_cursor`, `attempt`
-   и observer-timestamps в ключе нормативны (EVT-003). Изменение формата не
-   должно менять свойства уникальности по `event_key`.
-2. Имена и сигнатуры OpenCode V2 plugin SDK (`ctx.storage`, RPC registration,
-   TUI events) проверяются при реализации; этот документ фиксирует поведение,
-   а не SDK-сигнатуры.
-3. Политика retention для `acked` deliveries и `observer_audit`
-   (например, 90 дней) утверждается при deployment.
-4. Bundle fallback может быть отложен; при его отсутствии coordinator обязан
-   явно отказать в review без remote-доступа.
-5. Reviewer/Git credentials принадлежат coordinator'у и не передаются reviewer
-   subagent'у явно; отдельный uid/process не обязателен. Способ хранения этих
-   credentials в coordinator'е (secret store, SSH agent с ограничением)
-   выбирается при реализации; расширение permission-профиля reviewer требует
-   security review (см. [§9](#9-review-coordinator-и-credentials)).
+## 16. Закрытые вопросы ревизии v0.5
+
+§16 ревизии v0.4 закрыт. Каждый открытый вопрос получил реализацию:
+
+1. Canonical-формат `event_key`/`result_key`, canonical empty, sorting,
+   encoding, UUID namespace и test vectors — в
+   [OBSERVER_IMPLEMENTATION_NOTES.md](OBSERVER_IMPLEMENTATION_NOTES.md) (R3).
+2. Имена и сигнатуры OpenCode V2 plugin SDK — отложены в FUT-006 и
+   проверяются при реализации plugin'а.
+3. Retention `acked` deliveries и `observer_audit` — отложен в FUT-006;
+   действует в пределах RET-002.
+4. Bundle fallback — отложен в FUT-006 и FUT-003; coordinator обязан явно
+   отказать без remote-доступа.
+5. Reviewer/Git credentials в coordinator'е — отложено в FUT-006;
+   permission-профиль reviewer зафиксирован в REV-004 и OBSSEC-011.
+
+Открытых вопросов, блокирующих принятие OBS-SPEC-001, не осталось. plugin, TUI
+и review coordinator остаются вне scope central observer; полная приёмка
+OBS-SPEC-001 без них не закрывается (см. ACC-OBS-002/006/009/010/012/026).

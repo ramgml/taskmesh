@@ -1392,5 +1392,8 @@ Worker без push access передаёт self-contained bundle с server-issue
 6. Metrics, quotas и scheduling improvements.
 7. Отдельный side-effect executor с fencing-aware authorization.
 8. Merge queue для coding workflows.
+9. Опциональная интеграция observer и OpenCode —
+   [OBS-SPEC-001](OPENCODE_OBSERVER.md). Она не входит в baseline, не добавляет
+   обязательных профилей и не меняет требования этого документа.
 
 Эти этапы MUST NOT менять базовое свойство: новый harness, совместимый с документированным `R-MCP`, `S-MCP` или `HTTP` profile, подключается к TaskMesh без предварительной разработки harness-specific адаптера.
