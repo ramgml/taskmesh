@@ -242,3 +242,20 @@ event_id  = 1c83dc12-5bea-5361-bbc8-ff7b60d9ffa0
   (`source_cursor` события EVT-001) выполняет observer; view его не кодирует.
 - `resulting_status` для `task.failed`: JSON-`null` в ключе `status` и
   отсутствие ключа одинаково дают fallback `failed`.
+
+## 9. Инвариант `delivery_cursor = mutation_seq`
+
+`observer_deliveries.delivery_cursor` — `bigint NOT NULL UNIQUE` без `DEFAULT` и
+без собственной sequence. Отдельного счётчика у delivery нет: значение
+назначает writer.
+
+Инвариант: `delivery_cursor` строки delivery равен `mutation_seq` последней
+реальной мутации этой delivery. Writer в одной транзакции берёт `nextval`
+последовательности колонки `observer_delivery_mutations.mutation_seq`
+(`observer.observer_delivery_mutations_mutation_seq_seq`), пишет строку журнала
+`observer_delivery_mutations` с этим `mutation_seq` и обновляет
+`observer_deliveries.delivery_cursor` тем же значением. Read receipt
+`pending → delivered` в журнал не пишется и cursor не двигает.
+
+Инвариант проверяется тестами OBS-IMP-005. DB-trigger для него сознательно не
+вводится: источник истины журнала — writer, а не триггер.

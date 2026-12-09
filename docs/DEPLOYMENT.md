@@ -132,6 +132,32 @@ psql "$DSN" -v ON_ERROR_STOP=1 -f deploy/observer/provision_roles.sql
 Views используют `security_invoker` и требуют PostgreSQL 15+; проект
 развёрнут на PostgreSQL 17.
 
+### 4.2. Миграции схемы observer
+
+`taskmesh-observer migrate` применяет миграции схемы `observer`. Команду
+запускают от роли `taskmesh_observer_migrator`. Строку подключения передают в
+`TASKMESH_OBSERVER_MIGRATE_DSN`.
+
+`TASKMESH_OBSERVER_MIGRATE_DSN` должен указывать на роль
+`taskmesh_observer_migrator` с включённым `LOGIN` и паролем: скрипт
+провижининга создаёт роль в состоянии `NOLOGIN`, а без `LOGIN` подключение не
+откроется и `CREATE SCHEMA observer` не пройдёт.
+
+```bash
+sudo -u taskmesh env TASKMESH_OBSERVER_MIGRATE_DSN="$OBSERVER_MIGRATE_DSN" \
+  taskmesh-observer migrate
+```
+
+Runtime (`taskmesh-observer serve`) миграции не применяет. Runtime открывает
+один pool с `TASKMESH_OBSERVER_DATABASE_DSN` от роли `taskmesh_observer`.
+Runtime читает views TaskMesh и пишет таблицы observer через этот pool.
+Runtime проверяет версию схемы observer при старте. При несовпадении версии
+runtime завершается с ошибкой. Сообщение об ошибке требует выполнить
+`taskmesh-observer migrate`.
+
+Порядок провижининга: роли → views TaskMesh → `taskmesh-observer migrate` →
+`taskmesh-observer serve`.
+
 ## 5. Обратный прокси
 
 ```caddy

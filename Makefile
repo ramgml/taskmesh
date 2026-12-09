@@ -49,12 +49,14 @@ build:
 	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-mcp ./cmd/taskmesh-mcp
 	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-admin ./cmd/taskmesh-admin
 	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-runner ./cmd/taskmesh-runner
+	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-observer ./cmd/taskmesh-observer
 
 smoke: build
 	./$(BIN_DIR)/taskmesh-server -version
 	./$(BIN_DIR)/taskmesh-mcp -version
 	./$(BIN_DIR)/taskmesh-admin version
 	./$(BIN_DIR)/taskmesh-runner -version
+	./$(BIN_DIR)/taskmesh-observer -version
 
 check: fmt-check vet test race
 

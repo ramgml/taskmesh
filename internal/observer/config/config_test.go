@@ -1,0 +1,125 @@
+package config
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func lookupFrom(values map[string]string) LookupFunc {
+	return func(name string) (string, bool) {
+		value, ok := values[name]
+		return value, ok
+	}
+}
+
+func TestLoadDefaults(t *testing.T) {
+	cfg, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+		"TASKMESH_OBSERVER_DATABASE_DSN": "postgres://observer@127.0.0.1/taskmesh",
+	}))
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+
+	if cfg.HTTP.Addr != "127.0.0.1:8091" {
+		t.Errorf("HTTP_ADDR = %q", cfg.HTTP.Addr)
+	}
+	if cfg.HTTP.AdminAddr != "127.0.0.1:9091" {
+		t.Errorf("ADMIN_ADDR = %q", cfg.HTTP.AdminAddr)
+	}
+	if cfg.Database.TaskMeshSchema != "public" {
+		t.Errorf("TASKMESH_SCHEMA = %q", cfg.Database.TaskMeshSchema)
+	}
+	if cfg.ClaimTTL != 30*time.Minute {
+		t.Errorf("CLAIM_TTL = %s", cfg.ClaimTTL)
+	}
+	if cfg.SnapshotTTL != 24*time.Hour {
+		t.Errorf("SNAPSHOT_TTL = %s", cfg.SnapshotTTL)
+	}
+	if cfg.Database.MaxConns != 20 || cfg.Database.MinConns != 2 {
+		t.Errorf("pool defaults = %d/%d", cfg.Database.MaxConns, cfg.Database.MinConns)
+	}
+	if cfg.Logging.Level != "info" || cfg.Logging.Format != "json" {
+		t.Errorf("logging defaults = %s/%s", cfg.Logging.Level, cfg.Logging.Format)
+	}
+}
+
+func TestLoadRequiresDatabaseDSN(t *testing.T) {
+	_, err := LoadFrom(ModeServe, lookupFrom(nil))
+	if err == nil || !strings.Contains(err.Error(), "TASKMESH_OBSERVER_DATABASE_DSN") {
+		t.Fatalf("LoadFrom without DSN = %v, want a DATABASE_DSN error", err)
+	}
+}
+
+func TestLoadRequiresMigrateDSNInMigrateMode(t *testing.T) {
+	values := map[string]string{
+		"TASKMESH_OBSERVER_DATABASE_DSN": "postgres://observer@127.0.0.1/taskmesh",
+	}
+	_, err := LoadFrom(ModeMigrate, lookupFrom(values))
+	if err == nil || !strings.Contains(err.Error(), "TASKMESH_OBSERVER_MIGRATE_DSN") {
+		t.Fatalf("LoadFrom in migrate mode without MIGRATE_DSN = %v", err)
+	}
+
+	values["TASKMESH_OBSERVER_MIGRATE_DSN"] = "postgres://migrator@127.0.0.1/taskmesh"
+	if _, err := LoadFrom(ModeMigrate, lookupFrom(values)); err != nil {
+		t.Fatalf("LoadFrom in migrate mode: %v", err)
+	}
+
+	// The migrate command runs with the migrator DSN only.
+	delete(values, "TASKMESH_OBSERVER_DATABASE_DSN")
+	if _, err := LoadFrom(ModeMigrate, lookupFrom(values)); err != nil {
+		t.Fatalf("LoadFrom in migrate mode with only the migrator DSN: %v", err)
+	}
+
+	// The serve mode does not require the migrator DSN.
+	values["TASKMESH_OBSERVER_DATABASE_DSN"] = "postgres://observer@127.0.0.1/taskmesh"
+	delete(values, "TASKMESH_OBSERVER_MIGRATE_DSN")
+	if _, err := LoadFrom(ModeServe, lookupFrom(values)); err != nil {
+		t.Fatalf("LoadFrom in serve mode: %v", err)
+	}
+}
+
+func TestLoadRejectsClaimTTLAboveMaximum(t *testing.T) {
+	_, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+		"TASKMESH_OBSERVER_DATABASE_DSN": "postgres://observer@127.0.0.1/taskmesh",
+		"TASKMESH_OBSERVER_CLAIM_TTL":    "3h",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "CLAIM_TTL") {
+		t.Fatalf("LoadFrom with a 3h claim TTL = %v, want a CLAIM_TTL error", err)
+	}
+}
+
+func TestLoadRejectsInvalidAddress(t *testing.T) {
+	for _, name := range []string{
+		"TASKMESH_OBSERVER_HTTP_ADDR",
+		"TASKMESH_OBSERVER_ADMIN_ADDR",
+	} {
+		_, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+			"TASKMESH_OBSERVER_DATABASE_DSN": "postgres://observer@127.0.0.1/taskmesh",
+			name:                             "not-an-address",
+		}))
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Fatalf("LoadFrom with %s=not-an-address = %v", name, err)
+		}
+	}
+}
+
+func TestLoadRejectsNonLoopbackAdminAddress(t *testing.T) {
+	_, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+		"TASKMESH_OBSERVER_DATABASE_DSN": "postgres://observer@127.0.0.1/taskmesh",
+		"TASKMESH_OBSERVER_ADMIN_ADDR":   "0.0.0.0:9091",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("LoadFrom with a public admin address = %v", err)
+	}
+}
+
+func TestLoadRejectsInvalidTaskMeshSchema(t *testing.T) {
+	_, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+		"TASKMESH_OBSERVER_DATABASE_DSN":    "postgres://observer@127.0.0.1/taskmesh",
+		"TASKMESH_OBSERVER_TASKMESH_SCHEMA": "public; DROP SCHEMA public",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "TASKMESH_SCHEMA") {
+		t.Fatalf("LoadFrom with an invalid schema = %v", err)
+	}
+}
