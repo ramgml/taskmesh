@@ -162,7 +162,7 @@ OBS-IMP-001 → OBS-IMP-002 → OBS-IMP-003 ─┬→ OBS-IMP-004 ─┐
 
 **Зависимости:** OBS-IMP-001.
 
-**Scope:** `migrations/00003_observer_views.sql`, deploy-скрипт/runbook
+**Scope:** `migrations/00004_observer_views.sql`, deploy-скрипт/runbook
 провижининга ролей, `tests/migrations/observer_views_test.go`. Один владелец
 на TaskMesh views migration.
 

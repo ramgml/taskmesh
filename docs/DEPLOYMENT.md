@@ -97,6 +97,41 @@ taskmesh-admin agent --dsn "$DSN" --project alpha --name managed-runner \
   --scope tasks:read,tasks:execute --capability managed_execution
 ```
 
+### 4.1. Роли PostgreSQL для observer
+
+Если на стенде работает `taskmesh-observer`, сначала провижинятся роли БД.
+Порядок: роли → миграция views TaskMesh → миграция схемы observer → запуск
+службы.
+
+```bash
+psql "$DSN" -v ON_ERROR_STOP=1 -f deploy/observer/provision_roles.sql
+```
+
+Скрипт создаёт роли `taskmesh_observer_migrator` и `taskmesh_observer`, если их
+нет, в состоянии `NOLOGIN`. Роль `taskmesh_observer_migrator` получает
+`CREATE` на базу: схему `observer` создаёт observer-миграция от её имени,
+владелец схемы — она же. Сам скрипт схему `observer` не создаёт.
+Если views контракта observer уже существуют в текущей схеме, скрипт выдаёт
+`taskmesh_observer` право `USAGE` на схему и `SELECT` на пять views.
+Прав на таблицы TaskMesh он не выдаёт.
+
+Запускайте скрипт с тем же `search_path`/схемой, что и TaskMesh-миграцию.
+Иначе скрипт выдаст предупреждение `observer views not found in schema ...`
+и не выдаст гранты.
+
+Скрипт выполняется ролью с `CREATEROLE` и правом выдать `CREATE ON DATABASE`
+(владелец базы или superuser).
+
+Повторный запуск безопасен в любом порядке относительно views: недостающие
+роли досоздаются, права перевыдаются.
+
+Роли не создаёт goose-миграция. `LOGIN` и пароль оператор включает отдельно
+через `ALTER ROLE ... LOGIN PASSWORD ...`. При восстановлении из бэкапа роли
+провижинятся заново: `pg_dump` их не содержит.
+
+Views используют `security_invoker` и требуют PostgreSQL 15+; проект
+развёрнут на PostgreSQL 17.
+
 ## 5. Обратный прокси
 
 ```caddy

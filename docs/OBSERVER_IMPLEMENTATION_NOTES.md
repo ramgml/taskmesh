@@ -233,3 +233,12 @@ event_id  = 1c83dc12-5bea-5361-bbc8-ff7b60d9ffa0
 новых полей события и не меняют требования EVT-001…EVT-013, STORE-001…STORE-023
 и API-001…API-029. Имена и сигнатуры OpenCode V2 plugin SDK сюда не входят и
 проверяются при реализации plugin'а.
+
+## 8. Имена колонок observer views
+
+- `observer_event_metadata` отдаёт `type` (`event_type` события TaskMesh) и
+  `created_at` (время события) без переименования; эти имена — часть контракта.
+- `source_cursor` в view имеет тип `bigint`. Преобразование в opaque string
+  (`source_cursor` события EVT-001) выполняет observer; view его не кодирует.
+- `resulting_status` для `task.failed`: JSON-`null` в ключе `status` и
+  отсутствие ключа одинаково дают fallback `failed`.
