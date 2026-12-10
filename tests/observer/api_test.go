@@ -11,12 +11,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"gopkg.in/yaml.v3"
 
 	observerauth "github.com/taskmesh/taskmesh/internal/observer/auth"
 	"github.com/taskmesh/taskmesh/internal/observer/httpapi"
@@ -24,6 +26,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/observer/snapshots"
 	obspostgres "github.com/taskmesh/taskmesh/internal/observer/store/postgres"
 	"github.com/taskmesh/taskmesh/internal/observer/testkit"
+	"github.com/taskmesh/taskmesh/internal/ratelimit"
 )
 
 // startAPI builds the public listener handler against the fixture database.
@@ -1240,15 +1243,18 @@ func TestAPIAckRace(t *testing.T) {
 		err    error
 	}
 	results := make(chan result, 2)
+	start := make(chan struct{})
 	var wait sync.WaitGroup
 	for _, key := range []string{"race-1", "race-2"} {
 		wait.Add(1)
 		go func(key string) {
 			defer wait.Done()
+			<-start
 			status, body, err := ackPost(server, deliveryID, token, key)
 			results <- result{status: status, body: body, err: err}
 		}(key)
 	}
+	close(start)
 	wait.Wait()
 	close(results)
 
@@ -1257,18 +1263,15 @@ func TestAPIAckRace(t *testing.T) {
 		if result.err != nil {
 			t.Fatalf("ack request: %v", result.err)
 		}
-		switch result.status {
-		case http.StatusOK:
-			okCount++
-		case http.StatusConflict:
-			// The loser may observe the state change as a deterministic
-			// conflict; it must never be a server error.
-		default:
+		// Both keys are distinct, so the loser waits on the row lock, re-reads
+		// the already acked row and returns the current acked state (200).
+		if result.status != http.StatusOK {
 			t.Fatalf("ack race status = %d: %s", result.status, result.body)
 		}
+		okCount++
 	}
-	if okCount == 0 {
-		t.Fatal("neither concurrent ack succeeded")
+	if okCount != 2 {
+		t.Fatalf("successful acks = %d, want 2", okCount)
 	}
 
 	var ackMutations int
@@ -1311,31 +1314,25 @@ func TestAPIAckDoesNotTouchTaskMesh(t *testing.T) {
 	pollOnce(f, t)
 
 	type taskMeshState struct {
-		Tasks      int
-		TaskStamp  time.Time
-		Runs       int
-		RunStamp   time.Time
-		Events     int
-		EventStamp time.Time
+		Tasks  string
+		Runs   string
+		Events string
+	}
+	digest := func(table, orderBy string) string {
+		var value string
+		query := `SELECT md5(COALESCE(string_agg(t::text, '|' ORDER BY ` + orderBy + `), ''))
+			FROM ` + table + ` AS t`
+		if err := f.h.Pool.QueryRow(context.Background(), query).Scan(&value); err != nil {
+			t.Fatalf("digest %s: %v", table, err)
+		}
+		return value
 	}
 	readState := func() taskMeshState {
-		var state taskMeshState
-		if err := f.h.Pool.QueryRow(context.Background(),
-			`SELECT count(*), COALESCE(max(updated_at), 'epoch'::timestamptz) FROM tasks`).
-			Scan(&state.Tasks, &state.TaskStamp); err != nil {
-			t.Fatalf("read tasks: %v", err)
+		return taskMeshState{
+			Tasks:  digest("tasks", "t.id"),
+			Runs:   digest("task_runs", "t.id"),
+			Events: digest("task_events", "t.cursor"),
 		}
-		if err := f.h.Pool.QueryRow(context.Background(),
-			`SELECT count(*), COALESCE(max(started_at), 'epoch'::timestamptz) FROM task_runs`).
-			Scan(&state.Runs, &state.RunStamp); err != nil {
-			t.Fatalf("read task_runs: %v", err)
-		}
-		if err := f.h.Pool.QueryRow(context.Background(),
-			`SELECT count(*), COALESCE(max(created_at), 'epoch'::timestamptz) FROM task_events`).
-			Scan(&state.Events, &state.EventStamp); err != nil {
-			t.Fatalf("read task_events: %v", err)
-		}
-		return state
 	}
 
 	before := readState()
@@ -1407,5 +1404,101 @@ func TestAPILimitBoundaries(t *testing.T) {
 	if len(deliveryPage.Deliveries) != 2 || deliveryPage.NextDeliveryCursor != nil {
 		t.Fatalf("exact deliveries page = %d, next %v",
 			len(deliveryPage.Deliveries), deliveryPage.NextDeliveryCursor)
+	}
+}
+
+// TestAPIRateLimitedAndContract verifies that the consumer endpoints answer
+// 429 with rate_limited and that the published contract documents it.
+func TestAPIRateLimitedAndContract(t *testing.T) {
+	f := newObserverFixture(t)
+	store := runtimeStore(t, f.h, nil)
+	apiStore := obspostgres.NewAPI(f.h.Pool, "public")
+	handler := httpapi.NewPublicHandler(httpapi.PublicOptions{
+		Auth: store,
+		Snapshots: snapshots.New(f.h.Pool, snapshots.Options{
+			Schema: "public",
+			TTL:    time.Hour,
+			Enrich: apiStore.Enrich,
+		}),
+		Deliveries:  apiStore,
+		RateLimiter: ratelimit.New(1, 1),
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	_, token := newAPIConsumer(t, store, "rate-limited", uuid.MustParse(fixtureProject))
+
+	first := apiRequest(t, server, http.MethodGet, httpapi.TasksPath, token, "")
+	if first.Status != http.StatusOK {
+		t.Fatalf("first GET tasks = %d: %s", first.Status, first.Body)
+	}
+	second := apiRequest(t, server, http.MethodGet, httpapi.TasksPath, token, "")
+	if second.Status != http.StatusTooManyRequests {
+		t.Fatalf("second GET tasks = %d, want 429", second.Status)
+	}
+	var envelope struct {
+		Code string `json:"code"`
+	}
+	decodeJSON(t, second, &envelope)
+	if envelope.Code != "rate_limited" {
+		t.Fatalf("code = %q, want rate_limited", envelope.Code)
+	}
+
+	raw, err := os.ReadFile("../../api/observer.openapi.yaml")
+	if err != nil {
+		t.Fatalf("read the OpenAPI contract: %v", err)
+	}
+	var document map[string]any
+	if err := yaml.Unmarshal(raw, &document); err != nil {
+		t.Fatalf("parse the OpenAPI contract: %v", err)
+	}
+	components, ok := document["components"].(map[string]any)
+	if !ok {
+		t.Fatal("the contract has no components")
+	}
+	responses, ok := components["responses"].(map[string]any)
+	if !ok || responses["TooManyRequests"] == nil {
+		t.Fatal("the contract has no TooManyRequests response")
+	}
+
+	paths, ok := document["paths"].(map[string]any)
+	if !ok {
+		t.Fatal("the contract has no paths")
+	}
+	assertResponseRef := func(path, method, status, want string) {
+		t.Helper()
+		entry, ok := paths[path].(map[string]any)
+		if !ok {
+			t.Fatalf("path %s is missing", path)
+		}
+		operation, ok := entry[method].(map[string]any)
+		if !ok {
+			t.Fatalf("%s %s is missing", method, path)
+		}
+		operationResponses, ok := operation["responses"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s %s has no responses", method, path)
+		}
+		response, ok := operationResponses[status].(map[string]any)
+		if !ok {
+			t.Fatalf("%s %s has no %s response", method, path, status)
+		}
+		ref, _ := response["$ref"].(string)
+		if !strings.HasSuffix(ref, "/"+want) {
+			t.Fatalf("%s %s %s ref = %q, want %s", method, path, status, ref, want)
+		}
+	}
+	assertResponseRef("/v1/observer/tasks", "get", "429", "TooManyRequests")
+	assertResponseRef("/v1/observer/deliveries", "get", "429", "TooManyRequests")
+	assertResponseRef("/v1/observer/deliveries/{id}/ack", "post", "429", "TooManyRequests")
+	assertResponseRef("/v1/observer/deliveries", "get", "403", "Forbidden")
+
+	health, ok := paths["/v1/observer/healthz"].(map[string]any)
+	if !ok {
+		t.Fatal("healthz is missing")
+	}
+	healthGet, _ := health["get"].(map[string]any)
+	healthResponses, _ := healthGet["responses"].(map[string]any)
+	if _, exists := healthResponses["429"]; exists {
+		t.Fatal("healthz must not document a 429 response")
 	}
 }
