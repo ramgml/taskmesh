@@ -89,6 +89,37 @@ func TestLoadRejectsClaimTTLAboveMaximum(t *testing.T) {
 	}
 }
 
+func TestLoadClaimTTLBounds(t *testing.T) {
+	// Below the 1m minimum the claim could expire before the client sees the
+	// response, so the configuration rejects it (STORE-017).
+	for _, value := range []string{"30s", "0s", "-1m"} {
+		_, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+			"TASKMESH_OBSERVER_DATABASE_DSN": "postgres://observer@127.0.0.1/taskmesh",
+			"TASKMESH_OBSERVER_CLAIM_TTL":    value,
+		}))
+		if err == nil || !strings.Contains(err.Error(), "CLAIM_TTL") {
+			t.Fatalf("LoadFrom with CLAIM_TTL=%s = %v, want a CLAIM_TTL error", value, err)
+		}
+	}
+
+	// Both bounds are accepted, and the value is parsed as a duration.
+	for value, want := range map[string]time.Duration{
+		"1m": time.Minute,
+		"2h": 2 * time.Hour,
+	} {
+		cfg, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+			"TASKMESH_OBSERVER_DATABASE_DSN": "postgres://observer@127.0.0.1/taskmesh",
+			"TASKMESH_OBSERVER_CLAIM_TTL":    value,
+		}))
+		if err != nil {
+			t.Fatalf("LoadFrom with CLAIM_TTL=%s: %v", value, err)
+		}
+		if cfg.ClaimTTL != want {
+			t.Fatalf("CLAIM_TTL=%s loaded as %s, want %s", value, cfg.ClaimTTL, want)
+		}
+	}
+}
+
 func TestLoadRejectsInvalidAddress(t *testing.T) {
 	for _, name := range []string{
 		"TASKMESH_OBSERVER_HTTP_ADDR",
