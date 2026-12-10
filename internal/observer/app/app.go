@@ -17,6 +17,7 @@ import (
 	tserver "github.com/taskmesh/taskmesh/internal/app"
 	"github.com/taskmesh/taskmesh/internal/observer/auth"
 	"github.com/taskmesh/taskmesh/internal/observer/config"
+	"github.com/taskmesh/taskmesh/internal/observer/dispatch"
 	"github.com/taskmesh/taskmesh/internal/observer/httpapi"
 	observerMigrate "github.com/taskmesh/taskmesh/internal/observer/migrate"
 	"github.com/taskmesh/taskmesh/internal/observer/reconcile"
@@ -66,6 +67,8 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 
 	authStore := auth.NewStore(pool).WithLogger(logger)
 	apiStore := obspostgres.NewAPI(pool, cfg.Database.TaskMeshSchema)
+	dispatchStore := dispatch.New(obspostgres.NewDispatch(pool, cfg.Database.TaskMeshSchema),
+		dispatch.Options{TTL: cfg.ClaimTTL})
 	materializer := snapshots.New(pool, snapshots.Options{
 		TTL:    cfg.SnapshotTTL,
 		Schema: cfg.Database.TaskMeshSchema,
@@ -88,6 +91,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 			Auth:          authStore,
 			Snapshots:     materializer,
 			Deliveries:    apiStore,
+			Dispatches:    dispatchStore,
 			RateLimiter:   limiter,
 			IPRateLimiter: ipLimiter,
 			BodyLimit:     cfg.API.BodyLimitBytes,

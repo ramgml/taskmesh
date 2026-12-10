@@ -27,6 +27,10 @@ const (
 	TasksPath = "/v1/observer/tasks"
 	// DeliveriesPath is the delivery list endpoint.
 	DeliveriesPath = "/v1/observer/deliveries"
+	// DispatchesPath is the dispatch claim lookup and lifecycle base path.
+	DispatchesPath = "/v1/observer/dispatches"
+	// DispatchesClaimPath is the dispatch claim endpoint.
+	DispatchesClaimPath = DispatchesPath + "/claim"
 )
 
 // Readiness configures the readiness probe.
