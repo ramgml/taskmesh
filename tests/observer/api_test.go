@@ -30,15 +30,16 @@ func startAPI(t *testing.T, f *observerFixture, logger *slog.Logger) (*httptest.
 	t.Helper()
 
 	store := runtimeStore(t, f.h, logger)
+	apiStore := obspostgres.NewAPI(f.h.Pool, "public")
 	handler := httpapi.NewPublicHandler(httpapi.PublicOptions{
 		Auth: store,
 		Snapshots: snapshots.New(f.h.Pool, snapshots.Options{
 			Schema: "public",
 			TTL:    time.Hour,
+			Enrich: apiStore.Enrich,
 		}),
-		Deliveries:     obspostgres.NewAPI(f.h.Pool, "public"),
-		SnapshotEvents: obspostgres.NewAPI(f.h.Pool, "public"),
-		Logger:         logger,
+		Deliveries: apiStore,
+		Logger:     logger,
 	})
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
@@ -56,6 +57,34 @@ func newAPIConsumer(t *testing.T, store *observerauth.Store, name string,
 		subscriptions = append(subscriptions, observerauth.SubscriptionOptions{
 			ProjectID:  project,
 			EventTypes: observerauth.DefaultEventTypes,
+		})
+	}
+	result, err := store.Bootstrap(context.Background(), observerauth.BootstrapOptions{
+		DisplayName:   name,
+		Projects:      projects,
+		Subscriptions: subscriptions,
+	})
+	if err != nil {
+		t.Fatalf("Bootstrap(%s): %v", name, err)
+	}
+	return result.Consumer, result.Token
+}
+
+// newAPIConsumerWithTypes creates a consumer with per-project event types.
+// Projects without an explicit type set use the default set.
+func newAPIConsumerWithTypes(t *testing.T, store *observerauth.Store, name string,
+	types map[uuid.UUID][]string, projects ...uuid.UUID) (observerauth.Consumer, string) {
+	t.Helper()
+
+	subscriptions := make([]observerauth.SubscriptionOptions, 0, len(projects))
+	for _, project := range projects {
+		eventTypes := types[project]
+		if len(eventTypes) == 0 {
+			eventTypes = observerauth.DefaultEventTypes
+		}
+		subscriptions = append(subscriptions, observerauth.SubscriptionOptions{
+			ProjectID:  project,
+			EventTypes: eventTypes,
 		})
 	}
 	result, err := store.Bootstrap(context.Background(), observerauth.BootstrapOptions{
@@ -145,6 +174,7 @@ type snapshotItemPayload struct {
 	ReviewedRunID *string `json:"reviewed_run_id"`
 	RunID         *string `json:"run_id"`
 	HeadCommit    *string `json:"head_commit"`
+	CreatedAt     string  `json:"created_at"`
 }
 
 type snapshotPayload struct {
@@ -166,6 +196,30 @@ func seedReviewState(f *observerFixture, t *testing.T, taskID, runID, projectID,
 		RunID:     runID,
 		Type:      "task.reviewed",
 		Data:      map[string]any{"status": "review", "revision": 8},
+		CreatedAt: updatedAt,
+	})
+}
+
+// seedProvenanceState seeds a non-review task with its provenance run and
+// audit record (EVT-001b).
+func seedProvenanceState(f *observerFixture, t *testing.T, taskID, runID, projectID,
+	status, head string, updatedAt time.Time) {
+	t.Helper()
+	eventType := map[string]string{
+		"failed":    "task.failed",
+		"blocked":   "task.blocked",
+		"cancelled": "task.cancelled",
+		"done":      "task.done",
+	}[status]
+	f.h.SeedTask(testkit.TaskSeed{
+		ID: taskID, ProjectID: projectID, Status: status, UpdatedAt: updatedAt,
+	})
+	f.seedRunWithGit(t, runID, taskID, 1, 7, head)
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID:    taskID,
+		RunID:     runID,
+		Type:      eventType,
+		Data:      map[string]any{"status": status},
 		CreatedAt: updatedAt,
 	})
 }
@@ -783,8 +837,9 @@ func TestAPISnapshotCanonicalMetadataWithoutEvent(t *testing.T) {
 	}
 }
 
-// TestAPISnapshotDoneWithoutEvent verifies that a "done" task, whose event is
-// disabled by default, is still present with a canonical key (API-012).
+// TestAPISnapshotDoneWithoutEvent verifies that a "done" task appears only
+// when a real done event exists (an enabled done subscription), and that its
+// snapshot identity matches the event (EVT-002/EVT-008).
 func TestAPISnapshotDoneWithoutEvent(t *testing.T) {
 	f := newObserverFixture(t)
 	server, store := startAPI(t, f, nil)
@@ -801,7 +856,37 @@ func TestAPISnapshotDoneWithoutEvent(t *testing.T) {
 		t.Fatalf("events = %d, want 0 (done is disabled by default)", got)
 	}
 
-	page := apiRequest(t, server, http.MethodGet, httpapi.TasksPath+"?status=done", token, "")
+	// Without a done subscription there is no done event, so the row is
+	// omitted: its identity would never arrive as a delivery.
+	disabled := apiRequest(t, server, http.MethodGet, httpapi.TasksPath+"?status=done", token, "")
+	if disabled.Status != http.StatusOK {
+		t.Fatalf("GET tasks?status=done = %d: %s", disabled.Status, disabled.Body)
+	}
+	var empty snapshotPayload
+	decodeJSON(t, disabled, &empty)
+	if len(empty.Tasks) != 0 {
+		t.Fatalf("done tasks without a subscription = %d, want 0", len(empty.Tasks))
+	}
+
+	// Enable done explicitly and materialize the event.
+	_, doneToken := newAPIConsumerWithTypes(t, store, "snapshot-done-on",
+		map[uuid.UUID][]string{uuid.MustParse(fixtureProject): {"done"}},
+		uuid.MustParse(fixtureProject))
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: taskID, Type: "task.completed",
+		Data:      map[string]any{"status": "done"},
+		CreatedAt: time.Date(2026, 12, 8, 18, 0, 1, 0, time.UTC),
+	})
+	pollOnce(f, t)
+
+	var storedKey, storedID string
+	if err := f.h.Pool.QueryRow(context.Background(),
+		`SELECT event_key, event_id::text FROM observer.observer_events WHERE task_id = $1`,
+		taskID).Scan(&storedKey, &storedID); err != nil {
+		t.Fatalf("read the done event: %v", err)
+	}
+
+	page := apiRequest(t, server, http.MethodGet, httpapi.TasksPath+"?status=done", doneToken, "")
 	if page.Status != http.StatusOK {
 		t.Fatalf("GET tasks?status=done = %d: %s", page.Status, page.Body)
 	}
@@ -811,8 +896,12 @@ func TestAPISnapshotDoneWithoutEvent(t *testing.T) {
 		t.Fatalf("done tasks = %d, want 1", len(snapshot.Tasks))
 	}
 	row := snapshot.Tasks[0]
-	if row.EventID == "" || row.EventKey == "" || row.EventType != "done" {
-		t.Fatalf("done row lacks a canonical identity: %+v", row)
+	if row.EventID != storedID || row.EventKey != storedKey {
+		t.Fatalf("done row %s/%s does not match the event %s/%s",
+			row.EventKey, row.EventID, storedKey, storedID)
+	}
+	if row.EventType != "done" {
+		t.Fatalf("event_type = %q, want done", row.EventType)
 	}
 	if row.ProjectName != "alpha" {
 		t.Fatalf("project_name = %q, want alpha", row.ProjectName)
@@ -873,5 +962,168 @@ func TestAPISnapshotPaginationSkipsRowsWithoutEvent(t *testing.T) {
 		if row.ProjectName != "alpha" {
 			t.Fatalf("project_name = %q, want alpha", row.ProjectName)
 		}
+	}
+}
+
+// TestAPISnapshotParityAllStatuses verifies that a version materialized before
+// the poll carries the same event identity that reconcile writes afterwards
+// for review and for every provenance status (EVT-001b).
+func TestAPISnapshotParityAllStatuses(t *testing.T) {
+	cases := []struct {
+		status string
+		seed   func(*observerFixture, *testing.T, string, string, string, string, time.Time)
+	}{
+		{"review", func(f *observerFixture, t *testing.T, taskID, runID, projectID, head string, at time.Time) {
+			seedReviewState(f, t, taskID, runID, projectID, head, at)
+		}},
+		{"failed", func(f *observerFixture, t *testing.T, taskID, runID, projectID, head string, at time.Time) {
+			seedProvenanceState(f, t, taskID, runID, projectID, "failed", head, at)
+		}},
+		{"blocked", func(f *observerFixture, t *testing.T, taskID, runID, projectID, head string, at time.Time) {
+			seedProvenanceState(f, t, taskID, runID, projectID, "blocked", head, at)
+		}},
+		{"cancelled", func(f *observerFixture, t *testing.T, taskID, runID, projectID, head string, at time.Time) {
+			seedProvenanceState(f, t, taskID, runID, projectID, "cancelled", head, at)
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.status, func(t *testing.T) {
+			f := newObserverFixture(t)
+			server, store := startAPI(t, f, nil)
+			_, token := newAPIConsumer(t, store, "parity-"+tc.status, uuid.MustParse(fixtureProject))
+
+			taskID := uuid.NewString()
+			runID := uuid.NewString()
+			tc.seed(f, t, taskID, runID, fixtureProject, fixtureHeadA,
+				time.Date(2026, 12, 8, 20, 0, 0, 0, time.UTC))
+
+			before := apiRequest(t, server, http.MethodGet, httpapi.TasksPath, token, "")
+			if before.Status != http.StatusOK {
+				t.Fatalf("GET tasks before poll = %d: %s", before.Status, before.Body)
+			}
+			var snapshot snapshotPayload
+			decodeJSON(t, before, &snapshot)
+			if len(snapshot.Tasks) != 1 {
+				t.Fatalf("tasks before poll = %d, want 1", len(snapshot.Tasks))
+			}
+			row := snapshot.Tasks[0]
+			if row.EventID == "" || row.EventKey == "" || row.ProjectName != "alpha" {
+				t.Fatalf("row metadata = %+v", row)
+			}
+
+			pollOnce(f, t)
+
+			var storedKey, storedID string
+			if err := f.h.Pool.QueryRow(context.Background(),
+				`SELECT event_key, event_id::text FROM observer.observer_events WHERE task_id = $1`,
+				taskID).Scan(&storedKey, &storedID); err != nil {
+				t.Fatalf("read the materialized event: %v", err)
+			}
+			if storedKey != row.EventKey || storedID != row.EventID {
+				t.Fatalf("parity mismatch: snapshot %s/%s, reconcile %s/%s",
+					row.EventKey, row.EventID, storedKey, storedID)
+			}
+		})
+	}
+}
+
+// TestAPISnapshotVersionMetadataIsStable verifies that a version stores its
+// metadata once: a poll that materializes a new event does not change the
+// payload of an existing version (API-013, STORE-022).
+func TestAPISnapshotVersionMetadataIsStable(t *testing.T) {
+	f := newObserverFixture(t)
+	ctx := context.Background()
+
+	const consumerID = "cns_stable"
+	const taskID = "75000000-0000-4000-8000-000000000001"
+	const runID = "76000000-0000-4000-8000-000000000001"
+	f.h.SeedConsumer(testkit.ConsumerSeed{
+		ID: consumerID, ProjectAllowlist: []string{fixtureProject},
+	})
+	seedReviewState(f, t, taskID, runID, fixtureProject, fixtureHeadA,
+		time.Date(2026, 12, 8, 21, 0, 0, 0, time.UTC))
+
+	apiStore := obspostgres.NewAPI(f.h.Pool, "public")
+	materializer := snapshots.New(f.h.Pool, snapshots.Options{
+		Schema: "public",
+		TTL:    time.Hour,
+		Enrich: apiStore.Enrich,
+	})
+	filter := snapshots.Filter{
+		Statuses: []string{"review", "failed", "blocked", "cancelled", "done"},
+		Limit:    50,
+	}
+	filterKey, err := filter.Key()
+	if err != nil {
+		t.Fatalf("filter key: %v", err)
+	}
+	version, err := materializer.Create(ctx, consumerID, filter)
+	if err != nil {
+		t.Fatalf("Create(): %v", err)
+	}
+
+	first, _, err := materializer.Page(ctx, consumerID, version.SnapshotVersion, filterKey, nil, 10)
+	if err != nil {
+		t.Fatalf("Page() before poll: %v", err)
+	}
+	if len(first) != 1 {
+		t.Fatalf("items before poll = %d, want 1", len(first))
+	}
+	before := append([]byte(nil), first[0].Payload...)
+
+	var beforePayload snapshotItemPayload
+	if err := json.Unmarshal(before, &beforePayload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if beforePayload.EventKey == "" || beforePayload.EventID == "" || beforePayload.CreatedAt == "" {
+		t.Fatalf("payload lacks canonical metadata: %s", before)
+	}
+
+	// Materialize the event through the normal poll.
+	pollOnce(f, t)
+	if got := f.h.CountRows("observer.observer_events"); got != 1 {
+		t.Fatalf("events after poll = %d, want 1", got)
+	}
+
+	second, _, err := materializer.Page(ctx, consumerID, version.SnapshotVersion, filterKey, nil, 10)
+	if err != nil {
+		t.Fatalf("Page() after poll: %v", err)
+	}
+	if len(second) != 1 {
+		t.Fatalf("items after poll = %d, want 1", len(second))
+	}
+	if !bytes.Equal(before, second[0].Payload) {
+		t.Fatalf("version payload changed after poll:\nbefore: %s\nafter:  %s",
+			before, second[0].Payload)
+	}
+}
+
+// TestAPISnapshotSkipsInvalidState verifies H3: a task with an invalid
+// head_commit is skipped instead of failing the whole version.
+func TestAPISnapshotSkipsInvalidState(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	_, token := newAPIConsumer(t, store, "snapshot-invalid", uuid.MustParse(fixtureProject))
+
+	const taskID = "77000000-0000-4000-8000-000000000001"
+	const runID = "78000000-0000-4000-8000-000000000001"
+	f.h.SeedTask(testkit.TaskSeed{
+		ID: taskID, ProjectID: fixtureProject, Status: "review", ReviewPolicy: "required",
+		UpdatedAt: time.Date(2026, 12, 8, 22, 0, 0, 0, time.UTC),
+	})
+	f.seedRunWithGit(t, runID, taskID, 1, 7, "not-a-40-hex-sha")
+
+	page := apiRequest(t, server, http.MethodGet, httpapi.TasksPath, token, "")
+	if page.Status != http.StatusOK {
+		t.Fatalf("GET tasks with an invalid state = %d: %s", page.Status, page.Body)
+	}
+	var snapshot snapshotPayload
+	decodeJSON(t, page, &snapshot)
+	if snapshot.SnapshotVersion <= 0 {
+		t.Fatal("the version was not created")
+	}
+	if len(snapshot.Tasks) != 0 {
+		t.Fatalf("invalid state tasks = %d, want 0", len(snapshot.Tasks))
 	}
 }
