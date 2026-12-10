@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -95,6 +96,9 @@ type AckResult struct {
 type API struct {
 	pool   *pgxpool.Pool
 	reader *source.Reader
+
+	projectsMu sync.Mutex
+	projects   map[projectCacheKey]string
 }
 
 // NewAPI creates the read API over the observer runtime pool and the given
@@ -224,31 +228,6 @@ func (a *API) ListDeliveries(ctx context.Context, consumerID string,
 	return deliveries, hasMore, nil
 }
 
-// LatestTaskEvent returns the best matching observer event of a task state for
-// snapshot enrichment. A non-superseded event of the same status wins; an
-// older matching event is a fallback. Nil means the state has no event yet.
-func (a *API) LatestTaskEvent(ctx context.Context, taskID uuid.UUID,
-	status string) (*EventRead, error) {
-
-	row := a.pool.QueryRow(ctx, `
-		SELECT event_id, event_cursor, event_key, event_type, project_id, project_name,
-		       task_id, task_title, status, run_task_revision, run_id, attempt,
-		       source_cursor, base_commit, head_commit, result_ref, task_updated_at, created_at
-		FROM observer.observer_events
-		WHERE task_id = $1 AND status = $2
-		ORDER BY (superseded_at IS NULL) DESC, event_cursor DESC
-		LIMIT 1`, taskID, status)
-
-	event, err := scanEvent(row)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return event, nil
-}
-
 // Ack acknowledges one delivery of the consumer. The idempotency replay runs
 // before the state checks (API-004); a new ack appends a journal row, assigns
 // a new delivery_cursor and writes the audit row in one transaction. TaskMesh
@@ -342,126 +321,76 @@ func (a *API) Ack(ctx context.Context, consumerID string, allowlist []uuid.UUID,
 	return result, nil
 }
 
-// SnapshotRow is the materialized task state of one snapshot row. The fields
-// come from observer_snapshot_items.payload and do not change between pages
-// of one version.
-type SnapshotRow struct {
-	TaskID    uuid.UUID
-	ProjectID uuid.UUID
-	TaskTitle string
-	Status    string
-	Revision  int64
-	UpdatedAt time.Time
-}
-
-// SnapshotMetadata is the canonical EVT-001 metadata of a snapshot row.
-type SnapshotMetadata struct {
-	EventID         uuid.UUID
-	EventKey        string
-	EventType       string
-	RunTaskRevision *int64
-	RunID           *uuid.UUID
-	ReviewedRunID   *uuid.UUID
-	Attempt         *int32
-	SourceCursor    string
-	BaseCommit      *string
-	HeadCommit      *string
-	ResultRef       *string
-	ProjectName     string
-	CreatedAt       time.Time
-}
-
-// SnapshotEnricher resolves the canonical event metadata of snapshot rows.
-// One instance serves one HTTP page request and caches project names.
-type SnapshotEnricher struct {
-	api      *API
-	projects map[uuid.UUID]*source.Project
-}
-
-// NewSnapshotEnricher creates a per-request enricher.
-func (a *API) NewSnapshotEnricher() *SnapshotEnricher {
-	return &SnapshotEnricher{api: a, projects: make(map[uuid.UUID]*source.Project)}
-}
-
-// Metadata returns the canonical event metadata of one snapshot row.
+// Enrich materializes the canonical EVT-001 metadata of one snapshot row
+// inside the version transaction (snapshots.Options.Enrich).
 //
-// A stored observer event of the same task state wins: it is exactly the row
-// reconcile materialized. When the state has no event yet (the poll has not
-// run, or "done" delivery is disabled), the canonical event is derived with
-// events.Normalize from the snapshot state and the read-only TaskMesh views.
-// The derived event_key/event_id are therefore identical to the ones reconcile
-// will produce later (EVT-003/EVT-003a). The nil result means Normalize found
-// no canonical event (for example "review" without a reviewed run) and the row
-// is omitted from the response.
+// The metadata is resolved once and stored in the version payload, so every
+// page of the version returns the same event_id, event_key, run metadata and
+// created_at (API-013, STORE-022). A stored non-superseded event with the exact
+// event_key supplies event_id, created_at and cursors; otherwise the event is
+// derived with events.Normalize and created_at is the version creation time.
 //
-// versionCreatedAt is Input.Now. Using the version creation time makes
-// created_at stable across pages and repeats of one snapshot version; the
-// wall clock would change it on every request.
-func (e *SnapshotEnricher) Metadata(ctx context.Context, row SnapshotRow,
-	versionCreatedAt time.Time) (*SnapshotMetadata, error) {
+// The row is omitted (keep=false) when it has no canonical event: an
+// unsupported status, "review" without a canonical reviewed run, an invalid
+// state (for example a non-40-hex head_commit, H3), a project missing from the
+// view, or a "done" row whose event was never created because the done
+// subscription is disabled (EVT-002/EVT-008).
+func (a *API) Enrich(ctx context.Context, tx pgx.Tx, consumerID string,
+	task *source.Task) (map[string]any, bool, error) {
 
-	project, err := e.project(ctx, row.ProjectID)
-	if err != nil {
-		return nil, err
+	if _, ok := events.TypeForStatus(task.Status); !ok {
+		return nil, false, nil
 	}
-
-	event, err := e.api.LatestTaskEvent(ctx, row.TaskID, row.Status)
+	createdAt, err := a.snapshotVersionCreatedAt(ctx, tx, consumerID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if event != nil {
-		metadata := snapshotMetadataFromRead(event)
-		if metadata.ProjectName == "" {
-			metadata.ProjectName = project.Name
-		}
-		return metadata, nil
+	projectName, ok, err := a.projectName(ctx, tx, createdAt, task.ProjectID)
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, nil
 	}
 
 	input := events.Input{
-		Task: source.Task{
-			ID:        row.TaskID,
-			ProjectID: row.ProjectID,
-			Title:     row.TaskTitle,
-			Status:    row.Status,
-			Revision:  row.Revision,
-			UpdatedAt: row.UpdatedAt,
-		},
-		Project:      *project,
-		SourceCursor: events.SnapshotSourceCursor(row.TaskID, row.UpdatedAt),
-		Now:          versionCreatedAt,
+		Task:         *task,
+		Project:      source.Project{ID: task.ProjectID, Name: projectName},
+		SourceCursor: events.SnapshotSourceCursor(task.ID, task.UpdatedAt),
+		Now:          createdAt,
 	}
 
-	switch row.Status {
+	switch task.Status {
 	case events.StatusReview:
-		runs, err := e.api.reader.SucceededRuns(ctx, e.api.pool, row.TaskID)
+		runs, err := a.reader.SucceededRuns(ctx, tx, task.ID)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		reviewed := events.CanonicalReviewedRun(runs)
 		if reviewed == nil {
-			return nil, nil
+			return nil, false, nil
 		}
-		git, err := e.api.reader.GitResult(ctx, e.api.pool, reviewed.ID)
+		git, err := a.reader.GitResult(ctx, tx, reviewed.ID)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		input.Run = reviewed
 		input.Git = git
 	case events.StatusFailed, events.StatusBlocked, events.StatusCancelled, events.StatusDone:
-		provenance, err := e.api.reader.Provenance(ctx, e.api.pool, row.TaskID, row.Status)
+		provenance, err := a.reader.Provenance(ctx, tx, task.ID, task.Status)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if provenance != nil && provenance.RunID != nil {
-			run, err := e.api.reader.Run(ctx, e.api.pool, *provenance.RunID)
+			run, err := a.reader.Run(ctx, tx, *provenance.RunID)
 			if err != nil {
 				if !errors.Is(err, source.ErrNotFound) {
-					return nil, err
+					return nil, false, err
 				}
 			} else {
-				git, err := e.api.reader.GitResult(ctx, e.api.pool, run.ID)
+				git, err := a.reader.GitResult(ctx, tx, run.ID)
 				if err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				input.Run = run
 				input.Git = git
@@ -471,76 +400,152 @@ func (e *SnapshotEnricher) Metadata(ctx context.Context, row SnapshotRow,
 
 	normalized, ok, err := events.Normalize(input)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, events.ErrInvalidState) {
+			return nil, false, nil
+		}
+		return nil, false, err
 	}
 	if !ok {
-		return nil, nil
+		return nil, false, nil
 	}
-	metadata := snapshotMetadataFromEvent(normalized)
+
+	eventID := normalized.EventID
+	eventCreatedAt := normalized.CreatedAt
+	eventCursor := int64(0)
+	eventSourceCursor := normalized.SourceCursor
+	hasEvent := false
+	err = tx.QueryRow(ctx, `
+		SELECT event_id, created_at, event_cursor, source_cursor
+		FROM observer.observer_events
+		WHERE event_key = $1 AND superseded_at IS NULL`, normalized.EventKey).
+		Scan(&eventID, &eventCreatedAt, &eventCursor, &eventSourceCursor)
+	switch {
+	case err == nil:
+		hasEvent = true
+	case errors.Is(err, pgx.ErrNoRows):
+		// Synthesized event: created_at is the stable version creation time.
+	default:
+		return nil, false, fmt.Errorf("store: read the event of snapshot row %s: %w", task.ID, err)
+	}
+
+	// "done" events exist only when an enabled subscription includes done
+	// (EVT-002/EVT-008). A row without that event would carry an actionable
+	// identity for a delivery that never arrives.
+	if task.Status == events.StatusDone && !hasEvent {
+		return nil, false, nil
+	}
+
+	extra := map[string]any{
+		"event_id":          eventID.String(),
+		"event_key":         normalized.EventKey,
+		"event_type":        normalized.EventType,
+		"project_name":      projectName,
+		"run_id":            nullableUUIDValue(normalized.RunID),
+		"run_task_revision": nullableInt64Value(normalized.RunTaskRevision),
+		"attempt":           nullableInt32Value(normalized.Attempt),
+		"base_commit":       nullableStringValue(normalized.BaseCommit),
+		"head_commit":       nullableStringValue(normalized.HeadCommit),
+		"result_ref":        nullableStringValue(normalized.ResultRef),
+		"created_at":        eventCreatedAt.UTC().Format(time.RFC3339Nano),
+		"source_cursor":     eventSourceCursor,
+		"task_updated_at":   nullableTimeValue(normalized.TaskUpdatedAt),
+	}
+	if hasEvent {
+		extra["event_cursor"] = eventCursor
+	}
 	if normalized.EventType == events.TypeReviewReady {
-		metadata.ReviewedRunID = normalized.RunID
+		extra["reviewed_run_id"] = nullableUUIDValue(normalized.RunID)
+	} else {
+		extra["reviewed_run_id"] = nil
 	}
-	return metadata, nil
+	return extra, true, nil
 }
 
-// project reads and caches one project of the page.
-func (e *SnapshotEnricher) project(ctx context.Context, projectID uuid.UUID) (*source.Project, error) {
-	if project, ok := e.projects[projectID]; ok {
-		return project, nil
+// snapshotVersionCreatedAt reads the creation time of the version being
+// materialized. Create inserts the version row before its items, so the newest
+// visible version of the consumer is the current one in this transaction.
+func (a *API) snapshotVersionCreatedAt(ctx context.Context, tx pgx.Tx,
+	consumerID string) (time.Time, error) {
+
+	var createdAt time.Time
+	if err := tx.QueryRow(ctx, `
+		SELECT created_at FROM observer.observer_snapshots
+		WHERE consumer_id = $1
+		ORDER BY snapshot_version DESC
+		LIMIT 1`, consumerID).Scan(&createdAt); err != nil {
+		return time.Time{}, fmt.Errorf("store: read the snapshot version: %w", err)
 	}
-	project, err := e.api.reader.Project(ctx, e.api.pool, projectID)
+	return createdAt.UTC(), nil
+}
+
+type projectCacheKey struct {
+	version   time.Time
+	projectID uuid.UUID
+}
+
+// projectName reads the project name of one version with a bounded cache. The
+// version creation time is part of the key, so a project rename is picked up by
+// a later version and a cached name never crosses versions.
+func (a *API) projectName(ctx context.Context, q source.Querier, version time.Time,
+	projectID uuid.UUID) (string, bool, error) {
+
+	key := projectCacheKey{version: version, projectID: projectID}
+	a.projectsMu.Lock()
+	name, ok := a.projects[key]
+	a.projectsMu.Unlock()
+	if ok {
+		return name, true, nil
+	}
+
+	project, err := a.reader.Project(ctx, q, projectID)
 	if err != nil {
-		if !errors.Is(err, source.ErrNotFound) {
-			return nil, err
+		if errors.Is(err, source.ErrNotFound) {
+			return "", false, nil
 		}
-		// The event still carries project_id; an unknown project name stays
-		// empty (ROUTE-005).
-		project = &source.Project{ID: projectID}
+		return "", false, err
 	}
-	e.projects[projectID] = project
-	return project, nil
+	a.projectsMu.Lock()
+	if a.projects == nil || len(a.projects) > 4096 {
+		a.projects = make(map[projectCacheKey]string)
+	}
+	a.projects[key] = project.Name
+	a.projectsMu.Unlock()
+	return project.Name, true, nil
 }
 
-func snapshotMetadataFromRead(event *EventRead) *SnapshotMetadata {
-	metadata := &SnapshotMetadata{
-		EventID:         event.EventID,
-		EventKey:        event.EventKey,
-		EventType:       event.EventType,
-		RunTaskRevision: event.RunTaskRevision,
-		RunID:           event.RunID,
-		Attempt:         event.Attempt,
-		SourceCursor:    event.SourceCursor,
-		BaseCommit:      event.BaseCommit,
-		HeadCommit:      event.HeadCommit,
-		ResultRef:       event.ResultRef,
-		ProjectName:     event.ProjectName,
-		CreatedAt:       event.CreatedAt,
+func nullableUUIDValue(value *uuid.UUID) any {
+	if value == nil {
+		return nil
 	}
-	if event.EventType == events.TypeReviewReady {
-		metadata.ReviewedRunID = event.RunID
-	}
-	return metadata
+	return value.String()
 }
 
-func snapshotMetadataFromEvent(event *events.Event) *SnapshotMetadata {
-	metadata := &SnapshotMetadata{
-		EventID:         event.EventID,
-		EventKey:        event.EventKey,
-		EventType:       event.EventType,
-		RunTaskRevision: event.RunTaskRevision,
-		RunID:           event.RunID,
-		Attempt:         event.Attempt,
-		SourceCursor:    event.SourceCursor,
-		BaseCommit:      event.BaseCommit,
-		HeadCommit:      event.HeadCommit,
-		ResultRef:       event.ResultRef,
-		ProjectName:     event.ProjectName,
-		CreatedAt:       event.CreatedAt,
+func nullableInt64Value(value *int64) any {
+	if value == nil {
+		return nil
 	}
-	if event.EventType == events.TypeReviewReady {
-		metadata.ReviewedRunID = event.RunID
+	return *value
+}
+
+func nullableInt32Value(value *int32) any {
+	if value == nil {
+		return nil
 	}
-	return metadata
+	return *value
+}
+
+func nullableStringValue(value *string) any {
+	if value == nil {
+		return nil
+	}
+	return *value
+}
+
+func nullableTimeValue(value *time.Time) any {
+	if value == nil {
+		return nil
+	}
+	return value.UTC().Format(time.RFC3339Nano)
 }
 
 type storedIdempotency struct {

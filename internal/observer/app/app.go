@@ -65,11 +65,12 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 	}
 
 	authStore := auth.NewStore(pool).WithLogger(logger)
+	apiStore := obspostgres.NewAPI(pool, cfg.Database.TaskMeshSchema)
 	materializer := snapshots.New(pool, snapshots.Options{
 		TTL:    cfg.SnapshotTTL,
 		Schema: cfg.Database.TaskMeshSchema,
+		Enrich: apiStore.Enrich,
 	})
-	apiStore := obspostgres.NewAPI(pool, cfg.Database.TaskMeshSchema)
 	burst := cfg.API.RateLimitPerMinute / 10
 	if burst < 1 {
 		burst = 1
@@ -79,13 +80,12 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 	public := &tserver.Server{
 		ListenAddr: cfg.HTTP.Addr,
 		Handler: httpapi.NewPublicHandler(httpapi.PublicOptions{
-			Auth:           authStore,
-			Snapshots:      materializer,
-			Deliveries:     apiStore,
-			SnapshotEvents: apiStore,
-			RateLimiter:    limiter,
-			BodyLimit:      cfg.API.BodyLimitBytes,
-			Logger:         logger,
+			Auth:        authStore,
+			Snapshots:   materializer,
+			Deliveries:  apiStore,
+			RateLimiter: limiter,
+			BodyLimit:   cfg.API.BodyLimitBytes,
+			Logger:      logger,
 		}),
 		Logger:          logger,
 		ReadTimeout:     cfg.HTTP.ReadTimeout,

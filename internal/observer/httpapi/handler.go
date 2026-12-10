@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -30,28 +29,14 @@ type Authenticator interface {
 // SnapshotStore is the versioned snapshot materializer surface.
 type SnapshotStore interface {
 	Create(ctx context.Context, consumerID string, filter snapshots.Filter) (snapshots.Version, error)
-	Check(ctx context.Context, consumerID string, version int64,
-		filterKey string) (snapshots.Version, error)
 	Page(ctx context.Context, consumerID string, version int64, filterKey string,
 		after *snapshots.Position, limit int) ([]snapshots.Item, *snapshots.Position, error)
-}
-
-// SnapshotEnricher resolves the canonical event metadata of one snapshot row.
-type SnapshotEnricher interface {
-	Metadata(ctx context.Context, row obspostgres.SnapshotRow,
-		versionCreatedAt time.Time) (*obspostgres.SnapshotMetadata, error)
-}
-
-// SnapshotEnricherFactory creates a per-request enricher.
-type SnapshotEnricherFactory interface {
-	NewSnapshotEnricher() *obspostgres.SnapshotEnricher
 }
 
 // DeliveryStore is the delivery read model and ack transaction surface.
 type DeliveryStore interface {
 	ListDeliveries(ctx context.Context, consumerID string, allowlist []uuid.UUID,
 		after *int64, limit int) ([]obspostgres.DeliveryRead, bool, error)
-	LatestTaskEvent(ctx context.Context, taskID uuid.UUID, status string) (*obspostgres.EventRead, error)
 	Ack(ctx context.Context, consumerID string, allowlist []uuid.UUID,
 		deliveryID, requestKey, fingerprint string) (obspostgres.AckResult, error)
 }
@@ -64,8 +49,6 @@ type PublicOptions struct {
 	Snapshots SnapshotStore
 	// Deliveries serves GET /deliveries and POST /deliveries/{id}/ack.
 	Deliveries DeliveryStore
-	// SnapshotEvents resolves the canonical event metadata of snapshot rows.
-	SnapshotEvents SnapshotEnricherFactory
 	// RateLimiter bounds requests per consumer. Nil disables the limit.
 	RateLimiter *ratelimit.Limiter
 	// BodyLimit bounds the request body in bytes. Non-positive means the
