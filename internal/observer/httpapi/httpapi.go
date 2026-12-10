@@ -1,13 +1,13 @@
 // Package httpapi provides the HTTP handlers of taskmesh-observer.
 //
-// The foundation serves the public liveness probe and the administrative
-// readiness probe. The metadata API endpoints belong to later observer tasks;
-// an unknown path is answered with 404.
+// The public listener serves the unauthenticated liveness probe and the
+// consumer metadata API v1 (OBS-IMP-006). Every other path requires a bearer
+// token; the consumer_id is derived from the token only. The administrative
+// listener serves the readiness probe and is never exposed publicly.
 package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -23,6 +23,10 @@ const (
 	HealthPath = "/v1/observer/healthz"
 	// ReadyPath is the readiness probe of the administrative listener.
 	ReadyPath = "/readyz"
+	// TasksPath is the versioned task snapshot endpoint.
+	TasksPath = "/v1/observer/tasks"
+	// DeliveriesPath is the delivery list endpoint.
+	DeliveriesPath = "/v1/observer/deliveries"
 )
 
 // Readiness configures the readiness probe.
@@ -36,18 +40,6 @@ type Readiness struct {
 	CheckVersion func(context.Context) error
 	// Timeout bounds the whole readiness check.
 	Timeout time.Duration
-}
-
-// NewPublicHandler builds the public listener handler.
-//
-// The liveness probe never touches the database: readiness is a separate
-// administrative check (API-011).
-func NewPublicHandler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+HealthPath, func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-	})
-	return mux
 }
 
 // NewReadyHandler builds the administrative readiness handler.
@@ -116,18 +108,4 @@ func probe(ctx context.Context, pool *pgxpool.Pool, query string) error {
 		return nil
 	}
 	return err
-}
-
-func writeJSON(w http.ResponseWriter, status int, body any) {
-	// Marshal instead of Encoder: the responses are compared byte for byte
-	// by the deployment probes, so no trailing newline is emitted.
-	payload, err := json.Marshal(body)
-	if err != nil {
-		http.Error(w, `{"code":"internal_error","message":"encode the response"}`,
-			http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = w.Write(payload)
 }

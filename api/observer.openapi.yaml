@@ -134,6 +134,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /v1/observer/deliveries:
     get:
@@ -173,6 +175,10 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /v1/observer/deliveries/{id}/ack:
     post:
@@ -212,6 +218,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /v1/observer/dispatches/claim:
     post:
@@ -480,6 +488,16 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
 
+    TooManyRequests:
+      description: |
+        `rate_limited` (429): the per-IP or per-consumer token bucket is
+        exhausted. This is a transport-level code, not a domain outcome of the
+        operation (API-006).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
   schemas:
     Health:
       type: object
@@ -493,9 +511,10 @@ components:
     ErrorCode:
       type: string
       description: |
-        Domain error codes of observer API v1 (API-006). Transport-level
-        `internal_error` and `rate_limited` are not domain outcomes and are not
-        listed here.
+        Error codes of observer API v1 (API-006). The first eleven values are
+        domain outcomes of the observer API. `internal_error` and
+        `rate_limited` are transport-level codes: they are not domain outcomes
+        and MUST NOT be treated as one.
       enum:
         - invalid_request
         - unauthorized
@@ -508,6 +527,8 @@ components:
         - stale_claim_token
         - task_not_reviewable
         - source_unavailable
+        - internal_error
+        - rate_limited
 
     Error:
       type: object

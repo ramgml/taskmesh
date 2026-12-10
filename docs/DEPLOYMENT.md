@@ -214,6 +214,28 @@ JSON. Токен печатают только `bootstrap` и `rotate-token`, р
 результат и hash канонических параметров; сырые токены и пароли в аудит не
 попадают. Дополнительно команда пишет redacted structured log.
 
+### 4.4. Настройки runtime observer'а
+
+`taskmesh-observer serve` читает настройки из окружения. Некорректное значение
+останавливает запуск до открытия listener'ов.
+
+| Переменная | По умолчанию | Допустимый диапазон | Назначение |
+|---|---|---|---|
+| `TASKMESH_OBSERVER_POLL_INTERVAL` | `5s` | больше нуля | Пауза между прогонами reconcile-loop |
+| `TASKMESH_OBSERVER_POLL_BATCH` | `100` | 1…1000 | Максимум audit-записей и задач в одной транзакции poll |
+| `TASKMESH_OBSERVER_BODY_LIMIT_BYTES` | `65536` (64 KiB) | 1024…262144 (256 KiB) | Лимит размера тела запроса consumer API |
+| `TASKMESH_OBSERVER_RATE_LIMIT_PER_MINUTE` | `600` | больше нуля | Лимит запросов на consumer, token bucket |
+| `TASKMESH_OBSERVER_IP_RATE_LIMIT_PER_MINUTE` | `120` | 0 или больше | Лимит запросов на IP до аутентификации; `0` выключает IP-лимит |
+
+При старте reconcile-loop выполняет один прогон: он восстанавливает потерянный
+`observer_state.read_cursor`, если это нужно, и продолжает опрос с интервалом
+`TASKMESH_OBSERVER_POLL_INTERVAL`. Ошибка poll пишется в structured log и не
+останавливает сервис.
+
+IP-лимит считается по `RemoteAddr` и не доверяет `X-Forwarded-For`. Лимит
+применяется до проверки bearer token, поэтому перебор токенов не создаёт
+нагрузку на БД. `GET /v1/observer/healthz` IP-лимитом не покрыт.
+
 ## 5. Обратный прокси
 
 ```caddy

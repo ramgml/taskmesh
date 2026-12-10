@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/taskmesh/taskmesh/internal/observer/events"
 	"github.com/taskmesh/taskmesh/internal/observer/source"
 )
 
@@ -122,6 +123,13 @@ type Position struct {
 	TaskID    uuid.UUID
 }
 
+// EnrichFunc adds canonical event metadata to one materialized row inside the
+// version transaction. A false keep omits the row from the version; extra
+// overrides same-named base payload keys. version and createdAt identify the
+// version being materialized.
+type EnrichFunc func(ctx context.Context, tx pgx.Tx, consumerID string,
+	version int64, createdAt time.Time, task *source.Task) (extra map[string]any, keep bool, err error)
+
 // Options configures snapshot retention.
 type Options struct {
 	// TTL is the lifetime of a version. Non-positive means 24 hours.
@@ -133,6 +141,9 @@ type Options struct {
 	Schema string
 	// Now is the clock. Nil means time.Now.
 	Now func() time.Time
+	// Enrich materializes extra row metadata in the version transaction. Nil
+	// stores only the base task state.
+	Enrich EnrichFunc
 }
 
 // Materializer creates and reads versioned snapshots.
@@ -142,6 +153,7 @@ type Materializer struct {
 	ttl       time.Duration
 	retention int
 	now       func() time.Time
+	enrich    EnrichFunc
 }
 
 // New creates a snapshot materializer.
@@ -164,6 +176,7 @@ func New(pool *pgxpool.Pool, opts Options) *Materializer {
 		ttl:       ttl,
 		retention: retention,
 		now:       now,
+		enrich:    opts.Enrich,
 	}
 }
 
@@ -217,7 +230,23 @@ func (m *Materializer) Create(ctx context.Context, consumerID string, filter Fil
 	}
 
 	for i := range tasks {
-		item, err := snapshotItem(version.SnapshotVersion, &tasks[i])
+		var extra map[string]any
+		if m.enrich != nil {
+			keep := true
+			extra, keep, err = m.enrich(ctx, tx, consumerID, version.SnapshotVersion, now, &tasks[i])
+			if err != nil {
+				// A task state without a canonical event is skipped, exactly
+				// like reconcile skips it; any other error aborts the version.
+				if errors.Is(err, events.ErrInvalidState) {
+					continue
+				}
+				return version, err
+			}
+			if !keep {
+				continue
+			}
+		}
+		item, err := snapshotItem(version.SnapshotVersion, &tasks[i], extra)
 		if err != nil {
 			return version, err
 		}
@@ -402,10 +431,10 @@ func (m *Materializer) Prune(ctx context.Context) (int, error) {
 	return int(tag.RowsAffected()), nil
 }
 
-func snapshotItem(version int64, task *source.Task) (Item, error) {
+func snapshotItem(version int64, task *source.Task, extra map[string]any) (Item, error) {
 	// base_commit is deliberately absent: it would come from
 	// tasks.base_commit, which EVT-001a forbids as a source of Git metadata.
-	payload, err := json.Marshal(map[string]any{
+	fields := map[string]any{
 		"task_id":        task.ID.String(),
 		"project_id":     task.ProjectID.String(),
 		"task_title":     task.Title,
@@ -414,7 +443,11 @@ func snapshotItem(version int64, task *source.Task) (Item, error) {
 		"updated_at":     task.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		"current_run_id": nullableUUID(task.CurrentRunID),
 		"review_policy":  task.ReviewPolicy,
-	})
+	}
+	for key, value := range extra {
+		fields[key] = value
+	}
+	payload, err := json.Marshal(fields)
 	if err != nil {
 		return Item{}, fmt.Errorf("snapshots: encode item: %w", err)
 	}

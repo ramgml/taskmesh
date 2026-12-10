@@ -10,21 +10,30 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	tserver "github.com/taskmesh/taskmesh/internal/app"
+	"github.com/taskmesh/taskmesh/internal/observer/auth"
 	"github.com/taskmesh/taskmesh/internal/observer/config"
 	"github.com/taskmesh/taskmesh/internal/observer/httpapi"
 	observerMigrate "github.com/taskmesh/taskmesh/internal/observer/migrate"
+	"github.com/taskmesh/taskmesh/internal/observer/reconcile"
+	"github.com/taskmesh/taskmesh/internal/observer/snapshots"
+	obspostgres "github.com/taskmesh/taskmesh/internal/observer/store/postgres"
+	"github.com/taskmesh/taskmesh/internal/ratelimit"
 	"github.com/taskmesh/taskmesh/internal/store/postgres"
 )
 
 // App owns the pool and the two HTTP listeners of the observer.
 type App struct {
-	pool   *pgxpool.Pool
-	public *tserver.Server
-	admin  *tserver.Server
+	pool         *pgxpool.Pool
+	public       *tserver.Server
+	admin        *tserver.Server
+	poller       *reconcile.Engine
+	pollInterval time.Duration
+	logger       *slog.Logger
 }
 
 // New connects the database, verifies the schema version and builds the
@@ -55,9 +64,35 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 		Timeout:        cfg.Database.ConnectTimeout,
 	}
 
+	authStore := auth.NewStore(pool).WithLogger(logger)
+	apiStore := obspostgres.NewAPI(pool, cfg.Database.TaskMeshSchema)
+	materializer := snapshots.New(pool, snapshots.Options{
+		TTL:    cfg.SnapshotTTL,
+		Schema: cfg.Database.TaskMeshSchema,
+		Enrich: apiStore.Enrich,
+	})
+	burst := cfg.API.RateLimitPerMinute / 10
+	if burst < 1 {
+		burst = 1
+	}
+	limiter := ratelimit.New(cfg.API.RateLimitPerMinute, burst)
+	ipBurst := cfg.API.IPRateLimitPerMinute / 10
+	if ipBurst < 1 {
+		ipBurst = 1
+	}
+	ipLimiter := ratelimit.New(cfg.API.IPRateLimitPerMinute, ipBurst)
+
 	public := &tserver.Server{
-		ListenAddr:      cfg.HTTP.Addr,
-		Handler:         httpapi.NewPublicHandler(),
+		ListenAddr: cfg.HTTP.Addr,
+		Handler: httpapi.NewPublicHandler(httpapi.PublicOptions{
+			Auth:          authStore,
+			Snapshots:     materializer,
+			Deliveries:    apiStore,
+			RateLimiter:   limiter,
+			IPRateLimiter: ipLimiter,
+			BodyLimit:     cfg.API.BodyLimitBytes,
+			Logger:        logger,
+		}),
 		Logger:          logger,
 		ReadTimeout:     cfg.HTTP.ReadTimeout,
 		WriteTimeout:    cfg.HTTP.WriteTimeout,
@@ -74,7 +109,20 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 		ShutdownTimeout: cfg.HTTP.ShutdownTimeout,
 	}
 
-	return &App{pool: pool, public: public, admin: admin}, nil
+	poller := reconcile.New(pool, reconcile.Options{
+		Schema:    cfg.Database.TaskMeshSchema,
+		BatchSize: cfg.Poll.Batch,
+		Logger:    logger,
+	})
+
+	return &App{
+		pool:         pool,
+		public:       public,
+		admin:        admin,
+		poller:       poller,
+		pollInterval: cfg.Poll.Interval,
+		logger:       logger,
+	}, nil
 }
 
 // Listen opens both listeners. The public listener is opened first.
@@ -99,10 +147,12 @@ func (a *App) AdminAddr() string {
 }
 
 // Serve runs both listeners until the context is cancelled or one of them
-// fails.
+// fails. The background reconcile loop runs alongside them.
 func (a *App) Serve(ctx context.Context) error {
 	serveCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	go a.reconcileLoop(serveCtx)
 
 	results := make(chan error, 2)
 	go func() { results <- a.public.Serve(serveCtx) }()
@@ -118,6 +168,53 @@ func (a *App) Serve(ctx context.Context) error {
 		}
 	}
 	return firstErr
+}
+
+// reconcileLoop runs the initial reconciliation and then the periodic poll.
+// A poll error is logged and never stops the service.
+func (a *App) reconcileLoop(ctx context.Context) {
+	if a.poller == nil {
+		return
+	}
+	a.pollOnce(ctx)
+
+	interval := a.pollInterval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.pollOnce(ctx)
+		}
+	}
+}
+
+func (a *App) pollOnce(ctx context.Context) {
+	if a.poller == nil {
+		return
+	}
+	result, err := a.poller.Poll(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		a.logger.Warn("observer: poll failed", slog.Any("error", err))
+		return
+	}
+	if result.Events > 0 || result.Deliveries > 0 || result.Superseded > 0 || result.Recovered {
+		a.logger.Info("observer: poll completed",
+			slog.Int("batches", result.Batches),
+			slog.Int("records", result.Records),
+			slog.Int("events", result.Events),
+			slog.Int("deliveries", result.Deliveries),
+			slog.Int("superseded", result.Superseded),
+			slog.Bool("recovered", result.Recovered))
+	}
 }
 
 // Close releases the database pool.

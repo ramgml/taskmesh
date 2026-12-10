@@ -144,6 +144,9 @@ project=<uuid|*>;status=<sorted csv|*>;limit=<int>
 - `filter_key` — SHA-256 hash canonical-строки выше в lowercase hex (64
   символа). В `observer_snapshots.filter_key` и в cursor-компоненте `"f"`
   хранится только hash, не исходная строка.
+- `status=*` остаётся форматом внутреннего вызова `snapshots.Filter`; HTTP-слой
+  `GET /tasks` всегда связывает явный набор статусов, поэтому через API `*` не
+  достигается. Формат ключа от этого не меняется.
 
 ## 6. Test vectors
 
@@ -262,3 +265,51 @@ event_id  = 1c83dc12-5bea-5361-bbc8-ff7b60d9ffa0
 
 Инвариант проверяется тестами OBS-IMP-005. DB-trigger для него сознательно не
 вводится: источник истины журнала — writer, а не триггер.
+
+## 10. Канонические метаданные snapshot-строки
+
+`GET /tasks` обязан отдавать `event_id`, `event_key`, `event_type`,
+`project_name` и `reviewed_run_id` для каждой строки: схема
+`TaskSnapshotItem` не допускает `null` в этих полях. Метаданные
+материализуются **один раз при создании версии** в той же транзакции, что и
+`observer_snapshot_items.payload`. Страница читает только payload версии и не
+обращается к живым источникам, поэтому `event_id`, `event_key`, `run_id`,
+Git-поля и `created_at` не меняются между страницами и повторами одной версии
+(API-013, STORE-022).
+
+Порядок разрешения при создании версии:
+
+1. `project_name` всегда берётся из `observer_project_metadata`. Если проекта
+   там нет, строка пропускается: это аномалия, а не норма. Событие не является
+   источником имени проекта.
+2. `status` без канонического типа события (`events.TypeForStatus`) — строка
+   пропускается.
+3. `review`: canonical reviewed run по OBS-012c
+   (`SucceededRuns` + `CanonicalReviewedRun`) и его `GitResult`. Нет run —
+   строка пропускается (EVT-006).
+4. `failed`/`blocked`/`cancelled`/`done`: provenance по EVT-001b
+   (`Provenance` по `resulting_status`), затем `Run`/`GitResult` по `run_id`.
+   Нет записи или `run_id = null` — run и Git остаются nil.
+5. Собирается `events.Input` и вызывается `events.Normalize`. `false` или
+   `events.ErrInvalidState` (например, `head_commit` не 40-hex) — строка
+   пропускается без ошибки версии, как это делает reconcile.
+6. `event_id`, `event_key`, `event_type`, `run_id`, `run_task_revision`,
+   `attempt`, `base_commit`, `head_commit`, `result_ref`, `source_cursor`,
+   `task_updated_at` берутся из результата `Normalize`. `reviewed_run_id`
+   заполняется только для canonical reviewed run, иначе `null`.
+7. Если в `observer_events` есть **не superseded** строка с точным
+   `event_key`, используются её `event_id`, `created_at`, `event_cursor` и
+   `source_cursor`: событие иммутабельно, версия от этого не «плывёт».
+   Superseded-события не используются.
+8. Если строки нет, событие синтезируется: `created_at` равен `created_at`
+   версии, `source_cursor` — `events.SnapshotSourceCursor`.
+9. `done` без реального события (нет строки с этим `event_key`) пропускается:
+   `done`-события создаются только при включённой подписке (EVT-002/EVT-008),
+   иначе клиент получил бы actionable-идентичность события, которое никогда не
+   придёт. Для остальных статусов синтез допустим.
+
+Так как пропущенные строки не попадают в версию, `limit` и
+`next_snapshot_cursor` считаются по materialized-строкам напрямую.
+
+`event_cursor` присутствует только у строк с материализованным событием; у
+синтезированных строк его нет (поле необязательное по OpenAPI).
