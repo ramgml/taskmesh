@@ -336,14 +336,10 @@ func (a *API) Ack(ctx context.Context, consumerID string, allowlist []uuid.UUID,
 // view, or a "done" row whose event was never created because the done
 // subscription is disabled (EVT-002/EVT-008).
 func (a *API) Enrich(ctx context.Context, tx pgx.Tx, consumerID string,
-	task *source.Task) (map[string]any, bool, error) {
+	version int64, createdAt time.Time, task *source.Task) (map[string]any, bool, error) {
 
 	if _, ok := events.TypeForStatus(task.Status); !ok {
 		return nil, false, nil
-	}
-	createdAt, err := a.snapshotVersionCreatedAt(ctx, tx, consumerID)
-	if err != nil {
-		return nil, false, err
 	}
 	projectName, ok, err := a.projectName(ctx, tx, createdAt, task.ProjectID)
 	if err != nil {
@@ -459,23 +455,6 @@ func (a *API) Enrich(ctx context.Context, tx pgx.Tx, consumerID string,
 		extra["reviewed_run_id"] = nil
 	}
 	return extra, true, nil
-}
-
-// snapshotVersionCreatedAt reads the creation time of the version being
-// materialized. Create inserts the version row before its items, so the newest
-// visible version of the consumer is the current one in this transaction.
-func (a *API) snapshotVersionCreatedAt(ctx context.Context, tx pgx.Tx,
-	consumerID string) (time.Time, error) {
-
-	var createdAt time.Time
-	if err := tx.QueryRow(ctx, `
-		SELECT created_at FROM observer.observer_snapshots
-		WHERE consumer_id = $1
-		ORDER BY snapshot_version DESC
-		LIMIT 1`, consumerID).Scan(&createdAt); err != nil {
-		return time.Time{}, fmt.Errorf("store: read the snapshot version: %w", err)
-	}
-	return createdAt.UTC(), nil
 }
 
 type projectCacheKey struct {
@@ -641,27 +620,6 @@ func scanDelivery(row pgx.Row) (*DeliveryRead, error) {
 		}
 	}
 	return &delivery, nil
-}
-
-func scanEvent(row pgx.Row) (*EventRead, error) {
-	var event EventRead
-	var eventID, projectID, taskID, runID pgtype.UUID
-	if err := row.Scan(
-		&eventID, &event.EventCursor, &event.EventKey, &event.EventType,
-		&projectID, &event.ProjectName, &taskID, &event.TaskTitle, &event.Status,
-		&event.RunTaskRevision, &runID, &event.Attempt, &event.SourceCursor,
-		&event.BaseCommit, &event.HeadCommit, &event.ResultRef,
-		&event.TaskUpdatedAt, &event.CreatedAt); err != nil {
-		return nil, fmt.Errorf("store: scan event: %w", err)
-	}
-	event.EventID = uuid.UUID(eventID.Bytes)
-	event.ProjectID = uuid.UUID(projectID.Bytes)
-	event.TaskID = uuid.UUID(taskID.Bytes)
-	if runID.Valid {
-		value := uuid.UUID(runID.Bytes)
-		event.RunID = &value
-	}
-	return &event, nil
 }
 
 func containsProject(allowlist []uuid.UUID, projectID uuid.UUID) bool {

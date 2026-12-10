@@ -125,9 +125,10 @@ type Position struct {
 
 // EnrichFunc adds canonical event metadata to one materialized row inside the
 // version transaction. A false keep omits the row from the version; extra
-// overrides same-named base payload keys.
+// overrides same-named base payload keys. version and createdAt identify the
+// version being materialized.
 type EnrichFunc func(ctx context.Context, tx pgx.Tx, consumerID string,
-	task *source.Task) (extra map[string]any, keep bool, err error)
+	version int64, createdAt time.Time, task *source.Task) (extra map[string]any, keep bool, err error)
 
 // Options configures snapshot retention.
 type Options struct {
@@ -232,7 +233,7 @@ func (m *Materializer) Create(ctx context.Context, consumerID string, filter Fil
 		var extra map[string]any
 		if m.enrich != nil {
 			keep := true
-			extra, keep, err = m.enrich(ctx, tx, consumerID, &tasks[i])
+			extra, keep, err = m.enrich(ctx, tx, consumerID, version.SnapshotVersion, now, &tasks[i])
 			if err != nil {
 				// A task state without a canonical event is skipped, exactly
 				// like reconcile skips it; any other error aborts the version.

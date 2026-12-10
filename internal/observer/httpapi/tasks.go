@@ -5,6 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/taskmesh/taskmesh/internal/observer/auth"
 	"github.com/taskmesh/taskmesh/internal/observer/snapshots"
@@ -221,13 +224,24 @@ func snapshotItem(item *snapshots.Item) (taskSnapshotItem, error) {
 	if err := json.Unmarshal(item.Payload, &payload); err != nil {
 		return taskSnapshotItem{}, err
 	}
+	taskID, err := uuid.Parse(payload.TaskID)
+	if err != nil {
+		return taskSnapshotItem{}, err
+	}
+	projectID, err := uuid.Parse(payload.ProjectID)
+	if err != nil {
+		return taskSnapshotItem{}, err
+	}
+	if _, err := time.Parse(time.RFC3339Nano, payload.UpdatedAt); err != nil {
+		return taskSnapshotItem{}, err
+	}
 	result := taskSnapshotItem{
 		EventID:         payload.EventID,
 		EventKey:        payload.EventKey,
 		EventType:       payload.EventType,
-		ProjectID:       payload.ProjectID,
+		ProjectID:       projectID.String(),
 		ProjectName:     payload.ProjectName,
-		TaskID:          payload.TaskID,
+		TaskID:          taskID.String(),
 		TaskTitle:       payload.TaskTitle,
 		Status:          payload.Status,
 		RunTaskRevision: payload.RunTaskRevision,
