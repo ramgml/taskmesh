@@ -55,8 +55,8 @@ var (
 	ErrSourceUnavailable = errors.New("dispatch: live snapshot unavailable")
 )
 
-// Expected is the optional expected result of API-018. When present it is
-// compared with the live canonical reviewed run; a mismatch is
+// Expected is the expected result of API-018. The HTTP contract requires all
+// five fields. A mismatch with the live canonical reviewed run is
 // `stale_revision` and never supersedes the event.
 type Expected struct {
 	RunTaskRevision int64
@@ -78,7 +78,9 @@ type ClaimRequest struct {
 	// event. Exactly one is set by the HTTP layer.
 	DeliveryID *string
 	EventID    *uuid.UUID
-	Expected   *Expected
+	// Expected is the result the client expects; the HTTP layer requires all
+	// five fields (API-018).
+	Expected *Expected
 	// TTL is filled by Service from the configuration.
 	TTL time.Duration
 }

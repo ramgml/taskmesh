@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/google/uuid"
@@ -18,6 +19,15 @@ import (
 // maximumFreeTextLength bounds the free text fields of the claim lifecycle
 // (reason and note). Secrets never belong in them.
 const maximumFreeTextLength = 1024
+
+// maximumResultRefLength bounds the expected result_ref in bytes. Git
+// refnames are limited to a few hundred bytes; a longer value is not a
+// canonical ref.
+const maximumResultRefLength = 256
+
+// commitPattern is the canonical full SHA form of observer Git metadata: 40
+// lowercase hex characters without abbreviations.
+var commitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // DispatchAPI is the dispatch claim lifecycle surface of the observer API.
 type DispatchAPI interface {
@@ -133,26 +143,60 @@ func buildClaimRequest(w http.ResponseWriter, consumer auth.Consumer, body claim
 		}
 		request.EventID = &eventID
 	}
-	if body.Expected != nil {
-		expected, ok := buildExpected(w, body.Expected)
-		if !ok {
-			return dispatch.ClaimRequest{}, false
-		}
-		request.Expected = &expected
+	if body.Expected == nil {
+		invalidRequest(w, "expected is required",
+			map[string]any{"field": "expected", "reason": "required"})
+		return dispatch.ClaimRequest{}, false
 	}
+	expected, ok := buildExpected(w, body.Expected)
+	if !ok {
+		return dispatch.ClaimRequest{}, false
+	}
+	request.Expected = &expected
 	return request, true
 }
 
 func buildExpected(w http.ResponseWriter, body *claimExpectedBody) (dispatch.Expected, bool) {
-	if body.RunTaskRevision == nil || body.RunID == nil || body.BaseCommit == nil ||
-		body.HeadCommit == nil || body.ResultRef == nil {
-		invalidRequest(w, "expected must contain run_task_revision, run_id, base_commit, head_commit and result_ref",
-			map[string]any{"field": "expected"})
+	required := []struct {
+		field   string
+		present bool
+	}{
+		{"run_task_revision", body.RunTaskRevision != nil},
+		{"run_id", body.RunID != nil},
+		{"base_commit", body.BaseCommit != nil},
+		{"head_commit", body.HeadCommit != nil},
+		{"result_ref", body.ResultRef != nil},
+	}
+	for _, field := range required {
+		if !field.present {
+			invalidRequest(w, "expected."+field.field+" is required",
+				map[string]any{"field": "expected." + field.field, "reason": "required"})
+			return dispatch.Expected{}, false
+		}
+	}
+	if *body.RunTaskRevision < 0 {
+		invalidRequest(w, "expected.run_task_revision must not be negative",
+			map[string]any{"field": "expected.run_task_revision"})
 		return dispatch.Expected{}, false
 	}
 	runID, err := uuid.Parse(strings.TrimSpace(*body.RunID))
 	if err != nil {
 		invalidRequest(w, "expected.run_id must be a UUID", map[string]any{"field": "expected.run_id"})
+		return dispatch.Expected{}, false
+	}
+	if !commitPattern.MatchString(*body.BaseCommit) {
+		invalidRequest(w, "expected.base_commit must be a full 40-hex lowercase SHA",
+			map[string]any{"field": "expected.base_commit"})
+		return dispatch.Expected{}, false
+	}
+	if !commitPattern.MatchString(*body.HeadCommit) {
+		invalidRequest(w, "expected.head_commit must be a full 40-hex lowercase SHA",
+			map[string]any{"field": "expected.head_commit"})
+		return dispatch.Expected{}, false
+	}
+	if len(*body.ResultRef) == 0 || len(*body.ResultRef) > maximumResultRefLength {
+		invalidRequest(w, "expected.result_ref must be a non-empty string of at most 256 bytes",
+			map[string]any{"field": "expected.result_ref"})
 		return dispatch.Expected{}, false
 	}
 	return dispatch.Expected{

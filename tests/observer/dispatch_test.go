@@ -151,6 +151,17 @@ func errorCode(t *testing.T, result httpResult) string {
 	return envelope.Code
 }
 
+func errorDetails(t *testing.T, result httpResult) map[string]any {
+	t.Helper()
+	var envelope struct {
+		Details map[string]any `json:"details"`
+	}
+	if err := json.Unmarshal(result.Body, &envelope); err != nil {
+		t.Fatalf("decode the error envelope %q: %v", result.Body, err)
+	}
+	return envelope.Details
+}
+
 func requireError(t *testing.T, result httpResult, status int, code string) {
 	t.Helper()
 	if result.Status != status {
@@ -313,20 +324,24 @@ func TestDispatchClaimByDeliveryAndEvent(t *testing.T) {
 	}
 
 	// A delivery of another consumer does not exist for this consumer.
-	foreign := claimByDelivery(t, server, secondToken, "claim-foreign", deliveryA, nil)
+	foreign := claimByDelivery(t, server, secondToken, "claim-foreign", deliveryA,
+		fullExpected(runID, fixtureHeadA))
 	requireError(t, foreign, http.StatusNotFound, "not_found")
 
 	// The claimed result_key is exclusive across consumers.
-	duplicate := claimByEvent(t, server, secondToken, "claim-b", event.EventID, nil)
+	duplicate := claimByEvent(t, server, secondToken, "claim-b", event.EventID,
+		fullExpected(runID, fixtureHeadA))
 	requireError(t, duplicate, http.StatusConflict, "already_claimed")
 
 	// Without an enabled subscription a claim by event is forbidden even
 	// when the project is allowlisted (STORE-002a).
-	forbidden := claimByEvent(t, server, bareToken, "claim-bare", event.EventID, nil)
+	forbidden := claimByEvent(t, server, bareToken, "claim-bare", event.EventID,
+		fullExpected(runID, fixtureHeadA))
 	requireError(t, forbidden, http.StatusForbidden, "forbidden")
 
 	// The bare consumer also has no delivery of another consumer.
-	foreignBare := claimByDelivery(t, server, bareToken, "claim-bare-delivery", deliveryA, nil)
+	foreignBare := claimByDelivery(t, server, bareToken, "claim-bare-delivery", deliveryA,
+		fullExpected(runID, fixtureHeadA))
 	requireError(t, foreignBare, http.StatusNotFound, "not_found")
 
 	// Release frees the exclusivity and the next claim gets a new token.
@@ -365,14 +380,16 @@ func TestDispatchClaimByDeliveryAndEvent(t *testing.T) {
 	}
 
 	// The result is now exclusively claimed by the late consumer.
-	secondClaim := claimByEvent(t, server, secondToken, "claim-b-after-release", event.EventID, nil)
+	secondClaim := claimByEvent(t, server, secondToken, "claim-b-after-release", event.EventID,
+		fullExpected(runID, fixtureHeadA))
 	requireError(t, secondClaim, http.StatusConflict, "already_claimed")
 
 	// A delivery of an allowlisted project becomes forbidden when the
 	// project leaves the consumer allowlist (OBSSEC-003).
 	f.h.Exec(`UPDATE observer.observer_consumers
 		SET project_allowlist = '{}' WHERE consumer_id = $1`, consumer.ID)
-	outOfAllowlist := claimByDelivery(t, server, token, "claim-not-allowed", deliveryA, nil)
+	outOfAllowlist := claimByDelivery(t, server, token, "claim-not-allowed", deliveryA,
+		fullExpected(runID, fixtureHeadA))
 	requireError(t, outOfAllowlist, http.StatusForbidden, "forbidden")
 }
 
@@ -400,13 +417,24 @@ func TestDispatchClaimRace(t *testing.T) {
 	results := make(chan outcome, 2)
 	start := make(chan struct{})
 	var wait sync.WaitGroup
+	bodies := make([]string, 2)
+	for i := range bodies {
+		raw, err := json.Marshal(map[string]any{
+			"request_key": "race-" + []string{"0", "1"}[i],
+			"event_id":    event.EventID,
+			"expected":    fullExpected(runID, fixtureHeadA),
+		})
+		if err != nil {
+			t.Fatalf("encode the race claim body: %v", err)
+		}
+		bodies[i] = string(raw)
+	}
 	for i, token := range []string{firstToken, secondToken} {
 		wait.Add(1)
 		go func(index int, token string) {
 			defer wait.Done()
 			<-start
-			body := `{"request_key":"race-` + string(rune('0'+index)) + `","event_id":"` + event.EventID + `"}`
-			status, payload, err := dispatchPost(server, httpapi.DispatchesClaimPath, token, body)
+			status, payload, err := dispatchPost(server, httpapi.DispatchesClaimPath, token, bodies[index])
 			results <- outcome{status: status, body: payload, err: err}
 		}(i, token)
 	}
@@ -588,7 +616,8 @@ func TestDispatchClaimLifecycle(t *testing.T) {
 
 	// After complete the claim is no longer active, so a new claim is allowed
 	// and receives the next token.
-	thirdResult := claimByEvent(t, server, token, "lifecycle-claim-3", event.EventID, nil)
+	thirdResult := claimByEvent(t, server, token, "lifecycle-claim-3", event.EventID,
+		fullExpected(runID, fixtureHeadA))
 	if thirdResult.Status != http.StatusOK {
 		t.Fatalf("third claim = %d: %s", thirdResult.Status, thirdResult.Body)
 	}
@@ -617,7 +646,8 @@ func TestDispatchClaimLifecycle(t *testing.T) {
 
 	// A new claim of the same result closes the lazy expiry and increments
 	// the token without resurrecting the expired row.
-	fourthResult := claimByEvent(t, server, token, "lifecycle-claim-4", event.EventID, nil)
+	fourthResult := claimByEvent(t, server, token, "lifecycle-claim-4", event.EventID,
+		fullExpected(runID, fixtureHeadA))
 	if fourthResult.Status != http.StatusOK {
 		t.Fatalf("fourth claim = %d: %s", fourthResult.Status, fourthResult.Body)
 	}
@@ -643,7 +673,8 @@ func TestDispatchHeartbeatCapsLease(t *testing.T) {
 	pollOnce(f, t)
 	event := loadEvent(t, f.h, taskID)
 
-	result := claimByEvent(t, server, token, "cap-claim", event.EventID, nil)
+	result := claimByEvent(t, server, token, "cap-claim", event.EventID,
+		fullExpected(runID, fixtureHeadA))
 	if result.Status != http.StatusOK {
 		t.Fatalf("claim = %d: %s", result.Status, result.Body)
 	}
@@ -731,7 +762,8 @@ func TestDispatchClaimLiveCheck(t *testing.T) {
 	if _, _, at := deliveryState(t, f.h, secondDelivery); at == nil {
 		t.Fatal("the second consumer's delivery was not superseded")
 	}
-	supersededClaim := claimByEvent(t, server, secondToken, "live-superseded", staleEvent.EventID, nil)
+	supersededClaim := claimByEvent(t, server, secondToken, "live-superseded", staleEvent.EventID,
+		fullExpected(staleRun, fixtureHeadA))
 	requireError(t, supersededClaim, http.StatusConflict, "task_not_reviewable")
 
 	// (b) A task that left the review status is not reviewable.
@@ -761,7 +793,8 @@ func TestDispatchClaimLiveCheck(t *testing.T) {
 	failedEvent := loadEvent(t, f.h, failedTask)
 	failedDelivery := deliveryFor(t, f.h, consumer.ID, failedEvent.EventID)
 
-	failedClaim := claimByDelivery(t, server, token, "live-failed", failedDelivery, nil)
+	failedClaim := claimByDelivery(t, server, token, "live-failed", failedDelivery,
+		fullExpected(failedRun, fixtureHeadA))
 	requireError(t, failedClaim, http.StatusConflict, "task_not_reviewable")
 	if at := eventSupersededAt(t, f.h, failedEvent.EventID); at != nil {
 		t.Fatalf("the failed event was superseded by the type check: %s", at)
@@ -779,15 +812,37 @@ func TestDispatchClaimLiveCheck(t *testing.T) {
 	expectedEvent := loadEvent(t, f.h, expectedTask)
 	expectedDelivery := deliveryFor(t, f.h, consumer.ID, expectedEvent.EventID)
 
-	wrong := fullExpected(expectedRun, fixtureHeadA)
-	wrong.RunTaskRevision = 999
-	staleExpected := claimByDelivery(t, server, token, "live-expected", expectedDelivery, wrong)
-	requireError(t, staleExpected, http.StatusConflict, "stale_revision")
-	if at := eventSupersededAt(t, f.h, expectedEvent.EventID); at != nil {
-		t.Fatalf("stale_revision superseded the actual event: %s", at)
+	// Each of the five expected fields is compared with the live canonical
+	// reviewed run. A mismatch is stale_revision and never supersedes the
+	// actual event.
+	variants := []struct {
+		name   string
+		mutate func(*expectedPayload)
+	}{
+		{"run_task_revision", func(expected *expectedPayload) { expected.RunTaskRevision = 999 }},
+		{"run_id", func(expected *expectedPayload) { expected.RunID = uuid.NewString() }},
+		{"base_commit", func(expected *expectedPayload) {
+			expected.BaseCommit = strings.Repeat("0", 40)
+		}},
+		{"head_commit", func(expected *expectedPayload) { expected.HeadCommit = fixtureHeadB }},
+		{"result_ref", func(expected *expectedPayload) {
+			expected.ResultRef = "refs/heads/taskmesh/other"
+		}},
 	}
-	if claims := claimCount(t, f.h, expectedEvent.EventID); claims != 0 {
-		t.Fatalf("stale_revision created %d claims", claims)
+	for _, variant := range variants {
+		t.Run("expected_"+variant.name, func(t *testing.T) {
+			wrong := fullExpected(expectedRun, fixtureHeadA)
+			variant.mutate(wrong)
+			staleExpected := claimByDelivery(t, server, token,
+				"live-expected-"+variant.name, expectedDelivery, wrong)
+			requireError(t, staleExpected, http.StatusConflict, "stale_revision")
+			if at := eventSupersededAt(t, f.h, expectedEvent.EventID); at != nil {
+				t.Fatalf("stale_revision superseded the actual event: %s", at)
+			}
+			if claims := claimCount(t, f.h, expectedEvent.EventID); claims != 0 {
+				t.Fatalf("stale_revision created %d claims", claims)
+			}
+		})
 	}
 
 	// The same event stays claimable with the current expected result.
@@ -847,7 +902,8 @@ func TestDispatchGetByEvent(t *testing.T) {
 	pollOnce(f, t)
 	event := loadEvent(t, f.h, taskID)
 
-	first := claimByEvent(t, server, token, "lookup-claim-1", event.EventID, nil)
+	first := claimByEvent(t, server, token, "lookup-claim-1", event.EventID,
+		fullExpected(runID, fixtureHeadA))
 	if first.Status != http.StatusOK {
 		t.Fatalf("claim = %d: %s", first.Status, first.Body)
 	}
@@ -892,7 +948,8 @@ func TestDispatchGetByEvent(t *testing.T) {
 	if release.Status != http.StatusOK {
 		t.Fatalf("release = %d: %s", release.Status, release.Body)
 	}
-	second := claimByEvent(t, server, token, "lookup-claim-2", event.EventID, nil)
+	second := claimByEvent(t, server, token, "lookup-claim-2", event.EventID,
+		fullExpected(runID, fixtureHeadA))
 	if second.Status != http.StatusOK {
 		t.Fatalf("second claim = %d: %s", second.Status, second.Body)
 	}
@@ -1023,7 +1080,8 @@ func TestDispatchIdempotency(t *testing.T) {
 	}
 
 	// Complete of a new active claim is replayed too.
-	secondClaimResult := claimByEvent(t, server, secondToken, "idem-claim-2", event.EventID, nil)
+	secondClaimResult := claimByEvent(t, server, secondToken, "idem-claim-2", event.EventID,
+		fullExpected(runID, fixtureHeadA))
 	if secondClaimResult.Status != http.StatusOK {
 		t.Fatalf("second claim = %d: %s", secondClaimResult.Status, secondClaimResult.Body)
 	}
@@ -1104,7 +1162,8 @@ func TestDispatchClaimDoesNotTouchTaskMesh(t *testing.T) {
 	}
 
 	// A second claim is released, so release is covered too.
-	second := claimByEvent(t, server, token, "watch-claim-2", event.EventID, nil)
+	second := claimByEvent(t, server, token, "watch-claim-2", event.EventID,
+		fullExpected(runID, fixtureHeadA))
 	if second.Status != http.StatusOK {
 		t.Fatalf("second claim = %d: %s", second.Status, second.Body)
 	}
@@ -1148,12 +1207,21 @@ func TestDispatchClaimRaceWithTaskMeshMutation(t *testing.T) {
 	start := make(chan struct{})
 	var wait sync.WaitGroup
 
+	rawBody, err := json.Marshal(map[string]any{
+		"request_key": "mutation-race-claim",
+		"event_id":    event.EventID,
+		"expected":    fullExpected(runID, fixtureHeadA),
+	})
+	if err != nil {
+		t.Fatalf("encode the mutation race claim body: %v", err)
+	}
+	claimBody := string(rawBody)
+
 	wait.Add(1)
 	go func() {
 		defer wait.Done()
 		<-start
-		status, body, err := dispatchPost(server, httpapi.DispatchesClaimPath, token,
-			`{"request_key":"mutation-race-claim","event_id":"`+event.EventID+`"}`)
+		status, body, err := dispatchPost(server, httpapi.DispatchesClaimPath, token, claimBody)
 		claimResults <- outcome{status: status, body: body, err: err}
 	}()
 
@@ -1229,28 +1297,119 @@ func TestDispatchClaimValidation(t *testing.T) {
 	event := loadEvent(t, f.h, taskID)
 	const fakeDelivery = "dlv_validation"
 
-	cases := []struct {
-		name string
-		body string
-	}{
-		{"missing request_key", `{"delivery_id":"` + fakeDelivery + `"}`},
-		{"both targets", `{"request_key":"v1","delivery_id":"` + fakeDelivery + `","event_id":"` + event.EventID + `"}`},
-		{"no target", `{"request_key":"v2"}`},
-		{"unknown field", `{"request_key":"v3","event_id":"` + event.EventID + `","extra":1}`},
-		{"bad event uuid", `{"request_key":"v4","event_id":"not-a-uuid"}`},
-		{"partial expected", `{"request_key":"v5","event_id":"` + event.EventID + `","expected":{"run_id":"` + runID + `"}}`},
-		{"bad expected run uuid", `{"request_key":"v6","event_id":"` + event.EventID + `","expected":{"run_task_revision":7,"run_id":"x","base_commit":"","head_commit":"","result_ref":""}}`},
+	validExpected := func() map[string]any {
+		return map[string]any{
+			"run_task_revision": 7,
+			"run_id":            runID,
+			"base_commit":       fixtureBase,
+			"head_commit":       fixtureHeadA,
+			"result_ref":        "refs/heads/taskmesh/" + runID,
+		}
 	}
+	validBody := func(requestKey string) map[string]any {
+		return map[string]any{
+			"request_key": requestKey,
+			"event_id":    event.EventID,
+			"expected":    validExpected(),
+		}
+	}
+	encode := func(body map[string]any) string {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("encode the validation body: %v", err)
+		}
+		return string(raw)
+	}
+
+	type validationCase struct {
+		name  string
+		body  string
+		field string // details.field when set
+	}
+	var cases []validationCase
+	add := func(name string, body map[string]any, field string) {
+		cases = append(cases, validationCase{name: name, body: encode(body), field: field})
+	}
+
+	// A claim without expected is invalid: the contract requires it.
+	missingExpected := validBody("v-missing-expected")
+	delete(missingExpected, "expected")
+	add("missing expected", missingExpected, "expected")
+
+	missingKey := validBody("")
+	delete(missingKey, "request_key")
+	add("missing request_key", missingKey, "request_key")
+
+	bothTargets := validBody("v-both")
+	bothTargets["delivery_id"] = fakeDelivery
+	add("both targets", bothTargets, "")
+
+	noTarget := validBody("v-none")
+	delete(noTarget, "event_id")
+	add("no target", noTarget, "")
+
+	unknownField := validBody("v-unknown")
+	unknownField["extra"] = 1
+	add("unknown field", unknownField, "")
+
+	badEvent := validBody("v-bad-event")
+	badEvent["event_id"] = "not-a-uuid"
+	add("bad event uuid", badEvent, "event_id")
+
+	for _, field := range []string{"run_task_revision", "run_id", "base_commit", "head_commit", "result_ref"} {
+		missing := validBody("v-missing-" + field)
+		delete(missing["expected"].(map[string]any), field)
+		add("missing expected."+field, missing, "expected."+field)
+	}
+
+	negativeRevision := validBody("v-negative")
+	negativeRevision["expected"].(map[string]any)["run_task_revision"] = -1
+	add("negative run_task_revision", negativeRevision, "expected.run_task_revision")
+
+	badRun := validBody("v-bad-run")
+	badRun["expected"].(map[string]any)["run_id"] = "not-a-uuid"
+	add("bad expected run uuid", badRun, "expected.run_id")
+
+	for name, value := range map[string]string{
+		"abbreviated base_commit": "abc1234",
+		"uppercase base_commit":   strings.Repeat("A", 40),
+	} {
+		body := validBody("v-" + name)
+		body["expected"].(map[string]any)["base_commit"] = value
+		add(name, body, "expected.base_commit")
+	}
+	for name, value := range map[string]string{
+		"abbreviated head_commit": "abc1234",
+		"uppercase head_commit":   strings.Repeat("A", 40),
+	} {
+		body := validBody("v-" + name)
+		body["expected"].(map[string]any)["head_commit"] = value
+		add(name, body, "expected.head_commit")
+	}
+
+	emptyRef := validBody("v-empty-ref")
+	emptyRef["expected"].(map[string]any)["result_ref"] = ""
+	add("empty result_ref", emptyRef, "expected.result_ref")
+
+	longRef := validBody("v-long-ref")
+	longRef["expected"].(map[string]any)["result_ref"] = "refs/heads/" + strings.Repeat("a", 300)
+	add("too long result_ref", longRef, "expected.result_ref")
+
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			result := apiRequest(t, server, http.MethodPost, httpapi.DispatchesClaimPath, token, testCase.body)
 			requireError(t, result, http.StatusBadRequest, "invalid_request")
+			if testCase.field != "" {
+				if got := errorDetails(t, result)["field"]; got != testCase.field {
+					t.Fatalf("details.field = %v, want %q (%s)", got, testCase.field, result.Body)
+				}
+			}
 		})
 	}
 
 	// An oversized body is invalid_request, not a partial parse.
-	huge := `{"request_key":"` + strings.Repeat("a", 70*1024) + `","event_id":"` + event.EventID + `"}`
-	result := apiRequest(t, server, http.MethodPost, httpapi.DispatchesClaimPath, token, huge)
+	result := apiRequest(t, server, http.MethodPost, httpapi.DispatchesClaimPath, token,
+		encode(validBody(strings.Repeat("a", 70*1024))))
 	requireError(t, result, http.StatusBadRequest, "invalid_request")
 
 	// Missing and unknown claim ids are not_found without revealing
