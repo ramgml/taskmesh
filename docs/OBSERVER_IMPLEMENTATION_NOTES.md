@@ -144,6 +144,9 @@ project=<uuid|*>;status=<sorted csv|*>;limit=<int>
 - `filter_key` — SHA-256 hash canonical-строки выше в lowercase hex (64
   символа). В `observer_snapshots.filter_key` и в cursor-компоненте `"f"`
   хранится только hash, не исходная строка.
+- `status=*` остаётся форматом внутреннего вызова `snapshots.Filter`; HTTP-слой
+  `GET /tasks` всегда связывает явный набор статусов, поэтому через API `*` не
+  достигается. Формат ключа от этого не меняется.
 
 ## 6. Test vectors
 
