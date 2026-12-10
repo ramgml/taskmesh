@@ -493,9 +493,10 @@ components:
     ErrorCode:
       type: string
       description: |
-        Domain error codes of observer API v1 (API-006). Transport-level
-        `internal_error` and `rate_limited` are not domain outcomes and are not
-        listed here.
+        Error codes of observer API v1 (API-006). The first twelve values are
+        domain outcomes of the observer API. `internal_error` and
+        `rate_limited` are transport-level codes: they are not domain outcomes
+        and MUST NOT be treated as one.
       enum:
         - invalid_request
         - unauthorized
@@ -508,6 +509,8 @@ components:
         - stale_claim_token
         - task_not_reviewable
         - source_unavailable
+        - internal_error
+        - rate_limited
 
     Error:
       type: object

@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -51,6 +54,9 @@ type PublicOptions struct {
 	Deliveries DeliveryStore
 	// RateLimiter bounds requests per consumer. Nil disables the limit.
 	RateLimiter *ratelimit.Limiter
+	// IPRateLimiter bounds requests per remote address before
+	// authentication. Nil disables the limit.
+	IPRateLimiter *ratelimit.Limiter
 	// BodyLimit bounds the request body in bytes. Non-positive means the
 	// default.
 	BodyLimit int64
@@ -105,10 +111,13 @@ func (h *handler) limitBody(next http.Handler) http.Handler {
 	})
 }
 
-// authenticated resolves the bearer token, applies the per-consumer rate
-// limit and calls the endpoint.
+// authenticated applies the per-IP limit before authentication, then resolves
+// the bearer token and applies the per-consumer limit.
 func (h *handler) authenticated(endpoint func(http.ResponseWriter, *http.Request, auth.Consumer)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !h.allowIP(w, r) {
+			return
+		}
 		consumer, ok := h.authenticate(w, r)
 		if !ok {
 			return
@@ -124,7 +133,7 @@ func (h *handler) authenticated(endpoint func(http.ResponseWriter, *http.Request
 // invalid token is 401; a disabled or revoked consumer is 403.
 func (h *handler) authenticate(w http.ResponseWriter, r *http.Request) (auth.Consumer, bool) {
 	if h.opts.Auth == nil {
-		internalError(w)
+		writeError(w, codeUnauthorized, "a valid bearer token is required", nil)
 		return auth.Consumer{}, false
 	}
 	rawToken, err := auth.ParseBearerToken(r.Header.Get("Authorization"))
@@ -147,6 +156,20 @@ func (h *handler) authenticate(w http.ResponseWriter, r *http.Request) (auth.Con
 	return consumer, true
 }
 
+// allowIP applies the pre-authentication token bucket of the remote address.
+// X-Forwarded-For is deliberately ignored: it is client-controlled.
+func (h *handler) allowIP(w http.ResponseWriter, r *http.Request) bool {
+	if h.opts.IPRateLimiter == nil {
+		return true
+	}
+	allowed, wait := h.opts.IPRateLimiter.Allow(remoteIP(r.RemoteAddr))
+	if allowed {
+		return true
+	}
+	writeRateLimited(w, wait)
+	return false
+}
+
 // allowRequest applies the per-consumer token bucket.
 func (h *handler) allowRequest(w http.ResponseWriter, consumerID string) bool {
 	if h.opts.RateLimiter == nil {
@@ -156,6 +179,11 @@ func (h *handler) allowRequest(w http.ResponseWriter, consumerID string) bool {
 	if allowed {
 		return true
 	}
+	writeRateLimited(w, wait)
+	return false
+}
+
+func writeRateLimited(w http.ResponseWriter, wait time.Duration) {
 	seconds := int(wait.Seconds())
 	if seconds < 1 {
 		seconds = 1
@@ -163,7 +191,18 @@ func (h *handler) allowRequest(w http.ResponseWriter, consumerID string) bool {
 	w.Header().Set("Retry-After", formatSeconds(seconds))
 	writeError(w, codeRateLimited, "the request rate limit is exceeded",
 		map[string]any{"retry_after_seconds": seconds})
-	return false
+}
+
+// remoteIP extracts the host of RemoteAddr without trusting proxy headers.
+func remoteIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(remoteAddr)
+	}
+	if host == "" {
+		return "unknown"
+	}
+	return host
 }
 
 func formatSeconds(seconds int) string {

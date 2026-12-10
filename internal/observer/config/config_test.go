@@ -166,18 +166,21 @@ func TestLoadRuntimeDefaults(t *testing.T) {
 	if cfg.Poll.Interval != 5*time.Second || cfg.Poll.Batch != 100 {
 		t.Fatalf("poll defaults = %s/%d", cfg.Poll.Interval, cfg.Poll.Batch)
 	}
-	if cfg.API.BodyLimitBytes != 65536 || cfg.API.RateLimitPerMinute != 600 {
-		t.Fatalf("api defaults = %d/%d", cfg.API.BodyLimitBytes, cfg.API.RateLimitPerMinute)
+	if cfg.API.BodyLimitBytes != 65536 || cfg.API.RateLimitPerMinute != 600 ||
+		cfg.API.IPRateLimitPerMinute != 120 {
+		t.Fatalf("api defaults = %d/%d/%d", cfg.API.BodyLimitBytes,
+			cfg.API.RateLimitPerMinute, cfg.API.IPRateLimitPerMinute)
 	}
 }
 
 func TestLoadRuntimeSettings(t *testing.T) {
 	cfg, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
-		"TASKMESH_OBSERVER_DATABASE_DSN":          "postgres://observer@127.0.0.1/taskmesh",
-		"TASKMESH_OBSERVER_POLL_INTERVAL":         "2s",
-		"TASKMESH_OBSERVER_POLL_BATCH":            "250",
-		"TASKMESH_OBSERVER_BODY_LIMIT_BYTES":      "131072",
-		"TASKMESH_OBSERVER_RATE_LIMIT_PER_MINUTE": "120",
+		"TASKMESH_OBSERVER_DATABASE_DSN":             "postgres://observer@127.0.0.1/taskmesh",
+		"TASKMESH_OBSERVER_POLL_INTERVAL":            "2s",
+		"TASKMESH_OBSERVER_POLL_BATCH":               "250",
+		"TASKMESH_OBSERVER_BODY_LIMIT_BYTES":         "131072",
+		"TASKMESH_OBSERVER_RATE_LIMIT_PER_MINUTE":    "120",
+		"TASKMESH_OBSERVER_IP_RATE_LIMIT_PER_MINUTE": "60",
 	}))
 	if err != nil {
 		t.Fatalf("LoadFrom: %v", err)
@@ -185,17 +188,33 @@ func TestLoadRuntimeSettings(t *testing.T) {
 	if cfg.Poll.Interval != 2*time.Second || cfg.Poll.Batch != 250 {
 		t.Fatalf("poll = %s/%d", cfg.Poll.Interval, cfg.Poll.Batch)
 	}
-	if cfg.API.BodyLimitBytes != 131072 || cfg.API.RateLimitPerMinute != 120 {
-		t.Fatalf("api = %d/%d", cfg.API.BodyLimitBytes, cfg.API.RateLimitPerMinute)
+	if cfg.API.BodyLimitBytes != 131072 || cfg.API.RateLimitPerMinute != 120 ||
+		cfg.API.IPRateLimitPerMinute != 60 {
+		t.Fatalf("api = %d/%d/%d", cfg.API.BodyLimitBytes,
+			cfg.API.RateLimitPerMinute, cfg.API.IPRateLimitPerMinute)
+	}
+}
+
+func TestLoadIPRateLimitZeroDisables(t *testing.T) {
+	cfg, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+		"TASKMESH_OBSERVER_DATABASE_DSN":             "postgres://observer@127.0.0.1/taskmesh",
+		"TASKMESH_OBSERVER_IP_RATE_LIMIT_PER_MINUTE": "0",
+	}))
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if cfg.API.IPRateLimitPerMinute != 0 {
+		t.Fatalf("ip rate limit = %d, want 0", cfg.API.IPRateLimitPerMinute)
 	}
 }
 
 func TestLoadRuntimeSettingsBounds(t *testing.T) {
 	cases := map[string]string{
-		"TASKMESH_OBSERVER_POLL_INTERVAL":         "0s",
-		"TASKMESH_OBSERVER_POLL_BATCH":            "0",
-		"TASKMESH_OBSERVER_BODY_LIMIT_BYTES":      "262145",
-		"TASKMESH_OBSERVER_RATE_LIMIT_PER_MINUTE": "0",
+		"TASKMESH_OBSERVER_POLL_INTERVAL":            "0s",
+		"TASKMESH_OBSERVER_POLL_BATCH":               "0",
+		"TASKMESH_OBSERVER_BODY_LIMIT_BYTES":         "1023",
+		"TASKMESH_OBSERVER_RATE_LIMIT_PER_MINUTE":    "0",
+		"TASKMESH_OBSERVER_IP_RATE_LIMIT_PER_MINUTE": "-1",
 	}
 	for name, value := range cases {
 		_, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
@@ -205,5 +224,13 @@ func TestLoadRuntimeSettingsBounds(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), name) {
 			t.Fatalf("LoadFrom with %s=%s = %v", name, value, err)
 		}
+	}
+
+	_, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
+		"TASKMESH_OBSERVER_DATABASE_DSN":     "postgres://observer@127.0.0.1/taskmesh",
+		"TASKMESH_OBSERVER_BODY_LIMIT_BYTES": "262145",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "TASKMESH_OBSERVER_BODY_LIMIT_BYTES") {
+		t.Fatalf("LoadFrom with an oversized body limit = %v", err)
 	}
 }

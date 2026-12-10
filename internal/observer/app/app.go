@@ -76,16 +76,22 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 		burst = 1
 	}
 	limiter := ratelimit.New(cfg.API.RateLimitPerMinute, burst)
+	ipBurst := cfg.API.IPRateLimitPerMinute / 10
+	if ipBurst < 1 {
+		ipBurst = 1
+	}
+	ipLimiter := ratelimit.New(cfg.API.IPRateLimitPerMinute, ipBurst)
 
 	public := &tserver.Server{
 		ListenAddr: cfg.HTTP.Addr,
 		Handler: httpapi.NewPublicHandler(httpapi.PublicOptions{
-			Auth:        authStore,
-			Snapshots:   materializer,
-			Deliveries:  apiStore,
-			RateLimiter: limiter,
-			BodyLimit:   cfg.API.BodyLimitBytes,
-			Logger:      logger,
+			Auth:          authStore,
+			Snapshots:     materializer,
+			Deliveries:    apiStore,
+			RateLimiter:   limiter,
+			IPRateLimiter: ipLimiter,
+			BodyLimit:     cfg.API.BodyLimitBytes,
+			Logger:        logger,
 		}),
 		Logger:          logger,
 		ReadTimeout:     cfg.HTTP.ReadTimeout,

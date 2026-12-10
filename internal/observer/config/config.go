@@ -65,6 +65,9 @@ type LimitsConfig struct {
 	BodyLimitBytes int64
 	// RateLimitPerMinute is the per-consumer token bucket rate.
 	RateLimitPerMinute int
+	// IPRateLimitPerMinute is the pre-authentication token bucket rate per
+	// remote address. Zero disables it.
+	IPRateLimitPerMinute int
 }
 
 // HTTPConfig configures the public and the administrative listeners.
@@ -145,8 +148,9 @@ func Default() Config {
 			Batch:    100,
 		},
 		API: LimitsConfig{
-			BodyLimitBytes:     65536,
-			RateLimitPerMinute: 600,
+			BodyLimitBytes:       65536,
+			RateLimitPerMinute:   600,
+			IPRateLimitPerMinute: 120,
 		},
 		Logging: LoggingConfig{Level: "info", Format: "json"},
 	}
@@ -242,6 +246,7 @@ func LoadFrom(mode Mode, lookup LookupFunc) (Config, error) {
 	integer("POLL_BATCH", &cfg.Poll.Batch)
 	integer64("BODY_LIMIT_BYTES", &cfg.API.BodyLimitBytes)
 	integer("RATE_LIMIT_PER_MINUTE", &cfg.API.RateLimitPerMinute)
+	integer("IP_RATE_LIMIT_PER_MINUTE", &cfg.API.IPRateLimitPerMinute)
 
 	str("LOG_LEVEL", &cfg.Logging.Level)
 	str("LOG_FORMAT", &cfg.Logging.Format)
@@ -333,13 +338,17 @@ func (c Config) validate(mode Mode) error {
 		errs = append(errs, errors.New(
 			"TASKMESH_OBSERVER_POLL_BATCH must be between 1 and 1000"))
 	}
-	if c.API.BodyLimitBytes < 1 || c.API.BodyLimitBytes > 262144 {
+	if c.API.BodyLimitBytes < 1024 || c.API.BodyLimitBytes > 262144 {
 		errs = append(errs, errors.New(
-			"TASKMESH_OBSERVER_BODY_LIMIT_BYTES must be between 1 and 262144"))
+			"TASKMESH_OBSERVER_BODY_LIMIT_BYTES must be between 1024 and 262144"))
 	}
 	if c.API.RateLimitPerMinute <= 0 {
 		errs = append(errs, errors.New(
 			"TASKMESH_OBSERVER_RATE_LIMIT_PER_MINUTE must be positive"))
+	}
+	if c.API.IPRateLimitPerMinute < 0 {
+		errs = append(errs, errors.New(
+			"TASKMESH_OBSERVER_IP_RATE_LIMIT_PER_MINUTE must not be negative"))
 	}
 
 	if !validLogLevel(c.Logging.Level) {

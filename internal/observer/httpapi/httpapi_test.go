@@ -150,29 +150,56 @@ func TestBodyLimitIsEnforced(t *testing.T) {
 	}
 }
 
-// TestRateLimitIsEnforced verifies the per-consumer token bucket.
+// TestRateLimitIsEnforced verifies the per-consumer token bucket on one path.
 func TestRateLimitIsEnforced(t *testing.T) {
-	limiter := newTestLimiter(1)
-	handler := NewPublicHandler(PublicOptions{Auth: acceptAuth{}, RateLimiter: limiter})
+	handler := NewPublicHandler(PublicOptions{
+		Auth:        acceptAuth{},
+		RateLimiter: ratelimit.New(1, 1),
+	})
 
-	first := doRequest(t, handler, http.MethodGet, "/v1/observer/nope", "", "obs_token")
-	_ = first // an unknown path does not consume the bucket
-	second := doRequest(t, handler, http.MethodGet, TasksPath+"?limit=abc", "", "obs_token")
-	_ = second
-
-	// Drive the limiter directly through the authenticated endpoint: the
-	// validation failure happens after the token is consumed.
-	third := doRequest(t, handler, http.MethodGet, TasksPath+"?limit=abc", "", "obs_token")
-	if third.Code != http.StatusTooManyRequests {
-		t.Fatalf("third request = %d, want 429", third.Code)
+	target := TasksPath + "?limit=abc"
+	first := doRequest(t, handler, http.MethodGet, target, "", "obs_token")
+	if first.Code != http.StatusBadRequest {
+		t.Fatalf("first request = %d, want 400", first.Code)
 	}
-	if !strings.Contains(third.Body.String(), `"code":"rate_limited"`) {
-		t.Fatalf("body = %q", third.Body.String())
+	second := doRequest(t, handler, http.MethodGet, target, "", "obs_token")
+	if second.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request = %d, want 429", second.Code)
+	}
+	if !strings.Contains(second.Body.String(), `"code":"rate_limited"`) {
+		t.Fatalf("body = %q", second.Body.String())
 	}
 }
 
-func newTestLimiter(rate int) *ratelimit.Limiter {
-	return ratelimit.New(rate, rate)
+// TestIPRateLimitRunsBeforeAuthentication verifies that an unauthenticated
+// request still consumes the per-IP bucket.
+func TestIPRateLimitRunsBeforeAuthentication(t *testing.T) {
+	handler := NewPublicHandler(PublicOptions{
+		Auth:          acceptAuth{},
+		IPRateLimiter: ratelimit.New(1, 1),
+	})
+
+	first := doRequest(t, handler, http.MethodGet, TasksPath, "", "")
+	if first.Code != http.StatusUnauthorized {
+		t.Fatalf("first unauthenticated request = %d, want 401", first.Code)
+	}
+	second := doRequest(t, handler, http.MethodGet, TasksPath, "", "")
+	if second.Code != http.StatusTooManyRequests {
+		t.Fatalf("second unauthenticated request = %d, want 429", second.Code)
+	}
+	if !strings.Contains(second.Body.String(), `"code":"rate_limited"`) {
+		t.Fatalf("body = %q", second.Body.String())
+	}
+}
+
+// TestMissingAuthenticatorIsUnauthorized verifies that a misconfigured
+// authenticator fails closed with 401, not 500.
+func TestMissingAuthenticatorIsUnauthorized(t *testing.T) {
+	handler := NewPublicHandler(PublicOptions{})
+	recorder := doRequest(t, handler, http.MethodGet, TasksPath, "", "obs_token")
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", recorder.Code)
+	}
 }
 
 // TestReadyWithoutPool verifies the readiness policy fails closed when the
