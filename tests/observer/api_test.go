@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1125,5 +1126,286 @@ func TestAPISnapshotSkipsInvalidState(t *testing.T) {
 	}
 	if len(snapshot.Tasks) != 0 {
 		t.Fatalf("invalid state tasks = %d, want 0", len(snapshot.Tasks))
+	}
+}
+
+// TestAPIProjectAllowlistIsolation verifies ACC-OBS-001: two consumers with
+// different project allowlists see only their own tasks and deliveries and
+// cannot ack a foreign delivery.
+func TestAPIProjectAllowlistIsolation(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	alpha := uuid.MustParse(fixtureProject)
+	beta := uuid.MustParse(fixtureSecondProject)
+	_, alphaToken := newAPIConsumer(t, store, "alpha-reader", alpha)
+	_, betaToken := newAPIConsumer(t, store, "beta-reader", beta)
+
+	base := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	alphaTask := "80000000-0000-4000-8000-000000000001"
+	betaTask := "80000000-0000-4000-8000-000000000002"
+	seedReviewState(f, t, alphaTask, "81000000-0000-4000-8000-000000000001",
+		fixtureProject, fixtureHeadA, base)
+	seedReviewState(f, t, betaTask, "81000000-0000-4000-8000-000000000002",
+		fixtureSecondProject, fixtureHeadB, base.Add(time.Second))
+	pollOnce(f, t)
+
+	alphaTasks := apiRequest(t, server, http.MethodGet, httpapi.TasksPath, alphaToken, "")
+	if alphaTasks.Status != http.StatusOK {
+		t.Fatalf("alpha GET tasks = %d: %s", alphaTasks.Status, alphaTasks.Body)
+	}
+	var alphaSnapshot snapshotPayload
+	decodeJSON(t, alphaTasks, &alphaSnapshot)
+	if len(alphaSnapshot.Tasks) != 1 || alphaSnapshot.Tasks[0].TaskID != alphaTask {
+		t.Fatalf("alpha tasks = %+v, want only %s", alphaSnapshot.Tasks, alphaTask)
+	}
+
+	betaTasks := apiRequest(t, server, http.MethodGet, httpapi.TasksPath, betaToken, "")
+	var betaSnapshot snapshotPayload
+	decodeJSON(t, betaTasks, &betaSnapshot)
+	if len(betaSnapshot.Tasks) != 1 || betaSnapshot.Tasks[0].TaskID != betaTask {
+		t.Fatalf("beta tasks = %+v, want only %s", betaSnapshot.Tasks, betaTask)
+	}
+
+	forbiddenProject := apiRequest(t, server, http.MethodGet,
+		httpapi.TasksPath+"?project_id="+fixtureSecondProject, alphaToken, "")
+	if forbiddenProject.Status != http.StatusForbidden {
+		t.Fatalf("alpha filter on beta = %d: %s", forbiddenProject.Status, forbiddenProject.Body)
+	}
+
+	alphaDeliveries := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath, alphaToken, "")
+	var alphaList deliveryListPayload
+	decodeJSON(t, alphaDeliveries, &alphaList)
+	if len(alphaList.Deliveries) != 1 || alphaList.Deliveries[0].Event.TaskID != alphaTask {
+		t.Fatalf("alpha deliveries = %+v", alphaList.Deliveries)
+	}
+	betaDeliveries := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath, betaToken, "")
+	var betaList deliveryListPayload
+	decodeJSON(t, betaDeliveries, &betaList)
+	if len(betaList.Deliveries) != 1 || betaList.Deliveries[0].Event.TaskID != betaTask {
+		t.Fatalf("beta deliveries = %+v", betaList.Deliveries)
+	}
+
+	foreignAck := apiRequest(t, server, http.MethodPost,
+		httpapi.DeliveriesPath+"/"+betaList.Deliveries[0].DeliveryID+"/ack",
+		alphaToken, `{"request_key":"cross-project"}`)
+	if foreignAck.Status != http.StatusForbidden {
+		t.Fatalf("alpha ack of beta delivery = %d: %s", foreignAck.Status, foreignAck.Body)
+	}
+}
+
+// ackPost performs one ack request without using testing.T from a goroutine.
+func ackPost(server *httptest.Server, deliveryID, token, requestKey string) (int, []byte, error) {
+	request, err := http.NewRequest(http.MethodPost,
+		server.URL+httpapi.DeliveriesPath+"/"+deliveryID+"/ack",
+		strings.NewReader(`{"request_key":"`+requestKey+`"}`))
+	if err != nil {
+		return 0, nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 10 * time.Second}
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	return response.StatusCode, body, err
+}
+
+// TestAPIAckRace verifies that two concurrent acks of one delivery produce
+// exactly one ack mutation.
+func TestAPIAckRace(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	_, token := newAPIConsumer(t, store, "ack-racer", uuid.MustParse(fixtureProject))
+
+	seedReviewState(f, t, "82000000-0000-4000-8000-000000000001",
+		"83000000-0000-4000-8000-000000000001", fixtureProject, fixtureHeadA,
+		time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC))
+	pollOnce(f, t)
+
+	page := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath, token, "")
+	var list deliveryListPayload
+	decodeJSON(t, page, &list)
+	if len(list.Deliveries) != 1 {
+		t.Fatalf("deliveries = %d, want 1", len(list.Deliveries))
+	}
+	deliveryID := list.Deliveries[0].DeliveryID
+	journalBefore := journalCount(t, f.h, deliveryID)
+
+	type result struct {
+		status int
+		body   []byte
+		err    error
+	}
+	results := make(chan result, 2)
+	var wait sync.WaitGroup
+	for _, key := range []string{"race-1", "race-2"} {
+		wait.Add(1)
+		go func(key string) {
+			defer wait.Done()
+			status, body, err := ackPost(server, deliveryID, token, key)
+			results <- result{status: status, body: body, err: err}
+		}(key)
+	}
+	wait.Wait()
+	close(results)
+
+	okCount := 0
+	for result := range results {
+		if result.err != nil {
+			t.Fatalf("ack request: %v", result.err)
+		}
+		switch result.status {
+		case http.StatusOK:
+			okCount++
+		case http.StatusConflict:
+			// The loser may observe the state change as a deterministic
+			// conflict; it must never be a server error.
+		default:
+			t.Fatalf("ack race status = %d: %s", result.status, result.body)
+		}
+	}
+	if okCount == 0 {
+		t.Fatal("neither concurrent ack succeeded")
+	}
+
+	var ackMutations int
+	if err := f.h.Pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM observer.observer_delivery_mutations
+		 WHERE delivery_id = $1 AND mutation = 'ack'`, deliveryID).Scan(&ackMutations); err != nil {
+		t.Fatalf("count ack mutations: %v", err)
+	}
+	if ackMutations != 1 {
+		t.Fatalf("ack mutations = %d, want 1", ackMutations)
+	}
+	if got := journalCount(t, f.h, deliveryID); got != journalBefore+1 {
+		t.Fatalf("journal rows = %d, want %d", got, journalBefore+1)
+	}
+	status, cursor, _ := deliveryRow(t, f.h, deliveryID)
+	if status != "acked" {
+		t.Fatalf("delivery status = %q, want acked", status)
+	}
+	var ackCursor int64
+	if err := f.h.Pool.QueryRow(context.Background(),
+		`SELECT mutation_seq FROM observer.observer_delivery_mutations
+		 WHERE delivery_id = $1 AND mutation = 'ack'`, deliveryID).Scan(&ackCursor); err != nil {
+		t.Fatalf("read ack mutation: %v", err)
+	}
+	if cursor != ackCursor {
+		t.Fatalf("delivery_cursor = %d, want the ack mutation %d", cursor, ackCursor)
+	}
+}
+
+// TestAPIAckDoesNotTouchTaskMesh verifies that deliveries and ack never write
+// TaskMesh tables.
+func TestAPIAckDoesNotTouchTaskMesh(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	_, token := newAPIConsumer(t, store, "taskmesh-watch", uuid.MustParse(fixtureProject))
+
+	seedReviewState(f, t, "84000000-0000-4000-8000-000000000001",
+		"85000000-0000-4000-8000-000000000001", fixtureProject, fixtureHeadA,
+		time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC))
+	pollOnce(f, t)
+
+	type taskMeshState struct {
+		Tasks      int
+		TaskStamp  time.Time
+		Runs       int
+		RunStamp   time.Time
+		Events     int
+		EventStamp time.Time
+	}
+	readState := func() taskMeshState {
+		var state taskMeshState
+		if err := f.h.Pool.QueryRow(context.Background(),
+			`SELECT count(*), COALESCE(max(updated_at), 'epoch'::timestamptz) FROM tasks`).
+			Scan(&state.Tasks, &state.TaskStamp); err != nil {
+			t.Fatalf("read tasks: %v", err)
+		}
+		if err := f.h.Pool.QueryRow(context.Background(),
+			`SELECT count(*), COALESCE(max(started_at), 'epoch'::timestamptz) FROM task_runs`).
+			Scan(&state.Runs, &state.RunStamp); err != nil {
+			t.Fatalf("read task_runs: %v", err)
+		}
+		if err := f.h.Pool.QueryRow(context.Background(),
+			`SELECT count(*), COALESCE(max(created_at), 'epoch'::timestamptz) FROM task_events`).
+			Scan(&state.Events, &state.EventStamp); err != nil {
+			t.Fatalf("read task_events: %v", err)
+		}
+		return state
+	}
+
+	before := readState()
+	page := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath, token, "")
+	var list deliveryListPayload
+	decodeJSON(t, page, &list)
+	if len(list.Deliveries) != 1 {
+		t.Fatalf("deliveries = %d, want 1", len(list.Deliveries))
+	}
+	ack := apiRequest(t, server, http.MethodPost,
+		httpapi.DeliveriesPath+"/"+list.Deliveries[0].DeliveryID+"/ack", token,
+		`{"request_key":"no-taskmesh"}`)
+	if ack.Status != http.StatusOK {
+		t.Fatalf("ack = %d: %s", ack.Status, ack.Body)
+	}
+	if after := readState(); after != before {
+		t.Fatalf("TaskMesh changed: before %+v, after %+v", before, after)
+	}
+}
+
+// TestAPILimitBoundaries verifies limit 1..200 and the exact-limit page end.
+func TestAPILimitBoundaries(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	_, token := newAPIConsumer(t, store, "limit-check", uuid.MustParse(fixtureProject))
+
+	base := time.Date(2026, 12, 9, 13, 0, 0, 0, time.UTC)
+	for i := 0; i < 2; i++ {
+		taskID := uuid.NewString()
+		runID := uuid.NewString()
+		head := strings.Repeat("b", 39) + string(rune('0'+i))
+		seedReviewState(f, t, taskID, runID, fixtureProject, head, base.Add(time.Duration(i)*time.Second))
+	}
+	pollOnce(f, t)
+
+	one := apiRequest(t, server, http.MethodGet, httpapi.TasksPath+"?limit=1", token, "")
+	var onePage snapshotPayload
+	decodeJSON(t, one, &onePage)
+	if one.Status != http.StatusOK || len(onePage.Tasks) != 1 || onePage.NextSnapshotCursor == nil {
+		t.Fatalf("limit=1 page = %d, %d tasks, next %v", one.Status, len(onePage.Tasks), onePage.NextSnapshotCursor)
+	}
+
+	// A full page that is also the end of the version has a null cursor.
+	exact := apiRequest(t, server, http.MethodGet, httpapi.TasksPath+"?limit=2", token, "")
+	var exactPage snapshotPayload
+	decodeJSON(t, exact, &exactPage)
+	if len(exactPage.Tasks) != 2 || exactPage.NextSnapshotCursor != nil {
+		t.Fatalf("limit=2 exact page = %d tasks, next %v", len(exactPage.Tasks), exactPage.NextSnapshotCursor)
+	}
+
+	maxPage := apiRequest(t, server, http.MethodGet, httpapi.TasksPath+"?limit=200", token, "")
+	var maxSnapshot snapshotPayload
+	decodeJSON(t, maxPage, &maxSnapshot)
+	if maxPage.Status != http.StatusOK || len(maxSnapshot.Tasks) != 2 || maxSnapshot.NextSnapshotCursor != nil {
+		t.Fatalf("limit=200 page = %d, %d tasks, next %v", maxPage.Status, len(maxSnapshot.Tasks), maxSnapshot.NextSnapshotCursor)
+	}
+
+	for _, limit := range []string{"0", "201"} {
+		invalid := apiRequest(t, server, http.MethodGet, httpapi.TasksPath+"?limit="+limit, token, "")
+		if invalid.Status != http.StatusBadRequest ||
+			!strings.Contains(string(invalid.Body), `"code":"invalid_request"`) {
+			t.Fatalf("limit=%s = %d: %s", limit, invalid.Status, invalid.Body)
+		}
+	}
+
+	deliveries := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath+"?limit=2", token, "")
+	var deliveryPage deliveryListPayload
+	decodeJSON(t, deliveries, &deliveryPage)
+	if len(deliveryPage.Deliveries) != 2 || deliveryPage.NextDeliveryCursor != nil {
+		t.Fatalf("exact deliveries page = %d, next %v",
+			len(deliveryPage.Deliveries), deliveryPage.NextDeliveryCursor)
 	}
 }
