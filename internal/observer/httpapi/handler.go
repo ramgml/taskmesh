@@ -52,6 +52,8 @@ type PublicOptions struct {
 	Snapshots SnapshotStore
 	// Deliveries serves GET /deliveries and POST /deliveries/{id}/ack.
 	Deliveries DeliveryStore
+	// Dispatches serves the dispatch claim lifecycle (OBS-IMP-007).
+	Dispatches DispatchAPI
 	// RateLimiter bounds requests per consumer. Nil disables the limit.
 	RateLimiter *ratelimit.Limiter
 	// IPRateLimiter bounds requests per remote address before
@@ -83,6 +85,11 @@ func NewPublicHandler(opts PublicOptions) http.Handler {
 	mux.HandleFunc(TasksPath, h.authenticated(h.tasks))
 	mux.HandleFunc(DeliveriesPath, h.authenticated(h.deliveries))
 	mux.HandleFunc(DeliveriesPath+"/{id}/ack", h.authenticated(h.ack))
+	mux.HandleFunc(DispatchesClaimPath, h.authenticated(h.claim))
+	mux.HandleFunc(DispatchesPath, h.authenticated(h.dispatches))
+	mux.HandleFunc(DispatchesPath+"/{id}/heartbeat", h.authenticated(h.heartbeat))
+	mux.HandleFunc(DispatchesPath+"/{id}/release", h.authenticated(h.release))
+	mux.HandleFunc(DispatchesPath+"/{id}/complete", h.authenticated(h.complete))
 	mux.HandleFunc("/", h.notFound)
 	return h.limitBody(mux)
 }

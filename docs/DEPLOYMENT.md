@@ -226,6 +226,11 @@ JSON. Токен печатают только `bootstrap` и `rotate-token`, р
 | `TASKMESH_OBSERVER_BODY_LIMIT_BYTES` | `65536` (64 KiB) | 1024…262144 (256 KiB) | Лимит размера тела запроса consumer API |
 | `TASKMESH_OBSERVER_RATE_LIMIT_PER_MINUTE` | `600` | больше нуля | Лимит запросов на consumer, token bucket |
 | `TASKMESH_OBSERVER_IP_RATE_LIMIT_PER_MINUTE` | `120` | 0 или больше | Лимит запросов на IP до аутентификации; `0` выключает IP-лимит |
+| `TASKMESH_OBSERVER_CLAIM_TTL` | `30m` | больше нуля, не больше `2h` | Lease dispatch claim по умолчанию |
+
+`TASKMESH_OBSERVER_CLAIM_TTL` задаёт срок lease нового dispatch claim. Heartbeat
+продлевает lease, но не дальше `created_at + 2h`. Нулевое или отрицательное
+значение останавливает запуск observer'а.
 
 При старте reconcile-loop выполняет один прогон: он восстанавливает потерянный
 `observer_state.read_cursor`, если это нужно, и продолжает опрос с интервалом
