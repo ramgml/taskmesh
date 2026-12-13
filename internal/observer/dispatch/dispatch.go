@@ -55,6 +55,22 @@ var (
 	ErrSourceUnavailable = errors.New("dispatch: live snapshot unavailable")
 )
 
+// TaskNotReviewableError narrows ErrTaskNotReviewable with a machine-readable
+// reason. The reason is reported in the `details` object of the API error
+// envelope; no new API error code is introduced.
+type TaskNotReviewableError struct {
+	// Reason is a stable identifier such as
+	// "reviewed_run_has_no_git_result".
+	Reason string
+}
+
+func (e TaskNotReviewableError) Error() string {
+	return "dispatch: task is not reviewable: " + e.Reason
+}
+
+// Unwrap makes errors.Is(err, ErrTaskNotReviewable) match.
+func (e TaskNotReviewableError) Unwrap() error { return ErrTaskNotReviewable }
+
 // Expected is the expected result of API-018. The HTTP contract requires all
 // five fields. A mismatch with the live canonical reviewed run is
 // `stale_revision` and never supersedes the event.

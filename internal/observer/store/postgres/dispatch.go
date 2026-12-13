@@ -122,6 +122,14 @@ func (d *Dispatch) claimOnce(ctx context.Context, req dispatch.ClaimRequest) (di
 		return d.supersedeAndFail(ctx, tx, ev, "state_changed", now, dispatch.ErrTaskNotReviewable)
 	}
 
+	// A canonical reviewed run without run_git_results does not identify a
+	// reviewable result. The event stays actionable, so it is not superseded;
+	// the claim is rejected with a machine-readable reason.
+	if live.git == nil {
+		return dispatch.Claim{}, dispatch.TaskNotReviewableError{
+			Reason: "reviewed_run_has_no_git_result"}
+	}
+
 	// A stale expected value does not supersede an actual event (API-019
 	// step 5): the event can still be claimed with the current result.
 	if req.Expected != nil && !expectedMatchesLive(live, *req.Expected) {

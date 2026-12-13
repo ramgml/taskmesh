@@ -425,6 +425,12 @@ func writeDispatchError(w http.ResponseWriter, err error) {
 	case errors.Is(err, dispatch.ErrStaleClaimToken):
 		writeError(w, codeStaleClaimToken, "the claim token is stale", nil)
 	case errors.Is(err, dispatch.ErrTaskNotReviewable):
+		var refusal dispatch.TaskNotReviewableError
+		if errors.As(err, &refusal) && refusal.Reason != "" {
+			writeError(w, codeTaskNotReviewable, "the task is not reviewable",
+				map[string]any{"reason": refusal.Reason})
+			return
+		}
 		writeError(w, codeTaskNotReviewable, "the task is not reviewable", nil)
 	case errors.Is(err, dispatch.ErrSourceUnavailable):
 		writeError(w, codeSourceUnavailable, "the live task snapshot is unavailable", nil)

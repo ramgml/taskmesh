@@ -658,6 +658,72 @@ func TestDispatchClaimLifecycle(t *testing.T) {
 	}
 }
 
+// TestDispatchClaimRejectsReviewedRunWithoutGit verifies that a canonical
+// reviewed run without run_git_results is not claimable: the claim is refused
+// with task_not_reviewable and the event stays actionable.
+func TestDispatchClaimRejectsReviewedRunWithoutGit(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startDispatchAPI(t, f, 30*time.Minute)
+	project := uuid.MustParse(fixtureProject)
+	consumer, token := newAPIConsumer(t, store, "no-git-a", project)
+
+	const taskID = "c1000000-0000-4000-8000-000000000001"
+	const runID = "c2000000-0000-4000-8000-000000000001"
+	updatedAt := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	f.h.SeedTask(testkit.TaskSeed{
+		ID: taskID, ProjectID: fixtureProject, Status: "review",
+		ReviewPolicy: "required", Revision: 8, UpdatedAt: updatedAt,
+	})
+	// The canonical reviewed run has no run_git_results row.
+	f.h.SeedRun(testkit.RunSeed{
+		ID: runID, TaskID: taskID, AgentID: fixtureAgent,
+		TaskRevision: 7, Attempt: 1, Status: "succeeded",
+		StartedAt: updatedAt.Add(-time.Hour), FinishedAt: updatedAt.Add(-30 * time.Minute),
+	})
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: taskID, RunID: runID, Type: "task.reviewed",
+		Data: map[string]any{"status": "review", "revision": 8}, CreatedAt: updatedAt,
+	})
+	pollOnce(f, t)
+
+	event := loadEvent(t, f.h, taskID)
+	delivery := deliveryFor(t, f.h, consumer.ID, event.EventID)
+
+	assertRefused := func(t *testing.T, result httpResult) {
+		t.Helper()
+		requireError(t, result, http.StatusConflict, "task_not_reviewable")
+		if reason := errorDetails(t, result)["reason"]; reason != "reviewed_run_has_no_git_result" {
+			t.Fatalf("details.reason = %v, want reviewed_run_has_no_git_result", reason)
+		}
+	}
+
+	byDelivery := claimByDelivery(t, server, token, "no-git-delivery", delivery,
+		fullExpected(runID, fixtureHeadA))
+	assertRefused(t, byDelivery)
+	if claims := claimCount(t, f.h, event.EventID); claims != 0 {
+		t.Fatalf("claim without git metadata created %d claims", claims)
+	}
+	if at := eventSupersededAt(t, f.h, event.EventID); at != nil {
+		t.Fatalf("claim without git metadata superseded the event: %s", at)
+	}
+	if _, _, at := deliveryState(t, f.h, delivery); at != nil {
+		t.Fatalf("claim without git metadata superseded the delivery: %s", at)
+	}
+
+	// A claim by event without a delivery: the late consumer subscribed after
+	// the event, so it has no delivery (STORE-002a).
+	_, lateToken := newAPIConsumer(t, store, "no-git-late", project)
+	byEvent := claimByEvent(t, server, lateToken, "no-git-event", event.EventID,
+		fullExpected(runID, fixtureHeadA))
+	assertRefused(t, byEvent)
+	if claims := claimCount(t, f.h, event.EventID); claims != 0 {
+		t.Fatalf("claim by event without git metadata created %d claims", claims)
+	}
+	if at := eventSupersededAt(t, f.h, event.EventID); at != nil {
+		t.Fatalf("claim by event without git metadata superseded the event: %s", at)
+	}
+}
+
 // TestDispatchHeartbeatCapsLease verifies that a heartbeat never extends the
 // lease past created_at + 2h (STORE-017).
 func TestDispatchHeartbeatCapsLease(t *testing.T) {
