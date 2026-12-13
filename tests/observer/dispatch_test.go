@@ -5,6 +5,7 @@ package observer_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -393,14 +394,20 @@ func TestDispatchClaimByDeliveryAndEvent(t *testing.T) {
 	requireError(t, outOfAllowlist, http.StatusForbidden, "forbidden")
 }
 
-// TestDispatchClaimRace covers the two-consumer race for one result_key on a
-// real PostgreSQL: exactly one active claim and one already_claimed.
+// TestDispatchClaimRace covers the race of many consumers for one result_key
+// on a real PostgreSQL: exactly one active claim, every loser gets
+// already_claimed (or task_not_reviewable after a legitimate state change),
+// never a generic internal_error.
 func TestDispatchClaimRace(t *testing.T) {
+	const contenders = 8
+
 	f := newObserverFixture(t)
 	server, store := startDispatchAPI(t, f, 30*time.Minute)
 	project := uuid.MustParse(fixtureProject)
-	_, firstToken := newAPIConsumer(t, store, "race-a", project)
-	_, secondToken := newAPIConsumer(t, store, "race-b", project)
+	tokens := make([]string, contenders)
+	for i := range tokens {
+		_, tokens[i] = newAPIConsumer(t, store, fmt.Sprintf("race-%d", i), project)
+	}
 
 	const taskID = "93000000-0000-4000-8000-000000000001"
 	const runID = "94000000-0000-4000-8000-000000000001"
@@ -414,13 +421,13 @@ func TestDispatchClaimRace(t *testing.T) {
 		body   []byte
 		err    error
 	}
-	results := make(chan outcome, 2)
+	results := make(chan outcome, contenders)
 	start := make(chan struct{})
 	var wait sync.WaitGroup
-	bodies := make([]string, 2)
+	bodies := make([]string, contenders)
 	for i := range bodies {
 		raw, err := json.Marshal(map[string]any{
-			"request_key": "race-" + []string{"0", "1"}[i],
+			"request_key": fmt.Sprintf("race-%d", i),
 			"event_id":    event.EventID,
 			"expected":    fullExpected(runID, fixtureHeadA),
 		})
@@ -429,7 +436,7 @@ func TestDispatchClaimRace(t *testing.T) {
 		}
 		bodies[i] = string(raw)
 	}
-	for i, token := range []string{firstToken, secondToken} {
+	for i, token := range tokens {
 		wait.Add(1)
 		go func(index int, token string) {
 			defer wait.Done()
@@ -451,16 +458,19 @@ func TestDispatchClaimRace(t *testing.T) {
 		case http.StatusOK:
 			okCount++
 		case http.StatusConflict:
-			if code := errorCode(t, httpResult{Status: result.status, Body: result.body}); code != "already_claimed" {
-				t.Fatalf("race conflict code = %q, want already_claimed", code)
+			code := errorCode(t, httpResult{Status: result.status, Body: result.body})
+			if code != "already_claimed" && code != "task_not_reviewable" {
+				t.Fatalf("race conflict code = %q, want already_claimed or task_not_reviewable", code)
 			}
 			conflictCount++
 		default:
-			t.Fatalf("race status = %d: %s", result.status, result.body)
+			t.Fatalf("race status = %d: %s (a loser must not receive internal_error)",
+				result.status, result.body)
 		}
 	}
-	if okCount != 1 || conflictCount != 1 {
-		t.Fatalf("race outcomes = %d ok, %d conflict; want 1/1", okCount, conflictCount)
+	if okCount != 1 || conflictCount != contenders-1 {
+		t.Fatalf("race outcomes = %d ok, %d conflict; want 1/%d",
+			okCount, conflictCount, contenders-1)
 	}
 
 	var active, all int
@@ -655,6 +665,59 @@ func TestDispatchClaimLifecycle(t *testing.T) {
 	decodeJSON(t, fourthResult, &fourth)
 	if fourth.ClaimToken != 4 {
 		t.Fatalf("fourth claim token = %d, want 4", fourth.ClaimToken)
+	}
+}
+
+// TestDispatchLeaseExpiryIsPersisted verifies that lease_expired commits the
+// expired state and never changes claim_token.
+func TestDispatchLeaseExpiryIsPersisted(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startDispatchAPI(t, f, 30*time.Minute)
+	project := uuid.MustParse(fixtureProject)
+	_, token := newAPIConsumer(t, store, "expiry-consumer", project)
+
+	const taskID = "c3000000-0000-4000-8000-000000000001"
+	const runID = "c4000000-0000-4000-8000-000000000001"
+	seedReviewState(f, t, taskID, runID, fixtureProject, fixtureHeadA,
+		time.Date(2026, 12, 10, 15, 30, 0, 0, time.UTC))
+	pollOnce(f, t)
+	event := loadEvent(t, f.h, taskID)
+
+	claimed := claimByEvent(t, server, token, "expiry-claim", event.EventID,
+		fullExpected(runID, fixtureHeadA))
+	if claimed.Status != http.StatusOK {
+		t.Fatalf("claim = %d: %s", claimed.Status, claimed.Body)
+	}
+	var claim claimResponse
+	decodeJSON(t, claimed, &claim)
+	status, tokenBefore := claimRowStatus(t, f.h, claim.ClaimID)
+	if status != "active" || tokenBefore != 1 {
+		t.Fatalf("claim row = %q/%d, want active/1", status, tokenBefore)
+	}
+
+	f.h.Exec(`UPDATE observer.observer_dispatch_claims
+		SET lease_expires_at = now() - interval '1 minute' WHERE claim_id = $1`, claim.ClaimID)
+	expired := apiRequest(t, server, http.MethodPost, dispatchPath(claim.ClaimID, "heartbeat"), token,
+		`{"request_key":"expiry-hb","claim_token":1}`)
+	requireError(t, expired, http.StatusConflict, "lease_expired")
+
+	status, tokenAfter := claimRowStatus(t, f.h, claim.ClaimID)
+	if status != "expired" {
+		t.Fatalf("claim status after lease_expired = %q, want expired", status)
+	}
+	if tokenAfter != tokenBefore {
+		t.Fatalf("claim_token changed on expiry: %d -> %d", tokenBefore, tokenAfter)
+	}
+
+	// A later heartbeat with the correct token still does not restore the
+	// lease and does not move the token.
+	repeated := apiRequest(t, server, http.MethodPost, dispatchPath(claim.ClaimID, "heartbeat"), token,
+		`{"request_key":"expiry-hb-2","claim_token":1}`)
+	requireError(t, repeated, http.StatusConflict, "lease_expired")
+	status, tokenAfter = claimRowStatus(t, f.h, claim.ClaimID)
+	if status != "expired" || tokenAfter != tokenBefore {
+		t.Fatalf("claim row after the repeated heartbeat = %q/%d, want expired/%d",
+			status, tokenAfter, tokenBefore)
 	}
 }
 

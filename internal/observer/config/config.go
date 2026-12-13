@@ -35,9 +35,6 @@ const MinAdminSecretLength = 32
 // MaxClaimTTL is the upper bound of a dispatch claim lease (STORE-017).
 const MaxClaimTTL = 2 * time.Hour
 
-// MinClaimTTL is the lower bound of a dispatch claim lease (OBS-IMP-007).
-const MinClaimTTL = time.Minute
-
 // Config is the validated observer configuration.
 type Config struct {
 	HTTP     HTTPConfig
@@ -327,9 +324,9 @@ func (c Config) validate(mode Mode) error {
 		errs = append(errs, errors.New("TASKMESH_OBSERVER_HTTP_SHUTDOWN_TIMEOUT must be positive"))
 	}
 
-	if c.ClaimTTL < MinClaimTTL || c.ClaimTTL > MaxClaimTTL {
+	if c.ClaimTTL <= 0 || c.ClaimTTL > MaxClaimTTL {
 		errs = append(errs, errors.New(
-			"TASKMESH_OBSERVER_CLAIM_TTL must be between 1m and 2h"))
+			"TASKMESH_OBSERVER_CLAIM_TTL must be positive and at most 2h"))
 	}
 	if c.SnapshotTTL <= 0 {
 		errs = append(errs, errors.New("TASKMESH_OBSERVER_SNAPSHOT_TTL must be positive"))

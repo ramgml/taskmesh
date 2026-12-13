@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/google/uuid"
@@ -51,10 +52,19 @@ func NewDispatch(pool *pgxpool.Pool, schema string) *Dispatch {
 // Claim creates an active claim of one review result (API-018/API-019).
 func (d *Dispatch) Claim(ctx context.Context, req dispatch.ClaimRequest) (dispatch.Claim, error) {
 	var lastErr error
+	var resultKey string
 	for attempt := 0; attempt < claimRetries; attempt++ {
-		claim, err := d.claimOnce(ctx, req)
+		if attempt > 0 {
+			if err := waitRetry(ctx, attempt); err != nil {
+				return dispatch.Claim{}, err
+			}
+		}
+		claim, key, err := d.claimOnce(ctx, req)
 		if err == nil {
 			return claim, nil
+		}
+		if key != "" {
+			resultKey = key
 		}
 		// A concurrent claim serializes on the claim token row or the active
 		// claim index. Both are transient: the retry sees the committed state.
@@ -64,48 +74,88 @@ func (d *Dispatch) Claim(ctx context.Context, req dispatch.ClaimRequest) (dispat
 		}
 		return claim, err
 	}
+
+	// The retries were exhausted on a transient conflict. Re-read the
+	// committed state of the canonical result_key: a concurrent winner turns
+	// the outcome into already_claimed instead of a generic internal error.
+	if resultKey != "" {
+		active, err := d.hasActiveClaim(ctx, resultKey)
+		if err != nil {
+			return dispatch.Claim{}, fmt.Errorf("store: claim retries exhausted: %v: %w", lastErr, err)
+		}
+		if active {
+			return dispatch.Claim{}, dispatch.ErrAlreadyClaimed
+		}
+	}
 	return dispatch.Claim{}, fmt.Errorf("store: claim retries exhausted: %w", lastErr)
 }
 
-func (d *Dispatch) claimOnce(ctx context.Context, req dispatch.ClaimRequest) (dispatch.Claim, error) {
+// waitRetry sleeps for a small jittered backoff between claim attempts. The
+// wait honours the request context and uses no external dependency.
+func waitRetry(ctx context.Context, attempt int) error {
+	base := 5*time.Millisecond + time.Duration(rand.IntN(11))*time.Millisecond
+	timer := time.NewTimer(base * time.Duration(attempt))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// hasActiveClaim re-reads the committed active claim of a canonical
+// result_key after the claim retries were exhausted.
+func (d *Dispatch) hasActiveClaim(ctx context.Context, resultKey string) (bool, error) {
+	var exists bool
+	if err := d.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM observer.observer_dispatch_claims
+			WHERE result_key = $1 AND status = 'active')`, resultKey).Scan(&exists); err != nil {
+		return false, fmt.Errorf("store: re-read the active claim: %w", err)
+	}
+	return exists, nil
+}
+
+func (d *Dispatch) claimOnce(ctx context.Context, req dispatch.ClaimRequest) (dispatch.Claim, string, error) {
 	tx, err := d.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
-		return dispatch.Claim{}, fmt.Errorf("store: begin claim: %w", err)
+		return dispatch.Claim{}, "", fmt.Errorf("store: begin claim: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	if err := lockRequestKey(ctx, tx, req.ConsumerID, "claim", req.RequestKey); err != nil {
-		return dispatch.Claim{}, err
+		return dispatch.Claim{}, "", err
 	}
 
 	// Replay runs before any state check (API-004, API-022).
 	stored, found, err := readStoredResponse(ctx, tx, req.ConsumerID, "claim", req.RequestKey)
 	if err != nil {
-		return dispatch.Claim{}, err
+		return dispatch.Claim{}, "", err
 	}
 	if found {
 		if stored.Fingerprint != req.Fingerprint {
-			return dispatch.Claim{}, dispatch.ErrIdempotencyConflict
+			return dispatch.Claim{}, "", dispatch.ErrIdempotencyConflict
 		}
 		var claim dispatch.Claim
 		if err := json.Unmarshal(stored.Response, &claim); err != nil {
-			return dispatch.Claim{}, fmt.Errorf("store: decode stored claim: %w", err)
+			return dispatch.Claim{}, "", fmt.Errorf("store: decode stored claim: %w", err)
 		}
 		if err := tx.Commit(ctx); err != nil {
-			return dispatch.Claim{}, fmt.Errorf("store: commit claim replay: %w", err)
+			return dispatch.Claim{}, "", fmt.Errorf("store: commit claim replay: %w", err)
 		}
-		return claim, nil
+		return claim, "", nil
 	}
 
 	ev, err := d.loadClaimTarget(ctx, tx, req)
 	if err != nil {
-		return dispatch.Claim{}, err
+		return dispatch.Claim{}, "", err
 	}
 
 	// An event that never was review_ready is not a review claim target; it
 	// is not superseded because its own state is unchanged (API-019 step 2).
 	if ev.EventType != events.TypeReviewReady || ev.SupersededAt != nil || ev.DeliverySupersededAt != nil {
-		return dispatch.Claim{}, dispatch.ErrTaskNotReviewable
+		return dispatch.Claim{}, "", dispatch.ErrTaskNotReviewable
 	}
 
 	now := time.Now().UTC()
@@ -114,41 +164,40 @@ func (d *Dispatch) claimOnce(ctx context.Context, req dispatch.ClaimRequest) (di
 		if errors.Is(err, source.ErrNotFound) {
 			// The task disappeared from the live view: the event no longer
 			// matches the live snapshot.
-			return d.supersedeAndFail(ctx, tx, ev, "state_changed", now, dispatch.ErrTaskNotReviewable)
+			return dispatch.Claim{}, "", d.supersedeAndFail(
+				ctx, tx, ev, "state_changed", now, dispatch.ErrTaskNotReviewable)
 		}
-		return dispatch.Claim{}, fmt.Errorf("%w: %v", dispatch.ErrSourceUnavailable, err)
+		return dispatch.Claim{}, "", fmt.Errorf("%w: %v", dispatch.ErrSourceUnavailable, err)
 	}
 	if !eventMatchesLive(ev, live) {
-		return d.supersedeAndFail(ctx, tx, ev, "state_changed", now, dispatch.ErrTaskNotReviewable)
+		return dispatch.Claim{}, "", d.supersedeAndFail(
+			ctx, tx, ev, "state_changed", now, dispatch.ErrTaskNotReviewable)
 	}
 
 	// A canonical reviewed run without run_git_results does not identify a
 	// reviewable result. The event stays actionable, so it is not superseded;
 	// the claim is rejected with a machine-readable reason.
 	if live.git == nil {
-		return dispatch.Claim{}, dispatch.TaskNotReviewableError{
+		return dispatch.Claim{}, "", dispatch.TaskNotReviewableError{
 			Reason: "reviewed_run_has_no_git_result"}
 	}
 
 	// A stale expected value does not supersede an actual event (API-019
 	// step 5): the event can still be claimed with the current result.
 	if req.Expected != nil && !expectedMatchesLive(live, *req.Expected) {
-		return dispatch.Claim{}, dispatch.ErrStaleRevision
+		return dispatch.Claim{}, "", dispatch.ErrStaleRevision
 	}
 
-	headCommit := ""
-	if live.git != nil {
-		headCommit = live.git.HeadCommit
-	}
+	headCommit := live.git.HeadCommit
 	resultKey, err := events.ResultKey(ev.TaskID, live.run.ID, live.run.RunTaskRevision, headCommit)
 	if err != nil {
-		return dispatch.Claim{}, fmt.Errorf("store: build the result key: %w", err)
+		return dispatch.Claim{}, "", fmt.Errorf("store: build the result key: %w", err)
 	}
 
 	// Lazy expiry closes an expired active claim without incrementing
 	// claim_token (STORE-014); the token grows only for a new active claim.
 	if err := expireStaleClaims(ctx, tx, resultKey, now); err != nil {
-		return dispatch.Claim{}, err
+		return dispatch.Claim{}, resultKey, err
 	}
 	var activeClaimID string
 	err = tx.QueryRow(ctx, `
@@ -157,23 +206,19 @@ func (d *Dispatch) claimOnce(ctx context.Context, req dispatch.ClaimRequest) (di
 		LIMIT 1`, resultKey).Scan(&activeClaimID)
 	switch {
 	case err == nil:
-		return dispatch.Claim{}, dispatch.ErrAlreadyClaimed
+		return dispatch.Claim{}, resultKey, dispatch.ErrAlreadyClaimed
 	case errors.Is(err, pgx.ErrNoRows):
 	default:
-		return dispatch.Claim{}, fmt.Errorf("store: read the active claim: %w", err)
+		return dispatch.Claim{}, resultKey, fmt.Errorf("store: read the active claim: %w", err)
 	}
 
 	token, err := nextClaimToken(ctx, tx, resultKey, now)
 	if err != nil {
-		return dispatch.Claim{}, err
+		return dispatch.Claim{}, resultKey, err
 	}
 
 	claimID := "clm_" + uuid.NewString()
 	leaseExpiresAt := now.Add(req.TTL)
-	var headValue *string
-	if live.git != nil {
-		headValue = &headCommit
-	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO observer.observer_dispatch_claims
 			(claim_id, delivery_id, event_id, consumer_id, result_key, task_id, run_id,
@@ -181,14 +226,14 @@ func (d *Dispatch) claimOnce(ctx context.Context, req dispatch.ClaimRequest) (di
 			 created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10, $11, $12, $12)`,
 		claimID, ev.DeliveryID, ev.EventID, req.ConsumerID, resultKey, ev.TaskID,
-		live.run.ID, live.run.RunTaskRevision, headValue, leaseExpiresAt, token, now)
+		live.run.ID, live.run.RunTaskRevision, &headCommit, leaseExpiresAt, token, now)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" &&
 			pgErr.ConstraintName == "observer_dispatch_claims_active_result_key_idx" {
-			return dispatch.Claim{}, dispatch.ErrAlreadyClaimed
+			return dispatch.Claim{}, resultKey, dispatch.ErrAlreadyClaimed
 		}
-		return dispatch.Claim{}, fmt.Errorf("store: insert claim: %w", err)
+		return dispatch.Claim{}, resultKey, fmt.Errorf("store: insert claim: %w", err)
 	}
 
 	revision := live.task.Revision
@@ -210,16 +255,16 @@ func (d *Dispatch) claimOnce(ctx context.Context, req dispatch.ClaimRequest) (di
 
 	if err := insertDispatchAudit(ctx, tx, req.ConsumerID, "claim", ev.DeliveryID, &claimID,
 		req.RequestKey, claimStatusActive); err != nil {
-		return dispatch.Claim{}, err
+		return dispatch.Claim{}, resultKey, err
 	}
 	if err := insertStoredResponse(ctx, tx, req.ConsumerID, "claim", req.RequestKey,
 		req.Fingerprint, claim); err != nil {
-		return dispatch.Claim{}, err
+		return dispatch.Claim{}, resultKey, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return dispatch.Claim{}, fmt.Errorf("store: commit claim: %w", err)
+		return dispatch.Claim{}, resultKey, fmt.Errorf("store: commit claim: %w", err)
 	}
-	return claim, nil
+	return claim, resultKey, nil
 }
 
 // ByEvent returns the claim of the consumer by event (API-022a): the highest
@@ -292,8 +337,17 @@ func (d *Dispatch) Heartbeat(ctx context.Context, req dispatch.HeartbeatRequest)
 	if err != nil {
 		return dispatch.HeartbeatResponse{}, err
 	}
-	if err := expireIfNeeded(ctx, tx, row, now); err != nil {
+	expired, err := expireIfNeeded(ctx, tx, row, now)
+	if err != nil {
 		return dispatch.HeartbeatResponse{}, err
+	}
+	if expired {
+		// Commit the expired state before reporting the lease outcome, so a
+		// later heartbeat cannot restore it.
+		if err := tx.Commit(ctx); err != nil {
+			return dispatch.HeartbeatResponse{}, fmt.Errorf("store: commit claim expiry: %w", err)
+		}
+		return dispatch.HeartbeatResponse{}, dispatch.ErrLeaseExpired
 	}
 	if row.Status != claimStatusActive {
 		// A released, completed or expired claim has no live lease to extend.
@@ -400,8 +454,17 @@ func (d *Dispatch) closeClaim(ctx context.Context, params closeParams) (dispatch
 	if err != nil {
 		return dispatch.State{}, err
 	}
-	if err := expireIfNeeded(ctx, tx, row, now); err != nil {
+	expired, err := expireIfNeeded(ctx, tx, row, now)
+	if err != nil {
 		return dispatch.State{}, err
+	}
+	if expired {
+		// Commit the expired state before reporting the lease outcome, so a
+		// later heartbeat cannot restore it.
+		if err := tx.Commit(ctx); err != nil {
+			return dispatch.State{}, fmt.Errorf("store: commit claim expiry: %w", err)
+		}
+		return dispatch.State{}, dispatch.ErrLeaseExpired
 	}
 
 	switch row.Status {
@@ -451,7 +514,7 @@ func (d *Dispatch) closeClaim(ctx context.Context, params closeParams) (dispatch
 		}
 		return state, nil
 	default:
-		// Expired: expireIfNeeded may have just committed it.
+		// The claim was already expired by an earlier operation.
 		return dispatch.State{}, dispatch.ErrLeaseExpired
 	}
 }
@@ -681,15 +744,15 @@ func expectedMatchesLive(live *liveResult, expected dispatch.Expected) bool {
 // commits that state change and returns the domain error. The supersede must
 // survive the failed claim (STORE-018).
 func (d *Dispatch) supersedeAndFail(ctx context.Context, tx pgx.Tx, ev *dispatchEvent,
-	reason string, at time.Time, failure error) (dispatch.Claim, error) {
+	reason string, at time.Time, failure error) error {
 
 	if _, _, err := d.writer.SupersedeEvent(ctx, tx, ev.EventID, reason, at); err != nil {
-		return dispatch.Claim{}, err
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return dispatch.Claim{}, fmt.Errorf("store: commit supersede: %w", err)
+		return fmt.Errorf("store: commit supersede: %w", err)
 	}
-	return dispatch.Claim{}, failure
+	return failure
 }
 
 // ---------------------------------------------------------------------------
@@ -729,23 +792,20 @@ func loadClaimForUpdate(ctx context.Context, tx pgx.Tx, claimID, consumerID stri
 	return row, nil
 }
 
-// expireIfNeeded lazily closes an active claim whose lease is over. The closed
-// state is committed immediately, so a heartbeat never restores the lease and
-// the caller sees the committed expired state (STORE-014, API-024).
-func expireIfNeeded(ctx context.Context, tx pgx.Tx, row *claimRow, now time.Time) error {
+// expireIfNeeded lazily marks an active claim whose lease is over as expired.
+// It does not commit: the caller commits the state change and then reports
+// lease_expired, so a heartbeat never restores the lease (STORE-014, API-024).
+func expireIfNeeded(ctx context.Context, tx pgx.Tx, row *claimRow, now time.Time) (bool, error) {
 	if row.Status != claimStatusActive || now.Before(row.LeaseExpiresAt) {
-		return nil
+		return false, nil
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE observer.observer_dispatch_claims
 		SET status = 'expired', updated_at = $2
 		WHERE claim_id = $1`, row.ClaimID, now); err != nil {
-		return fmt.Errorf("store: expire the claim: %w", err)
+		return false, fmt.Errorf("store: expire the claim: %w", err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("store: commit claim expiry: %w", err)
-	}
-	return dispatch.ErrLeaseExpired
+	return true, nil
 }
 
 func expireStaleClaims(ctx context.Context, tx pgx.Tx, resultKey string, now time.Time) error {

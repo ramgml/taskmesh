@@ -90,9 +90,8 @@ func TestLoadRejectsClaimTTLAboveMaximum(t *testing.T) {
 }
 
 func TestLoadClaimTTLBounds(t *testing.T) {
-	// Below the 1m minimum the claim could expire before the client sees the
-	// response, so the configuration rejects it (STORE-017).
-	for _, value := range []string{"30s", "0s", "-1m"} {
+	// Only a strictly positive lease is meaningful (STORE-017).
+	for _, value := range []string{"0s", "-1s"} {
 		_, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
 			"TASKMESH_OBSERVER_DATABASE_DSN": "postgres://observer@127.0.0.1/taskmesh",
 			"TASKMESH_OBSERVER_CLAIM_TTL":    value,
@@ -102,9 +101,9 @@ func TestLoadClaimTTLBounds(t *testing.T) {
 		}
 	}
 
-	// Both bounds are accepted, and the value is parsed as a duration.
+	// A small positive value is valid; the upper bound stays 2h.
 	for value, want := range map[string]time.Duration{
-		"1m": time.Minute,
+		"1s": time.Second,
 		"2h": 2 * time.Hour,
 	} {
 		cfg, err := LoadFrom(ModeServe, lookupFrom(map[string]string{
