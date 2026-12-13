@@ -9,7 +9,10 @@
 - `main` = `961174d`; влит `OBS-IMP-006`.
 - `OBS-IMP-007` находится в ветке `imp-obs-imp-007-dispatch`, HEAD `1409eda`, не влит. Коммиты: `6b60554`, `b787e5f`, `1409eda`.
 - В `main` есть `OBS-IMP-001…006`. Dispatch lifecycle (claim, heartbeat, release, complete) в `main` отсутствует.
+- Read API и delivery-контур готовы в `main`; dispatch-контур реализован только в ветке `imp-obs-imp-007-dispatch`.
 - `OBS-IMP-008` и `OBS-IMP-009` не начаты.
+
+Основной MVP TaskMesh имеет зелёные серверные и PostgreSQL-проверки ([ACC_TRACEABILITY.md](ACC_TRACEABILITY.md)), но часть ACC остаётся частично проверенной или зависит от внешнего контура.
 
 ## 2. Оценка по областям
 
@@ -21,7 +24,7 @@
 | Git handoff и rework | 7.5/10 | серверная часть сильная, внешние проверки неполные |
 | Deployment и recovery | 6/10 | базовые скрипты, не production-grade |
 | Наблюдаемость | 5.5/10 | логи и health есть, метрик и alerting недостаточно |
-| Observer | 6.5/10 | центральный API почти готов, deploy и acceptance отсутствуют |
+| Observer | 6.5/10 | read API и deliveries готовы; dispatch в невлитой ветке; deploy и acceptance отсутствуют |
 | Полная OpenCode-интеграция | 3/10 | plugin, TUI и coordinator не реализованы |
 
 Вывод: ядро пригодно к контролируемому MVP-стенду. Оно не пригодно к безусловному production rollout и не закрывает полный OpenCode workflow.
@@ -117,26 +120,25 @@ Plugin, TUI, follow binding, review coordinator и reviewer subagent не реа
 
 - Rate limit работает в памяти процесса (`cmd/taskmesh-server/main.go`); глобального лимита между репликами нет.
 - Artifact volume локальный.
-- `observer_events` и `observer_idempotency` растут без TTL.
+- `observer_events` и `observer_idempotency` растут без TTL. Это соответствует D17 в [DECISIONS.md](DECISIONS.md) и не решается простым TTL-удалением: очистка нарушит replay и cursor guarantees. Нужна отдельная политика архивации.
 
 ## 5. Приоритеты
 
 ### P0 — до production-релиза
 
 1. Закрыть три medium-замечания `OBS-IMP-007`.
-2. Удалить временную БД `tm_obs_binmig`: `DROP DATABASE tm_obs_binmig WITH (FORCE);`.
-3. Принять решение по `TASKMESH_OBSERVER_CLAIM_TTL = 1m` и синхронизировать `docs/OPENCODE_OBSERVER.md` STORE-017.
-4. Согласовать `deploy/entrypoint.sh` со [SPEC.md](SPEC.md) §27.
-5. `OBS-IMP-008`: systemd, Caddy, env, metrics, readiness, recovery runbook, backup/restore observer.
-6. `OBS-IMP-009`: observer acceptance, traceability, baseline regression gate.
-7. Contract-тест `api/observer.openapi.yaml` против маршрутов.
+2. Принять решение по нижней границе `TASKMESH_OBSERVER_CLAIM_TTL`. Если остаётся `1m`, провести отдельную ревизию OBS-SPEC-001 и обновить STORE-017; иначе вернуть минимальное значение к `> 0`.
+3. Согласовать `deploy/entrypoint.sh` со [SPEC.md](SPEC.md) §27.
+4. `OBS-IMP-008`: systemd, Caddy, env, metrics RET-003, recovery runbook, backup/restore observer; проверить и включить readiness в deployment-конфигурацию и acceptance-проверку.
+5. `OBS-IMP-009`: observer acceptance, traceability, baseline regression gate.
+6. Contract-тест `api/observer.openapi.yaml` против маршрутов.
 
 ### P1 — перед длительной эксплуатацией
 
 1. Compatibility matrix OpenCode/Qwen/HTTP.
 2. GitHub и SourceCraft в чистом reviewer workflow.
 3. Restore drill на чистом контуре.
-4. Алерты: expired leases, active runs, observer lag, pending deliveries, диск, backup age, 5xx, PostgreSQL saturation.
+4. Alerting: dashboards, thresholds и оповещения по метрикам: expired leases, active runs, observer lag, pending deliveries, диск, backup age, 5xx, PostgreSQL saturation.
 5. Проверка прав systemd, env-файлов, artifact volume, Unix socket.
 6. Capacity limits и политика роста observer-хранилища.
 
@@ -148,6 +150,10 @@ Plugin, TUI, follow binding, review coordinator и reviewer subagent не реа
 4. Reviewer subagent и отдельные credentials.
 5. Hardening managed runner.
 6. При необходимости: S3, OIDC, глобальный rate limit, multi-replica, shared artifacts, scheduling, side-effect executor.
+
+### Разовые операции тестового окружения
+
+Удалить временную БД `tm_obs_binmig` (`DROP DATABASE tm_obs_binmig WITH (FORCE);`). Это cleanup тестового стенда, а не критерий готовности продукта.
 
 ## 6. Открытые решения
 
