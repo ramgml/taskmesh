@@ -76,6 +76,7 @@ type Harness struct {
 	Database string
 
 	t            *testing.T
+	baseDSN      string
 	adminPool    *pgxpool.Pool
 	createdRoles []string
 }
@@ -119,7 +120,7 @@ func New(t *testing.T, opts Options) *Harness {
 	// Registered first, so it runs last: the harness cleanup needs it.
 	t.Cleanup(adminPool.Close)
 
-	h := &Harness{t: t, adminPool: adminPool}
+	h := &Harness{t: t, baseDSN: baseDSN, adminPool: adminPool}
 	h.createRoles()
 
 	database := "tm_obs_test_" + randomToken()
@@ -160,6 +161,31 @@ func New(t *testing.T, opts Options) *Harness {
 	}
 
 	return h
+}
+
+// CreateDatabase creates an additional empty temporary database on the same
+// instance as the harness database and removes it in cleanup. It is used by
+// the backup/restore test to restore a dump without touching the source.
+func (h *Harness) CreateDatabase(prefix string) (string, string) {
+	h.t.Helper()
+
+	database := prefix + randomToken()
+	ctx := context.Background()
+	if _, err := h.adminPool.Exec(ctx, "CREATE DATABASE "+quote(database)); err != nil {
+		h.t.Fatalf("observer testkit: create database %s: %v", database, err)
+	}
+	h.t.Cleanup(func() {
+		if _, err := h.adminPool.Exec(context.Background(),
+			"DROP DATABASE IF EXISTS "+quote(database)+" WITH (FORCE)"); err != nil {
+			h.t.Logf("observer testkit: drop database %s: %v", database, err)
+		}
+	})
+
+	dsn, err := databaseDSN(h.baseDSN, database)
+	if err != nil {
+		h.t.Fatalf("observer testkit: build the DSN of %s: %v", database, err)
+	}
+	return database, dsn
 }
 
 // Exec runs a statement as the administrative user.
