@@ -1,0 +1,35 @@
+# Separate Caddy vhost for the TaskMesh observer consumer API (DEP-OBS-003,
+# OBSSEC-004, ACC-OBS-021).
+#
+# Connect this file to the existing Caddy configuration on the host, for
+# example by copying the two site blocks into the main Caddyfile, or by
+# importing this file from it:
+#
+#   import /etc/caddy/conf.d/observer.caddy
+#
+# The global options block (ACME e-mail and storage) stays in the main
+# Caddyfile, because Caddy allows only one global options block. Set
+# OBSERVER_DOMAIN in the environment of the Caddy service before reload.
+#
+# The backend listens on loopback only. The administrative listener
+# 127.0.0.1:9091 (readiness and metrics) is intentionally never proxied and
+# must not be published outside the host.
+
+{$OBSERVER_DOMAIN} {
+	encode zstd gzip
+
+	reverse_proxy 127.0.0.1:8091
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+	}
+}
+
+# Plain HTTP to the observer API is rejected and never proxied. Caddy still
+# serves the ACME HTTP challenge for this hostname automatically; the explicit
+# host-matched site block handles all other plain HTTP requests without a
+# reverse_proxy.
+http://{$OBSERVER_DOMAIN} {
+	respond "HTTPS is required" 403
+}

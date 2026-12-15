@@ -99,6 +99,9 @@ taskmesh-admin agent --dsn "$DSN" --project alpha --name managed-runner \
 
 ### 4.1. Роли PostgreSQL для observer
 
+Полный эксплуатационный runbook observer'а: установка, служба, Caddy, metrics,
+backup и restore — в [docs/OBSERVER.md](OBSERVER.md).
+
 Если на стенде работает `taskmesh-observer`, сначала провижинятся роли БД.
 Порядок: роли → миграция views TaskMesh → миграция схемы observer → запуск
 службы.
@@ -240,6 +243,12 @@ JSON. Токен печатают только `bootstrap` и `rotate-token`, р
 IP-лимит считается по `RemoteAddr` и не доверяет `X-Forwarded-For`. Лимит
 применяется до проверки bearer token, поэтому перебор токенов не создаёт
 нагрузку на БД. `GET /v1/observer/healthz` IP-лимитом не покрыт.
+
+Readiness `/readyz` и metrics `/metrics` отдаются только на loopback admin
+listener `TASKMESH_OBSERVER_ADMIN_ADDR`. Публичный listener возвращает `404` на
+эти пути. Отдельный Caddy vhost находится в `deploy/Caddyfile.observer`, unit
+службы — в `deploy/taskmesh-observer.service`, пример окружения — в
+`deploy/observer/taskmesh-observer.env.example`.
 
 ## 5. Обратный прокси
 
