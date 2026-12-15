@@ -45,6 +45,8 @@ func TestObserverSystemdUnitStatic(t *testing.T) {
 		"PrivateTmp=true",
 		"ProtectHome=true",
 		"After=network-online.target",
+		"StateDirectory=taskmesh-observer",
+		"StateDirectoryMode=0750",
 	}
 	for _, want := range required {
 		if !strings.Contains(unit, want) {
@@ -68,11 +70,14 @@ func TestObserverSystemdUnitStatic(t *testing.T) {
 	}
 }
 
-// TestObserverCaddyfileStatic verifies the separate HTTPS vhost, the loopback
-// backend, the plain HTTP rejection and the absence of an admin proxy
-// (DEP-OBS-003, OBSSEC-004, ACC-OBS-021). The Caddy binary is not available
-// on the test host, so this check is static.
-func TestObserverCaddyfileStatic(t *testing.T) {
+// TestObserverCaddyfileStaticConfiguration is only a static configuration
+// check: it verifies the separate HTTPS vhost, the loopback backend, the
+// plain HTTP rejection block and the absence of an admin proxy. It does NOT
+// prove actual Caddy behavior, TLS termination, ACME challenge handling or
+// the real ACC-OBS-021 outcome. The Caddy binary is absent on the test host;
+// the actual behavior MUST be verified on the contour during acceptance and
+// rollout (caddy validate, certificate issuance, HTTP 403, HTTPS healthz).
+func TestObserverCaddyfileStaticConfiguration(t *testing.T) {
 	config := readDeployFile(t, "deploy/Caddyfile.observer")
 
 	if !strings.Contains(config, "{$OBSERVER_DOMAIN} {") {
@@ -158,8 +163,8 @@ func splitCaddyBlocks(config string) []string {
 	return sections
 }
 
-// TestObserverEnvExampleStatic verifies that the runtime env example has
-// loopback addresses, no real secrets and no migrator DSN or admin secret.
+// TestObserverEnvExampleStatic is a static check that the runtime env example
+// has loopback addresses, no real secrets and no migrator DSN or admin secret.
 func TestObserverEnvExampleStatic(t *testing.T) {
 	content := readDeployFile(t, "deploy/observer/taskmesh-observer.env.example")
 

@@ -106,8 +106,17 @@ backup и restore — в [docs/OBSERVER.md](OBSERVER.md).
 Порядок: роли → миграция views TaskMesh → миграция схемы observer → запуск
 службы.
 
+Загрузите параметры подключения из файла с правами `0600` по
+[docs/OBSERVER.md](OBSERVER.md), §2.1. Не передавайте пароль аргументом
+командной строки.
+
 ```bash
-psql "$DSN" -v ON_ERROR_STOP=1 -f deploy/observer/provision_roles.sql
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql -v ON_ERROR_STOP=1 -f deploy/observer/provision_roles.sql
+'
 ```
 
 Скрипт создаёт роли `taskmesh_observer_migrator` и `taskmesh_observer`, если их
@@ -146,9 +155,17 @@ Views используют `security_invoker` и требуют PostgreSQL 15+; 
 провижининга создаёт роль в состоянии `NOLOGIN`, а без `LOGIN` подключение не
 откроется и `CREATE SCHEMA observer` не пройдёт.
 
+Храните строку подключения в отдельном файле с правами `0600`/`0640` (см.
+[docs/OBSERVER.md](OBSERVER.md), §2.1 и §4). Загрузите её в окружение до
+запуска команды.
+
 ```bash
-sudo -u taskmesh env TASKMESH_OBSERVER_MIGRATE_DSN="$OBSERVER_MIGRATE_DSN" \
-  taskmesh-observer migrate
+sudo -u taskmesh bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer-migrate.env
+set +a
+exec taskmesh-observer migrate
+'
 ```
 
 Runtime (`taskmesh-observer serve`) миграции не применяет. Runtime открывает
@@ -181,14 +198,21 @@ runtime-роли. Секрет задают только через окруже
 Bootstrap создаёт consumer, project allowlist и subscriptions и один раз
 печатает сырой токен:
 
+Храните admin-секрет в отдельном файле с правами `0600`/`0640`. Загрузите
+runtime-файл и файл секрета в окружение до запуска команды (см.
+[docs/OBSERVER.md](OBSERVER.md), §2.1 и §6).
+
 ```bash
-sudo -u taskmesh env \
-  TASKMESH_OBSERVER_DATABASE_DSN="$OBSERVER_DSN" \
-  TASKMESH_OBSERVER_ADMIN_SECRET="$OBSERVER_ADMIN_SECRET" \
-  taskmesh-observer admin bootstrap \
-    --name opencode-plugin \
-    --project "$PROJECT_ID" \
-    --subscription "$PROJECT_ID:review_ready,failed,blocked,cancelled"
+sudo -u taskmesh bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec taskmesh-observer admin bootstrap \
+  --name opencode-plugin \
+  --project "$1" \
+  --subscription "$1:review_ready,failed,blocked,cancelled"
+' -- "$PROJECT_ID"
 ```
 
 Токен сохраняют в файл с правами `0600`. Повторно CLI его не покажет.

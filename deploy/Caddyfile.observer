@@ -26,10 +26,19 @@
 	}
 }
 
-# Plain HTTP to the observer API is rejected and never proxied. Caddy still
-# serves the ACME HTTP challenge for this hostname automatically; the explicit
-# host-matched site block handles all other plain HTTP requests without a
-# reverse_proxy.
+# Plain HTTP to the observer API is rejected and never proxied.
+#
+# Caddy enables ACME HTTP-01 and TLS-ALPN-01 challenges by default and falls
+# back between them. Automatic HTTPS does not override explicit configuration,
+# so this host-matched site block handles plain HTTP requests for the domain
+# without reverse_proxy. Recent Caddy releases handle the ACME HTTP-01 path
+# separately before user-defined handlers, but the Caddy documentation does
+# not guarantee that route order for every version. Mandatory contour checks
+# before rollout: certificate issuance succeeds, an ordinary http:// request
+# gets 403 and is not proxied, https:// works, and an ACME challenge request
+# to /.well-known/acme-challenge/ does not get 403. If the installed Caddy
+# version returns 403 for the challenge, disable HTTP-01 and use TLS-ALPN-01
+# in the ACME issuer, then repeat caddy validate and the certificate check.
 http://{$OBSERVER_DOMAIN} {
 	respond "HTTPS is required" 403
 }

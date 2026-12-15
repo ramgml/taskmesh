@@ -73,7 +73,7 @@ backup:
 	./scripts/backup.sh
 
 restore:
-	./scripts/restore.sh
+	./scripts/restore.sh $(BACKUP)
 
 clean:
 	rm -rf $(BIN_DIR)

@@ -21,6 +21,12 @@ Type=simple
 User=taskmesh-observer
 Group=taskmesh-observer
 WorkingDirectory=/var/lib/taskmesh-observer
+# systemd creates /var/lib/taskmesh-observer with the service owner and mode
+# 0750 even on a fresh host; ReadWritePaths keeps it writable under
+# ProtectSystem=strict.
+StateDirectory=taskmesh-observer
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/taskmesh-observer
 EnvironmentFile=/etc/taskmesh/taskmesh-observer.env
 ExecStart=/opt/taskmesh/bin/taskmesh-observer serve
 Restart=always

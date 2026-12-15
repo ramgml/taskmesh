@@ -41,8 +41,50 @@ sudo install -d -o taskmesh-observer -g taskmesh-observer -m 0750 \
   /var/lib/taskmesh-observer
 ```
 
-Пользователь не получает shell. Служба не требует прав root и не открывает
-постоянных файлов на диске.
+Пользователь не получает shell. Служба не требует прав root и не сохраняет
+состояние на диске.
+
+### 2.1. Файлы секретов и подключения
+
+Секреты не передавайте аргументом командной строки или через `env VAR=...`.
+Их видят другие процессы в `ps`. Храните секреты в отдельных файлах и
+загружайте их в окружение до запуска команды.
+
+Файлы секретов:
+
+- `/etc/taskmesh/taskmesh-observer.env` — runtime-настройки observer'а;
+  владелец `taskmesh-observer`, права `0600`;
+- `/etc/taskmesh/taskmesh-observer-admin.env` — только
+  `TASKMESH_OBSERVER_ADMIN_SECRET`; владелец `root:taskmesh-observer`, права
+  `0640` или владелец `taskmesh-observer`, права `0600`;
+- `/etc/taskmesh/taskmesh-observer-migrate.env` — только
+  `TASKMESH_OBSERVER_MIGRATE_DSN`; владелец `root:taskmesh-observer`, права
+  `0640` или владелец `taskmesh-observer`, права `0600`;
+- `/etc/taskmesh/taskmesh-pg-admin.env` — параметры `PGHOST`, `PGPORT`,
+  `PGUSER`, `PGPASSWORD`, `PGDATABASE` для команд `psql`, `pg_dump` и
+  `pg_restore`; владелец `root`, права `0600`.
+
+Создайте файл секретов и отредактируйте его на хосте.
+
+```bash
+sudo install -o root -g root -m 0600 /dev/null \
+  /etc/taskmesh/taskmesh-pg-admin.env
+sudoedit /etc/taskmesh/taskmesh-pg-admin.env
+# содержимое:
+# PGHOST=127.0.0.1
+# PGPORT=5432
+# PGUSER=taskmesh
+# PGDATABASE=taskmesh
+# PGPASSWORD=<пароль>
+```
+
+Файлы `admin` и `migrate` создайте так же с владельцем
+`root:taskmesh-observer` и правами `0640`. Не включайте их значения в
+runtime-файл observer'а.
+
+Загружайте файл через `set -a; . /path/file; set +a` в отдельном shell. Этот
+способ не показывает значения в списке процессов. Не используйте
+`env VAR="$SECRET"` и `VAR="$SECRET" cmd` в примерах и скриптах.
 
 ## 3. Роли PostgreSQL
 
@@ -52,11 +94,16 @@ Observer использует две роли:
 - `taskmesh_observer` читает views TaskMesh и работает с таблицами `observer`.
 
 Роли создаёт deploy-шаг, а не goose-миграция. Запустите скрипт от владельца
-базы или superuser в той же схеме, где работают views TaskMesh.
+базы или superuser в той же схеме, где работают views TaskMesh. Параметры
+подключения загрузите из файла `taskmesh-pg-admin.env`.
 
 ```bash
-psql "$TASKMESH_DATABASE_DSN" -v ON_ERROR_STOP=1 \
-  -f deploy/observer/provision_roles.sql
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql -v ON_ERROR_STOP=1 -f deploy/observer/provision_roles.sql
+'
 ```
 
 Скрипт создаёт роли в состоянии `NOLOGIN` и выдаёт права. Повторный запуск
@@ -68,15 +115,30 @@ psql "$TASKMESH_DATABASE_DSN" -v ON_ERROR_STOP=1 \
 командной строке. Используйте интерактивную команду `\password` в `psql`.
 
 ```bash
-psql "$TASKMESH_DATABASE_DSN" -c "ALTER ROLE taskmesh_observer LOGIN"
-psql "$TASKMESH_DATABASE_DSN" -c "ALTER ROLE taskmesh_observer_migrator LOGIN"
-psql "$TASKMESH_DATABASE_DSN"
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql -c "ALTER ROLE taskmesh_observer LOGIN"
+'
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql -c "ALTER ROLE taskmesh_observer_migrator LOGIN"
+'
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql
+'
 # внутри psql:
 # \password taskmesh_observer
 # \password taskmesh_observer_migrator
 ```
 
-Пароли храните только в файле окружения или в менеджере секретов. Не
+Пароли храните только в файле секретов или в менеджере секретов. Не
 помещайте пароли в задачи, события, логи, артефакты и Git.
 
 ## 4. Порядок миграций
@@ -85,14 +147,30 @@ psql "$TASKMESH_DATABASE_DSN"
 запуск службы. Миграцию views TaskMesh применяет обычный deploy TaskMesh.
 Она работает и без ролей observer'а.
 
-Миграции схемы `observer` запускает отдельная команда. Передайте строку
-подключения роли `taskmesh_observer_migrator` в
+Миграции схемы `observer` запускает отдельная команда. Строка подключения
+роли `taskmesh_observer_migrator` хранится в
+`/etc/taskmesh/taskmesh-observer-migrate.env` в переменной
 `TASKMESH_OBSERVER_MIGRATE_DSN`.
 
+Создайте файл и задайте значение на хосте.
+
 ```bash
-sudo -u taskmesh-observer env \
-  TASKMESH_OBSERVER_MIGRATE_DSN="$TASKMESH_OBSERVER_MIGRATE_DSN" \
-  /opt/taskmesh/bin/taskmesh-observer migrate
+sudo install -o root -g taskmesh-observer -m 0640 /dev/null \
+  /etc/taskmesh/taskmesh-observer-migrate.env
+sudoedit /etc/taskmesh/taskmesh-observer-migrate.env
+# содержимое:
+# TASKMESH_OBSERVER_MIGRATE_DSN=postgres://taskmesh_observer_migrator:<пароль>@127.0.0.1:5432/taskmesh?sslmode=disable
+```
+
+Запустите миграцию с загрузкой файла в окружение.
+
+```bash
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer-migrate.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer migrate
+'
 ```
 
 Runtime `taskmesh-observer serve` миграции не применяет. Runtime открывает один
@@ -101,7 +179,7 @@ Runtime проверяет версию схемы при старте. При �
 завершается с ошибкой и требует выполнить `taskmesh-observer migrate`.
 
 Не включайте `TASKMESH_OBSERVER_MIGRATE_DSN` в runtime-файл окружения. Задайте
-переменную только в окружении оператора на время команды `migrate`.
+переменную только в отдельном файле `taskmesh-observer-migrate.env`.
 
 ## 5. Файл окружения
 
@@ -126,8 +204,8 @@ stat -c '%a %U:%G' /etc/taskmesh/taskmesh-observer.env
 `127.0.0.1:8091` и `127.0.0.1:9091`.
 
 Не храните в runtime-файле `TASKMESH_OBSERVER_ADMIN_SECRET` и
-`TASKMESH_OBSERVER_MIGRATE_DSN`. Эти значения задаёт оператор в окружении
-команды. Секреты не попадают в unit file, репозиторий и командную строку.
+`TASKMESH_OBSERVER_MIGRATE_DSN`. Для них есть отдельные файлы из §2.1.
+Секреты не попадают в unit file, репозиторий и командную строку.
 
 ## 6. Admin CLI
 
@@ -138,33 +216,87 @@ observer'а. Она подключается к базе строкой от run
 
 Для admin-команд нужна переменная `TASKMESH_OBSERVER_ADMIN_SECRET` длиной не
 менее 32 символов. Это локальный маркер оператора. Значение проверяют только
-на длину. Секрет задают через окружение, не через аргумент командной строки.
+на длину. Храните секрет в файле
+`/etc/taskmesh/taskmesh-observer-admin.env` и не передавайте его в argv.
 
-Bootstrap создаёт consumer, allowlist и subscriptions. Сырой токен печатается
-один раз.
+Создайте файл секрета.
 
 ```bash
-sudo -u taskmesh-observer env \
-  TASKMESH_OBSERVER_DATABASE_DSN="$OBSERVER_DSN" \
-  TASKMESH_OBSERVER_ADMIN_SECRET="$OBSERVER_ADMIN_SECRET" \
-  /opt/taskmesh/bin/taskmesh-observer admin bootstrap \
-    --name opencode-plugin \
-    --project "$PROJECT_ID" \
-    --subscription "$PROJECT_ID:review_ready,failed,blocked,cancelled"
+sudo install -o root -g taskmesh-observer -m 0640 /dev/null \
+  /etc/taskmesh/taskmesh-observer-admin.env
+sudoedit /etc/taskmesh/taskmesh-observer-admin.env
+# содержимое:
+# TASKMESH_OBSERVER_ADMIN_SECRET=<секрет длиной не менее 32 символов>
+```
+
+Bootstrap создаёт consumer, allowlist и subscriptions. Сырой токен печатается
+один раз. Загрузите runtime-файл и файл admin-секрета в child shell.
+
+```bash
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin bootstrap \
+  --name opencode-plugin \
+  --project "$1" \
+  --subscription "$1:review_ready,failed,blocked,cancelled"
+' -- "$PROJECT_ID"
 ```
 
 Сохраните токен в файл с правами `0600`. Повторно CLI токен не покажет.
 
-Остальные команды:
+Остальные команды запускайте с тем же безопасным префиксом. Не передавайте
+`TASKMESH_OBSERVER_ADMIN_SECRET` аргументом `env` или в командной строке.
 
 ```bash
-taskmesh-observer admin rotate-token --consumer-id "$CONSUMER_ID"
-taskmesh-observer admin revoke       --consumer-id "$CONSUMER_ID"
-taskmesh-observer admin allowlist add    --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID"
-taskmesh-observer admin allowlist remove --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID"
-taskmesh-observer admin subscription add    --consumer-id "$CONSUMER_ID" \
-  --project "$PROJECT_ID" --event-types review_ready,done
-taskmesh-observer admin subscription remove --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin rotate-token --consumer-id "$1"
+' -- "$CONSUMER_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin revoke --consumer-id "$1"
+' -- "$CONSUMER_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin allowlist add \
+  --consumer-id "$1" --project "$2"
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin allowlist remove \
+  --consumer-id "$1" --project "$2"
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin subscription add \
+  --consumer-id "$1" --project "$2" --event-types review_ready,done
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin subscription remove \
+  --consumer-id "$1" --project "$2"
+' -- "$CONSUMER_ID" "$PROJECT_ID"
 ```
 
 `rotate-token` инвалидирует старый токен сразу. `revoke` выключает consumer и
@@ -189,10 +321,13 @@ Unit запускает `/opt/taskmesh/bin/taskmesh-observer serve` от пол�
 `EnvironmentFile=/etc/taskmesh/taskmesh-observer.env` имеет права `0600`.
 
 Unit использует `Restart=always` и `RestartSec=5`, а также `NoNewPrivileges`,
-`ProtectSystem=strict`, `ProtectHome=true` и `PrivateTmp=true`. Unit не имеет
-жёсткой зависимости `Requires=docker.service`. PostgreSQL может работать в
-контейнере на этом хосте или на отдельном хосте. При недоступности базы
-служба повторяет запуск.
+`ProtectSystem=strict`, `ProtectHome=true` и `PrivateTmp=true`. Unit задаёт
+`StateDirectory=taskmesh-observer` и `StateDirectoryMode=0750`. Systemd
+создаёт `/var/lib/taskmesh-observer` с владельцем `taskmesh-observer`.
+`ReadWritePaths=/var/lib/taskmesh-observer` сохраняет каталог доступным для
+записи при `ProtectSystem=strict`. Unit не имеет жёсткой зависимости
+`Requires=docker.service`. PostgreSQL может работать в контейнере на этом
+хосте или на отдельном хосте. При недоступности базы служба повторяет запуск.
 
 Журнал службы:
 
@@ -207,6 +342,10 @@ SIGTERM. Служба прекращает приём новых запросо�
 ```bash
 sudo systemctl stop taskmesh-observer
 ```
+
+Если unit перешёл в состояние `failed` после ошибки версии схемы или
+неудачных рестартов, выполните `sudo systemctl reset-failed taskmesh-observer`
+перед повторным запуском.
 
 ## 8. Caddy и сетевые границы
 
@@ -243,17 +382,49 @@ sudo systemctl reload caddy
   `127.0.0.1:8091`;
 - явный блок `http://{$OBSERVER_DOMAIN}` отвечает `403` и не проксирует
   запросы;
-- Caddy автоматически обслуживает ACME HTTP challenge для этого домена;
 - admin listener `127.0.0.1:9091` не проксируется и не публикуется;
 - PostgreSQL не публикуется наружу.
 
-Проверьте, что plain HTTP отклоняется, а HTTPS работает.
+Особенности ACME. По документации Caddy автоматический HTTPS включает
+challenge HTTP-01 и TLS-ALPN-01. Caddy выбирает один из доступных challenge и
+переключается на другой при ошибке. Автоматический HTTPS не переопределяет
+явную конфигурацию. Документация не гарантирует порядок маршрутов для
+явного `http://` блока во всех версиях Caddy. В актуальных версиях Caddy
+обработчик ACME HTTP-01 выполняется отдельно до пользовательских handler'ов.
+Поэтому проверьте вашу версию Caddy на контуре. Если ACME-запрос получает
+`403` от vhost, переключите HTTPS-vhost на TLS-ALPN-01: отключите HTTP-01 в
+ACME issuer. После этого повторите `caddy validate` и проверку сертификата.
+
+Обязательные проверки на контуре после установки и после изменений Caddy:
 
 ```bash
-curl -sS -o /dev/null -w '%{http_code}\n' "http://$OBSERVER_DOMAIN/v1/observer/healthz"
-# ожидается: 403
+# 1. Синтаксис конфигурации Caddy.
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl reload caddy
+
+# 2. Выпуск сертификата и срок действия.
+openssl s_client -connect "$OBSERVER_DOMAIN:443" \
+  -servername "$OBSERVER_DOMAIN" </dev/null 2>/dev/null \
+  | openssl x509 -noout -issuer -subject -dates
+
+# 3. Plain HTTP отклоняется и не проксируется.
+curl -sS -I "http://$OBSERVER_DOMAIN/v1/observer/healthz"
+# ожидается: HTTP/1.1 403 или отказ соединения; не 200 и не ответ API
+
+# 4. HTTPS healthz отвечает 200.
 curl -sS "https://$OBSERVER_DOMAIN/v1/observer/healthz"
 # ожидается: {"status":"ok"}
+
+# 5. Проверьте ACME HTTP-01 path в журнале Caddy при выпуске сертификата.
+# Запрос к /.well-known/acme-challenge/ не должен получать 403 от vhost.
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  "http://$OBSERVER_DOMAIN/.well-known/acme-challenge/check"
+```
+
+Проверьте журнал Caddy при первом выпуске сертификата.
+
+```bash
+journalctl -u caddy -f
 ```
 
 ## 9. Проверки readiness и metrics
@@ -298,11 +469,37 @@ TaskMesh и таблиц `observer`. При отказе endpoint отвечае
 Метки ограничены `consumer_id`, `project_id` и `code`. Токены, DSN, SQL,
 `request_key`, заголовки и свободный текст в метки не попадают.
 
+Пока `observer_state.read_cursor` равен `NULL` (первый старт до первого
+восстановления курсора), `observer_event_lag_seconds` равен `0`. Это
+осознанное поведение первого старта. Оно не является ошибкой scrape.
+
+IP rate limit считается по `RemoteAddr` и не доверяет `X-Forwarded-For`.
+За Caddy все consumer'ы приходят с адреса `127.0.0.1` и делят один IP-бакет.
+Учитывайте это при выборе `TASKMESH_OBSERVER_IP_RATE_LIMIT_PER_MINUTE`.
+Поднимите лимит для общего трафика или задайте `0`, если нужен только
+per-consumer лимит `TASKMESH_OBSERVER_RATE_LIMIT_PER_MINUTE`.
+
+Сбор loopback-only метрик. Не публикуйте `/metrics` через Caddy. Используйте
+один из вариантов:
+
+- запустите Prometheus agent на том же хосте и scrape `127.0.0.1:9091`;
+- используйте node_exporter textfile collector: сохраняйте ответ
+  `curl -sS http://127.0.0.1:9091/metrics` в файл textfile collector на
+  хосте;
+- забирайте метрики через SSH-туннель:
+  `ssh -L 19091:127.0.0.1:9091 user@observer-host`, затем scrape
+  `127.0.0.1:19091/metrics` с рабочей станции.
+
 ## 10. Резервное копирование и восстановление
 
 Observer хранит события, deliveries, snapshots и cursor в таблицах схемы
 `observer` в базе TaskMesh. Поэтому один дамп базы даёт согласованный снимок
 TaskMesh и observer'а (RET-005). Отдельный дамп схемы `observer` не нужен.
+
+Канонический путь для TaskMesh и observer'а — цели `make backup` и
+`make restore`. Они вызывают `scripts/backup.sh` и `scripts/restore.sh`.
+`scripts/backup.sh` делает один дамп базы и архив артефактов. Таблицы
+`observer` лежат в той же базе и попадают в дамп вместе с TaskMesh.
 
 ### 10.1. Создание снимка
 
@@ -314,23 +511,20 @@ sudo systemctl stop taskmesh-observer
 sudo systemctl stop taskmesh-server
 ```
 
-Используйте `pg_dump` версии не ниже версии сервера. Клиент старее сервера
-откажется работать. Если клиент хоста старее, используйте клиент внутри
-контейнера PostgreSQL.
+Загрузите runtime-переменные TaskMesh из файла в окружение и запустите
+каноническую команду `make backup` из корня репозитория. Не передавайте DSN
+аргументом командной строки.
 
 ```bash
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-sudo mkdir -p "/var/backups/taskmesh/${STAMP}"
-sudo pg_dump --format=custom --dbname="$TASKMESH_DATABASE_DSN" \
-  --file="/var/backups/taskmesh/${STAMP}/database.dump"
-```
-
-Для контейнера:
-
-```bash
-docker exec "${TASKMESH_POSTGRES_CONTAINER}" \
-  pg_dump --format=custom --username=taskmesh --dbname=taskmesh \
-  > "/var/backups/taskmesh/${STAMP}/database.dump"
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh.env
+set +a
+export TASKMESH_ARTIFACTS_ROOT=/var/lib/taskmesh/artifacts
+export TASKMESH_BACKUP_DIR=/var/backups/taskmesh
+export TASKMESH_POSTGRES_CONTAINER=taskmesh-postgres
+exec make backup
+'
 ```
 
 Проверьте дамп. После проверки запустите службы снова.
@@ -338,6 +532,28 @@ docker exec "${TASKMESH_POSTGRES_CONTAINER}" \
 ```bash
 sudo systemctl start taskmesh-server
 sudo systemctl start taskmesh-observer
+```
+
+Ручной вариант без `make backup`. Используйте `pg_dump` версии не ниже версии
+сервера и файл `taskmesh-pg-admin.env` из §2.1.
+
+```bash
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+sudo mkdir -p "/var/backups/taskmesh/${STAMP}"
+sudo bash -c "
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec pg_dump --format=custom --file=/var/backups/taskmesh/${STAMP}/database.dump
+"
+```
+
+Для контейнера PostgreSQL без установленного клиента на хосте:
+
+```bash
+docker exec "${TASKMESH_POSTGRES_CONTAINER}" \
+  pg_dump --format=custom --username=taskmesh --dbname=taskmesh \
+  > "/var/backups/taskmesh/${STAMP}/database.dump"
 ```
 
 ### 10.2. Восстановление
@@ -353,28 +569,96 @@ sudo systemctl stop taskmesh-server
 восстановления. Если роли уже есть, скрипт можно запустить повторно.
 
 ```bash
-psql "$TASKMESH_DATABASE_DSN" -v ON_ERROR_STOP=1 \
-  -f deploy/observer/provision_roles.sql
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql -v ON_ERROR_STOP=1 -f deploy/observer/provision_roles.sql
+'
 ```
 
-Восстановите дамп в базу TaskMesh. Сохраняйте владельцев объектов, если роли
-уже созданы. Параметр `--no-owner` допустим только при последующей ручной
-проверке владельца схемы.
+#### Вариант A: канонический `make restore`
+
+`scripts/restore.sh` вызывает `pg_restore --clean --if-exists --no-owner`.
+После такого восстановления владельцем схемы `observer` становится
+восстанавливающий пользователь. Это ожидаемое последствие `--no-owner`.
+После restore верните владельца схемы и проверьте права.
 
 ```bash
-pg_restore --clean --if-exists --dbname="$TASKMESH_DATABASE_DSN" \
-  "/var/backups/taskmesh/${STAMP}/database.dump"
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh.env
+set +a
+export TASKMESH_ARTIFACTS_ROOT=/var/lib/taskmesh/artifacts
+export TASKMESH_POSTGRES_CONTAINER=taskmesh-postgres
+export TASKMESH_RESTORE_CONFIRM=yes
+exec make restore BACKUP=/var/backups/taskmesh/<метка>
+'
 ```
 
-После восстановления снова провижиньте роли. Проверьте `LOGIN`. Задайте
-пароли через `\password`.
+Цель `make restore` передаёт значение `BACKUP` в `scripts/restore.sh`.
+Запускайте команду из корня репозитория. Тот же результат даёт прямой вызов
+`./scripts/restore.sh /var/backups/taskmesh/<метка>` с тем же окружением.
+
+Верните владельца схемы `observer`:
 
 ```bash
-psql "$TASKMESH_DATABASE_DSN" -v ON_ERROR_STOP=1 \
-  -f deploy/observer/provision_roles.sql
-psql "$TASKMESH_DATABASE_DSN" -c "ALTER ROLE taskmesh_observer LOGIN"
-psql "$TASKMESH_DATABASE_DSN" -c "ALTER ROLE taskmesh_observer_migrator LOGIN"
-psql "$TASKMESH_DATABASE_DSN"
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql -v ON_ERROR_STOP=1 \
+  -c "ALTER SCHEMA observer OWNER TO taskmesh_observer_migrator"
+'
+```
+
+#### Вариант B: ручной `pg_restore` с сохранением владельцев
+
+Роли уже созданы. Запустите `pg_restore` без `--no-owner`. Этот вариант
+сохраняет владельца схемы `observer` и владельцев объектов из дампа.
+
+```bash
+sudo bash -c "
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec pg_restore --clean --if-exists \
+  --dbname=taskmesh /var/backups/taskmesh/${STAMP}/database.dump
+"
+```
+
+Проверьте владельца схемы из §10.3. Если владелец не
+`taskmesh_observer_migrator`, выполните `ALTER SCHEMA observer OWNER TO
+taskmesh_observer_migrator`.
+
+После восстановления снова провижиньте роли в обоих вариантах. Проверьте
+`LOGIN`. Задайте пароли через `\password`.
+
+```bash
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql -v ON_ERROR_STOP=1 -f deploy/observer/provision_roles.sql
+'
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql -c "ALTER ROLE taskmesh_observer LOGIN"
+'
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql -c "ALTER ROLE taskmesh_observer_migrator LOGIN"
+'
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql
+'
 # внутри psql:
 # \password taskmesh_observer
 # \password taskmesh_observer_migrator
@@ -509,18 +793,24 @@ LIMIT 1;
 ```
 
 Если версия схемы не совпадает с ожидаемой, запустите миграцию перед стартом
-службы.
+службы. Используйте файл `taskmesh-observer-migrate.env` из §2.1 и §4.
 
 ```bash
-sudo -u taskmesh-observer env \
-  TASKMESH_OBSERVER_MIGRATE_DSN="$TASKMESH_OBSERVER_MIGRATE_DSN" \
-  /opt/taskmesh/bin/taskmesh-observer migrate
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer-migrate.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer migrate
+'
 ```
 
 Runtime не мигрирует базу. При несовпадении версии `taskmesh-observer serve`
-завершается с ошибкой. После миграции запустите службу.
+завершается с ошибкой. После нескольких неудачных рестартов systemd может
+перевести unit в состояние `failed`. Сбросьте состояние перед повторным
+стартом.
 
 ```bash
+sudo systemctl reset-failed taskmesh-observer
 sudo systemctl start taskmesh-server
 sudo systemctl start taskmesh-observer
 curl -sS http://127.0.0.1:9091/readyz

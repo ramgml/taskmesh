@@ -183,6 +183,8 @@ func (m *Metrics) collect(parent context.Context) (GaugeValues, error) {
 		return GaugeValues{}, fmt.Errorf("metrics: oldest pending delivery: %w", err)
 	}
 
+	// When read_cursor is NULL (first start before snapshot recovery) the
+	// event lag gauge stays 0 on purpose; it is not a scrape error.
 	cursor, ok, err := m.reader.ReadCursor(ctx, m.pool, false)
 	if err != nil {
 		return GaugeValues{}, fmt.Errorf("metrics: read cursor: %w", err)
@@ -287,6 +289,8 @@ func escapeLabel(value string) string {
 			b.WriteString(`\"`)
 		case '\n':
 			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
 		default:
 			b.WriteRune(r)
 		}

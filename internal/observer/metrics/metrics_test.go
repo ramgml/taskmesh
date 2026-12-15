@@ -21,7 +21,7 @@ func TestWriteExpositionIncludesAllMetrics(t *testing.T) {
 	var buffer bytes.Buffer
 	m.write(&buffer, GaugeValues{
 		Pending: []PendingDelivery{{
-			ConsumerID: "cns_a\"b",
+			ConsumerID: "cns_a\"b\r",
 			ProjectID:  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 			Count:      3,
 		}},
@@ -37,7 +37,7 @@ func TestWriteExpositionIncludesAllMetrics(t *testing.T) {
 		"# TYPE observer_claim_conflicts_total counter",
 		"# TYPE observer_api_errors_total counter",
 		"# TYPE observer_poll_duration_seconds histogram",
-		`observer_pending_deliveries{consumer_id="cns_a\"b",project_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"} 3`,
+		`observer_pending_deliveries{consumer_id="cns_a\"b\r",project_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"} 3`,
 		"observer_oldest_pending_age_seconds 42.5",
 		"observer_event_lag_seconds 7",
 		"observer_claim_conflicts_total 1",
