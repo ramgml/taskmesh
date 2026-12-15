@@ -277,8 +277,9 @@ func (m *Metrics) write(w io.Writer, values GaugeValues) {
 	fmt.Fprintf(w, "observer_poll_duration_seconds_count %d\n", counters.pollCount)
 }
 
-// escapeLabel escapes a Prometheus label value. The percent-quoted form is
-// not used: only backslash, double quote and newline need escaping.
+// escapeLabel escapes a Prometheus label value. Prometheus text exposition
+// defines only the escapes \\, \" and \n; a carriage return has no escape and
+// is replaced with a space so the exposition stays valid and single-line.
 func escapeLabel(value string) string {
 	var b strings.Builder
 	for _, r := range value {
@@ -290,7 +291,7 @@ func escapeLabel(value string) string {
 		case '\n':
 			b.WriteString(`\n`)
 		case '\r':
-			b.WriteString(`\r`)
+			b.WriteByte(' ')
 		default:
 			b.WriteRune(r)
 		}

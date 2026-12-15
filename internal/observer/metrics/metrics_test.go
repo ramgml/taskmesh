@@ -37,7 +37,7 @@ func TestWriteExpositionIncludesAllMetrics(t *testing.T) {
 		"# TYPE observer_claim_conflicts_total counter",
 		"# TYPE observer_api_errors_total counter",
 		"# TYPE observer_poll_duration_seconds histogram",
-		`observer_pending_deliveries{consumer_id="cns_a\"b\r",project_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"} 3`,
+		`observer_pending_deliveries{consumer_id="cns_a\"b ",project_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"} 3`,
 		"observer_oldest_pending_age_seconds 42.5",
 		"observer_event_lag_seconds 7",
 		"observer_claim_conflicts_total 1",
@@ -50,6 +50,9 @@ func TestWriteExpositionIncludesAllMetrics(t *testing.T) {
 		if !strings.Contains(output, want) {
 			t.Errorf("exposition is missing %q\n%s", want, output)
 		}
+	}
+	if strings.Contains(output, `\r`) || strings.ContainsRune(output, '\r') {
+		t.Errorf("exposition contains an invalid carriage return escape or byte:\n%q", output)
 	}
 	for _, line := range strings.Split(output, "\n") {
 		if strings.HasPrefix(line, "observer_") && !strings.Contains(line, " ") {

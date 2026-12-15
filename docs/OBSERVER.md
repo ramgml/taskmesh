@@ -32,17 +32,17 @@ make build
 sudo install -D -m 0755 bin/taskmesh-observer /opt/taskmesh/bin/taskmesh-observer
 ```
 
-Создайте отдельного системного пользователя и каталог состояния.
+Создайте отдельного системного пользователя.
 
 ```bash
 sudo useradd --system --home /var/lib/taskmesh-observer \
   --shell /usr/sbin/nologin taskmesh-observer
-sudo install -d -o taskmesh-observer -g taskmesh-observer -m 0750 \
-  /var/lib/taskmesh-observer
 ```
 
-Пользователь не получает shell. Служба не требует прав root и не сохраняет
-состояние на диске.
+Каталог `/var/lib/taskmesh-observer` создаёт systemd через
+`StateDirectory=taskmesh-observer` при первом запуске службы. Права каталога
+задаёт `StateDirectoryMode=0750`. Пользователь не получает shell. Служба не
+требует прав root и не сохраняет состояние на диске.
 
 ### 2.1. Файлы секретов и подключения
 
@@ -80,7 +80,11 @@ sudoedit /etc/taskmesh/taskmesh-pg-admin.env
 
 Файлы `admin` и `migrate` создайте так же с владельцем
 `root:taskmesh-observer` и правами `0640`. Не включайте их значения в
-runtime-файл observer'а.
+runtime-файл observer'а. Файлы `admin` и `migrate` — операторские, а не
+конфигурация службы: systemd не подключает их через `EnvironmentFile`.
+Читает их пользователь `taskmesh-observer` (команды запускают через
+`sudo -u taskmesh-observer`), если владелец файла `taskmesh-observer` с
+правами `0600` или владелец `root:taskmesh-observer` с правами `0640`.
 
 Загружайте файл через `set -a; . /path/file; set +a` в отдельном shell. Этот
 способ не показывает значения в списке процессов. Не используйте
@@ -391,9 +395,24 @@ challenge HTTP-01 и TLS-ALPN-01. Caddy выбирает один из дост�
 явную конфигурацию. Документация не гарантирует порядок маршрутов для
 явного `http://` блока во всех версиях Caddy. В актуальных версиях Caddy
 обработчик ACME HTTP-01 выполняется отдельно до пользовательских handler'ов.
-Поэтому проверьте вашу версию Caddy на контуре. Если ACME-запрос получает
-`403` от vhost, переключите HTTPS-vhost на TLS-ALPN-01: отключите HTTP-01 в
-ACME issuer. После этого повторите `caddy validate` и проверку сертификата.
+Поэтому проверьте вашу версию Caddy на контуре.
+
+Если ACME-запрос получает `403` от vhost, переключите HTTPS-vhost на
+TLS-ALPN-01. Добавьте блок `tls` в HTTPS-vhost (не в глобальный блок опций):
+
+```caddyfile
+{$OBSERVER_DOMAIN} {
+	tls {
+		issuer acme {
+			disable_http_challenge
+		}
+	}
+	reverse_proxy 127.0.0.1:8091
+}
+```
+
+Глобальный блок опций с ACME e-mail и storage остаётся в основном Caddyfile.
+После изменения повторите `caddy validate` и проверку сертификата.
 
 Обязательные проверки на контуре после установки и после изменений Caddy:
 
@@ -600,16 +619,48 @@ exec make restore BACKUP=/var/backups/taskmesh/<метка>
 Запускайте команду из корня репозитория. Тот же результат даёт прямой вызов
 `./scripts/restore.sh /var/backups/taskmesh/<метка>` с тем же окружением.
 
-Верните владельца схемы `observer`:
+Верните владельца схемы и всех её объектов. `ALTER ... OWNER TO` требует
+суперпользователя или членства в роли `taskmesh_observer_migrator`. При
+необходимости выдайте членство от суперпользователя:
+`GRANT taskmesh_observer_migrator TO taskmesh;`.
+
+Этот блок возвращает владельца схемы, таблиц, секвенций, views и
+materialized views. Владелец индексов совпадает с владельцем таблицы.
 
 ```bash
-sudo bash -c '
+sudo bash -s <<'SCRIPT'
 set -a
 . /etc/taskmesh/taskmesh-pg-admin.env
 set +a
-exec psql -v ON_ERROR_STOP=1 \
-  -c "ALTER SCHEMA observer OWNER TO taskmesh_observer_migrator"
-'
+exec psql -v ON_ERROR_STOP=1 <<'SQL'
+ALTER SCHEMA observer OWNER TO taskmesh_observer_migrator;
+
+DO $$
+DECLARE
+    obj record;
+BEGIN
+    FOR obj IN
+        SELECT c.relname, c.relkind
+        FROM pg_class AS c
+        JOIN pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'observer'
+          AND c.relkind IN ('r', 'p', 'S', 'v', 'm')
+    LOOP
+        CASE obj.relkind
+            WHEN 'S' THEN
+                EXECUTE format('ALTER SEQUENCE observer.%I OWNER TO taskmesh_observer_migrator', obj.relname);
+            WHEN 'v' THEN
+                EXECUTE format('ALTER VIEW observer.%I OWNER TO taskmesh_observer_migrator', obj.relname);
+            WHEN 'm' THEN
+                EXECUTE format('ALTER MATERIALIZED VIEW observer.%I OWNER TO taskmesh_observer_migrator', obj.relname);
+            ELSE
+                EXECUTE format('ALTER TABLE observer.%I OWNER TO taskmesh_observer_migrator', obj.relname);
+        END CASE;
+    END LOOP;
+END
+$$;
+SQL
+SCRIPT
 ```
 
 #### Вариант B: ручной `pg_restore` с сохранением владельцев
@@ -683,6 +734,19 @@ WHERE nspname = 'observer';
 ```
 
 Владелец схемы должен быть `taskmesh_observer_migrator`.
+
+Проверьте владельцев объектов схемы `observer`.
+
+```sql
+SELECT c.relname, c.relkind, pg_get_userbyid(c.relowner) AS owner
+FROM pg_class AS c
+JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE n.nspname = 'observer'
+  AND c.relkind IN ('r', 'p', 'S', 'v', 'm')
+  AND pg_get_userbyid(c.relowner) <> 'taskmesh_observer_migrator';
+```
+
+Запрос должен вернуть `0` строк.
 
 Проверьте права на пять views TaskMesh и таблицы схемы `observer`.
 

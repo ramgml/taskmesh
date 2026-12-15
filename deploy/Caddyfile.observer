@@ -37,8 +37,15 @@
 # before rollout: certificate issuance succeeds, an ordinary http:// request
 # gets 403 and is not proxied, https:// works, and an ACME challenge request
 # to /.well-known/acme-challenge/ does not get 403. If the installed Caddy
-# version returns 403 for the challenge, disable HTTP-01 and use TLS-ALPN-01
-# in the ACME issuer, then repeat caddy validate and the certificate check.
+# version returns 403 for the challenge, add this block to the HTTPS vhost
+# above (the global options block stays in the main Caddyfile), then repeat
+# caddy validate and the certificate check:
+#
+#   tls {
+#       issuer acme {
+#           disable_http_challenge
+#       }
+#   }
 http://{$OBSERVER_DOMAIN} {
 	respond "HTTPS is required" 403
 }

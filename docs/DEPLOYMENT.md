@@ -160,7 +160,7 @@ Views используют `security_invoker` и требуют PostgreSQL 15+; 
 запуска команды.
 
 ```bash
-sudo -u taskmesh bash -c '
+sudo -u taskmesh-observer bash -c '
 set -a
 . /etc/taskmesh/taskmesh-observer-migrate.env
 set +a
@@ -203,7 +203,7 @@ runtime-файл и файл секрета в окружение до запу�
 [docs/OBSERVER.md](OBSERVER.md), §2.1 и §6).
 
 ```bash
-sudo -u taskmesh bash -c '
+sudo -u taskmesh-observer bash -c '
 set -a
 . /etc/taskmesh/taskmesh-observer.env
 . /etc/taskmesh/taskmesh-observer-admin.env
@@ -217,7 +217,9 @@ exec taskmesh-observer admin bootstrap \
 
 Токен сохраняют в файл с правами `0600`. Повторно CLI его не покажет.
 
-Остальные команды:
+Остальные команды запускайте с тем же префиксом `sudo -u taskmesh-observer
+bash -c '...' -- ...`, который загружает runtime-файл и файл admin-секрета.
+Ниже показан только хвост команды.
 
 ```bash
 taskmesh-observer admin rotate-token --consumer-id "$CONSUMER_ID"

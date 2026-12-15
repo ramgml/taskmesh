@@ -11,6 +11,7 @@
 #   make docker           build the API image
 #   make docker-runner    build the managed runner image
 #   make backup           back up the database and the artifacts
+#   make restore BACKUP=<dir> restore the database and artifacts from <dir>
 
 GO ?= go
 BIN_DIR ?= bin
