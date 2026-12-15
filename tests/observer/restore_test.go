@@ -93,40 +93,32 @@ func findDumpTool(t *testing.T, h *testkit.Harness, database string) dumpTool {
 		}
 	}
 
-	// Otherwise use a compatible client inside the PostgreSQL container.
-	var candidates []string
-	if env := strings.TrimSpace(os.Getenv("TASKMESH_POSTGRES_CONTAINER")); env != "" {
-		candidates = append(candidates, env)
+	// Otherwise use only the explicitly configured PostgreSQL container.
+	container := strings.TrimSpace(os.Getenv("TASKMESH_POSTGRES_CONTAINER"))
+	if container == "" {
+		t.Fatalf("pg_dump on the host is older than PostgreSQL %d or pg_restore is missing; "+
+			"install PostgreSQL %d client tools or set TASKMESH_POSTGRES_CONTAINER to the "+
+			"PostgreSQL container with a compatible client", serverMajor, serverMajor)
 	}
-	if output, err := exec.Command("docker", "ps", "--format", "{{.Names}}").Output(); err == nil {
-		for _, name := range strings.Fields(string(output)) {
-			if name != "" {
-				candidates = append(candidates, name)
-			}
-		}
+	args := dockerExecArgs(false, container, password, "pg_dump", "--version")
+	output, err := exec.Command("docker", args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("container %s is not usable for pg_dump: %v: %s",
+			container, err, strings.TrimSpace(string(output)))
 	}
-	seen := make(map[string]bool)
-	for _, candidate := range candidates {
-		if seen[candidate] {
-			continue
-		}
-		seen[candidate] = true
-		args := dockerExecArgs(false, candidate, password, "pg_dump", "--version")
-		output, err := exec.Command("docker", args...).CombinedOutput()
-		if err != nil {
-			continue
-		}
-		if versionMajor(t, string(output)) < serverMajor {
-			continue
-		}
-		if !containerHasDatabase(candidate, user, password, database) {
-			continue
-		}
-		return dumpTool{container: candidate, user: user, password: password}
+	if major := versionMajor(t, string(output)); major < serverMajor {
+		t.Fatalf("pg_dump in container %s is major %d, but PostgreSQL server is major %d; "+
+			"use a container with PostgreSQL %d client tools", container, major, serverMajor, serverMajor)
 	}
-
-	t.Skipf("no pg_dump compatible with PostgreSQL %d found on the host or in a container", serverMajor)
-	return dumpTool{}
+	if _, err := exec.Command("docker", dockerExecArgs(false, container, password,
+		"pg_restore", "--version")...).CombinedOutput(); err != nil {
+		t.Fatalf("pg_restore is not available in container %s: %v", container, err)
+	}
+	if !containerHasDatabase(container, user, password, database) {
+		t.Fatalf("container %s cannot access test database %s; "+
+			"the container must point to the same PostgreSQL instance", container, database)
+	}
+	return dumpTool{container: container, user: user, password: password}
 }
 
 func (tool dumpTool) dump(t *testing.T, database, dsn, path string) {
