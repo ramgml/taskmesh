@@ -1,7 +1,9 @@
 # TaskMesh Observer — план реализации OBS-SPEC-001
 
-- **Дата:** 2026-12-08.
-- **Статус:** план зафиксирован; реализация не начата; OBS-SPEC-001 принята как v0.5 (OBS-IMP-001).
+- **Дата:** 2026-12-08; обновлён: 2026-12-15.
+- **Статус:** основной этап `OBS-IMP-001…009` реализован и влит в `main`
+  (`9facf0d`); открыты follow-up задачи `OBS-FUP-*` и отдельный этап
+  клиентской части.
 - **Нормативная база:** [OPENCODE_OBSERVER.md](OPENCODE_OBSERVER.md) (OBS-SPEC-001 v0.5), [OBSERVER_IMPLEMENTATION_NOTES.md](OBSERVER_IMPLEMENTATION_NOTES.md), [SPEC.md](SPEC.md), [DECISIONS.md](DECISIONS.md).
 - **Язык реализации:** Go `1.27+`, reference toolchain `1.27.4`.
 
@@ -10,6 +12,27 @@
 заменяет OBS-SPEC-001 и не расширяет область интеграции. Решения ревизии v0.5
 (OBS-IMP-001) зафиксированы в §3; спецификация принята, но план не расширяет её
 область.
+
+## 0. Статус выполнения
+
+Основной этап завершён: все задачи влиты в `main`.
+
+| Задача | Статус | Merge / результат |
+|---|---|---|
+| OBS-IMP-001 | выполнено | `4c060d4` — OBS-SPEC-001 v0.5 принята |
+| OBS-IMP-002 | выполнено | `23c8ed0` |
+| OBS-IMP-003 | выполнено | `d83fd30` |
+| OBS-IMP-004 | выполнено | `9f02ab6` |
+| OBS-IMP-005 | выполнено | `90f9805` |
+| OBS-IMP-006 | выполнено | `961174d` |
+| OBS-IMP-007 | выполнено | `ff1be5a` |
+| OBS-IMP-008 | выполнено | `2dbb79a` |
+| OBS-IMP-009 | выполнено | `9facf0d` |
+
+**Примечание:** ACC-OBS-021 в части Caddy/HTTPS/plain HTTP и ACC-OBS-017 в
+части боевого VPS остаются «частично»; детали — в
+[docs/OBSERVER_ACCEPTANCE.md](OBSERVER_ACCEPTANCE.md). Production rollout и
+Caddy-проверки на контуре не выполнялись.
 
 ## 1. Границы этапа
 
@@ -109,16 +132,16 @@ OBS-IMP-001 → OBS-IMP-002 → OBS-IMP-003 ─┬→ OBS-IMP-004 ─┐
 006 зависит от 005 (и от 004 как auth-слоя), 007 — от 006, 008 — от 007,
 009 — последняя.
 
-| Волна | Задачи | Параллельность |
-|---|---|---|
-| W0 | OBS-IMP-001 | Последовательно |
-| W1 | OBS-IMP-002 | После 001 |
-| W2 | OBS-IMP-003 | После 002 |
-| W3 | OBS-IMP-004, OBS-IMP-005 | Параллельно после 003 на разных файлах: auth/admin и source/normalizer |
-| W4 | OBS-IMP-006 | После 004 и 005 |
-| W5 | OBS-IMP-007 | После 006 |
-| W6 | OBS-IMP-008 | После 007 |
-| W7 | OBS-IMP-009 | Последняя, после 008 |
+| Волна | Задачи | Параллельность | Статус |
+|---|---|---|---|
+| W0 | OBS-IMP-001 | Последовательно | выполнено (`4c060d4`) |
+| W1 | OBS-IMP-002 | После 001 | выполнено (`23c8ed0`) |
+| W2 | OBS-IMP-003 | После 002 | выполнено (`d83fd30`) |
+| W3 | OBS-IMP-004, OBS-IMP-005 | Параллельно после 003 на разных файлах: auth/admin и source/normalizer | выполнено (`9f02ab6`, `90f9805`) |
+| W4 | OBS-IMP-006 | После 004 и 005 | выполнено (`961174d`) |
+| W5 | OBS-IMP-007 | После 006 | выполнено (`ff1be5a`) |
+| W6 | OBS-IMP-008 | После 007 | выполнено (`2dbb79a`) |
+| W7 | OBS-IMP-009 | Последняя, после 008 | выполнено (`9facf0d`) |
 
 Параллельность W3 допустима только при отсутствии пересечения файлов. Если
 004 и 005 начинают менять общий composition root, они интегрируются
@@ -461,6 +484,9 @@ reviewer subagent и `task_review` pipeline.
 
 ## 6. Definition of Done
 
+Чек-лист применяется к новым задачам `OBS-FUP-*`; для `OBS-IMP-001…009`
+выполнение подтверждено статусами и merge в §0.
+
 Для каждой задачи:
 
 - [ ] Все зависимости влиты в базовую ветку worktree.
@@ -498,11 +524,18 @@ reviewer subagent и `task_review` pipeline.
 - **Полная приёмка OBS-SPEC-001 не закрывается** без OpenCode V2 plugin и
   review coordinator: критерии 002, 006, 009, 010, 012, 026 и plugin/UI-части
   остаются открытыми по определению.
+- **Фактический остаток на 2026-12-15:**
+  - Caddy/HTTPS/plain HTTP не проверены на контуре (ACC-OBS-021 — частично);
+  - systemd и production rollout не выполнялись;
+  - restore боевого VPS не проверялся (ACC-OBS-017 — частично);
+  - полная приёмка OBS-SPEC-001 по-прежнему не закрывается без OpenCode
+    plugin, TUI и review coordinator.
 
 ## 8. Следующий этап
 
-Отдельный план потребуется для клиентской части интеграции. Сейчас она только
-перечисляется, без задач реализации:
+Клиентский этап не начат и требует отдельного плана. Текущий этап центрального
+observer'а завершён. Сейчас клиентская часть только перечисляется, без задач
+реализации:
 
 - OpenCode V2 plugin: server part, RPC plugin↔TUI, TUI inbox, durable
   `snapshot_cursor`/`delivery_cursor`/inbox, polling, ack/claim/heartbeat/
@@ -516,3 +549,173 @@ reviewer subagent и `task_review` pipeline.
 
 Ни один из этих компонентов не входит в текущий этап и не должен появляться в
 коде observer'а.
+
+## 9. Follow-up задачи (OBS-FUP)
+
+### OBS-FUP-001 — Dispatch retry и перечитывание состояния
+
+**Зависимости:** нет.
+
+**Scope:** `internal/observer/store/postgres/dispatch.go`, профильные
+observer-тесты.
+
+**Реализовать:**
+
+- детерминированный store-level тест на три `40001` (fault injection);
+- ленивое истечение в `hasActiveClaim` (`lease_expires_at > now()`);
+- ограниченное ожидание/повтор после исчерпания retry вместо немедленного
+  `internal_error`.
+
+**Критерии:**
+
+- тест на три `40001` проходит детерминированно;
+- истёкший lease не считается активным в `hasActiveClaim`;
+- после исчерпания retry возврат ограниченного ожидания/повтора, а не
+  немедленный `internal_error`.
+
+**Spec:** STORE-004/005/012/013/014/016/017/018, API-018…029.
+
+### OBS-FUP-002 — Синхронизация OBS-SPEC-001 и OpenAPI
+
+**Зависимости:** нет.
+
+**Scope:** `docs/OPENCODE_OBSERVER.md`, `api/observer.openapi.yaml`, при
+необходимости `docs/OBSERVER_ACCEPTANCE.md`.
+
+**Реализовать:**
+
+- описать `task_not_reviewable` с
+  `details.reason = reviewed_run_has_no_git_result` в API-019/ACC-OBS-008;
+- зафиксировать допустимые значения `details.reason` в
+  `api/observer.openapi.yaml`;
+- согласовать STORE-017 и фактический диапазон
+  `TASKMESH_OBSERVER_CLAIM_TTL` (`> 0`, max `2h`);
+- привести `details.reason` в пути supersede к единообразию.
+
+**Критерии:**
+
+- OBS-SPEC-001, OpenAPI и acceptance не расходятся по кодам и причинам;
+- допустимые значения `details.reason` перечислены в OpenAPI;
+- диапазон TTL в STORE-017 совпадает с фактическим.
+
+**Spec:** API-019, ACC-OBS-008, STORE-017.
+
+### OBS-FUP-003 — HTTP-маппинг ошибок и low-замечания API
+
+**Зависимости:** OBS-FUP-001 (пересечение по dispatch-файлам).
+
+**Scope:** `internal/observer/httpapi/**`, `internal/observer/dispatch/**`,
+`internal/observer/store/postgres/dispatch.go`, observer-тесты.
+
+**Реализовать:**
+
+- маппинг отмены контекста без `internal_error`;
+- проверка token для terminal claim;
+- allowlist в `GET /dispatches`;
+- нормализация пробелов fingerprint;
+- audit неуспешных операций;
+- логирование внутренних причин ошибок;
+- строгость валидации относительно OpenAPI.
+
+**Критерии:**
+
+- отмена контекста не маскируется под `internal_error`;
+- terminal claim проверяет token;
+- `GET /dispatches` соблюдает allowlist;
+- fingerprint нормализован по пробелам;
+- неуспешные операции попадают в audit;
+- внутренние причины ошибок логируются, валидация соответствует OpenAPI.
+
+**Spec:** API-002…029, OBSSEC-003/005/006/007.
+
+### OBS-FUP-004 — Индекс deliveries под метрики
+
+**Зависимости:** нет.
+
+**Scope:** `observer/migrations/**`, observer-тесты, `docs/OBSERVER.md` при
+необходимости.
+
+**Реализовать:**
+
+- новая observer-миграция с индексом `(status, created_at)` для
+  `observer_deliveries`;
+- проверка планов запросов и метрик на реальном PostgreSQL.
+
+**Критерии:**
+
+- миграция применяется на чистом и существующем окружении;
+- планы запросов метрик используют новый индекс на реальном PostgreSQL.
+
+**Spec:** RET-003, STORE-004.
+
+### OBS-FUP-005 — Автоматизация restore и CI
+
+**Зависимости:** OBS-IMP-008, OBS-IMP-009.
+
+**Scope:** `tests/observer/**`, `docs/OBSERVER.md`/`docs/DEPLOYMENT.md` при
+необходимости.
+
+**Реализовать:**
+
+- применить ownership-SQL из runbook в restore-тесте для
+  `pg_restore --no-owner` и проверить владельцев всех объектов схемы `observer`;
+- явное требование в CI/инструкции: совместимый `pg_dump` (major ≥ сервера)
+  или `TASKMESH_POSTGRES_CONTAINER`;
+- проверка `provision_roles.sql` на чистом кластере.
+
+**Критерии:**
+
+- restore-тест проверяет владельцев всех объектов схемы `observer` после
+  `pg_restore --no-owner`;
+- CI/инструкция фиксирует требование к версии `pg_dump` или
+  `TASKMESH_POSTGRES_CONTAINER`;
+- `provision_roles.sql` проверен на чистом кластере.
+
+**Spec:** DEP-OBS-001…010, RET-004/005.
+
+### OBS-FUP-006 — Контурная приёмка deployment
+
+**Зависимости:** OBS-FUP-005.
+
+**Scope:** конфигурация/документы приёмки, без изменения нормативного
+контракта.
+
+**Реализовать:**
+
+- реальные `caddy validate`, ACME HTTP-01/TLS-ALPN-01, plain HTTP `403`,
+  HTTPS `healthz`;
+- установка и запуск systemd unit под `taskmesh-observer`;
+- restore на тестовом/боевом контуре;
+- обновить evidence и статусы в `docs/OBSERVER_ACCEPTANCE.md`.
+
+Production rollout — отдельное решение человека, не входит в задачу.
+
+**Критерии:**
+
+- ACC-OBS-021 и ACC-OBS-017 подтверждены на контуре с evidence;
+- статусы в `docs/OBSERVER_ACCEPTANCE.md` обновлены без завышения.
+
+**Spec:** ACC-OBS-017, ACC-OBS-021, DEP-OBS-001…013.
+
+### OBS-FUP-007 — Не-observer разделы `docs/DEPLOYMENT.md`
+
+**Зависимости:** нет.
+
+**Scope:** `docs/DEPLOYMENT.md`.
+
+**Реализовать:**
+
+- убрать передачу DSN в argv (`--dsn "$DSN"` и аналоги) в TaskMesh-разделах
+  admin/runner, привести к практике файлов секретов.
+
+Нормативное поведение не меняется.
+
+**Критерии:**
+
+- в TaskMesh-разделах `docs/DEPLOYMENT.md` DSN не передаётся через argv;
+- примеры приведены к практике файлов секретов.
+
+Порядок и параллельность: FUP-002 и FUP-007 — документация, могут идти
+параллельно; FUP-001 и FUP-003 пересекаются по dispatch-файлам и идут
+последовательно; FUP-004 — отдельный владелец миграций; FUP-005 и FUP-006 — после
+кодовых/доковых задач.
