@@ -25,9 +25,12 @@ import (
 
 	observerApp "github.com/taskmesh/taskmesh/internal/observer/app"
 	observerauth "github.com/taskmesh/taskmesh/internal/observer/auth"
+	"github.com/taskmesh/taskmesh/internal/observer/dispatch"
 	"github.com/taskmesh/taskmesh/internal/observer/events"
 	"github.com/taskmesh/taskmesh/internal/observer/httpapi"
 	"github.com/taskmesh/taskmesh/internal/observer/reconcile"
+	"github.com/taskmesh/taskmesh/internal/observer/snapshots"
+	obspostgres "github.com/taskmesh/taskmesh/internal/observer/store/postgres"
 	"github.com/taskmesh/taskmesh/internal/observer/testkit"
 )
 
@@ -140,6 +143,32 @@ func queryStringAsRole(t *testing.T, h *testkit.Harness, role, query string, arg
 		t.Fatalf("query as %s: %v", role, err)
 	}
 	return value
+}
+
+// startAcceptanceDispatchAPI builds the public handler with dispatch enabled
+// and the supplied logger, so acceptance tests can observe claim/ack logs.
+func startAcceptanceDispatchAPI(t *testing.T, f *observerFixture,
+	logger *slog.Logger) (*httptest.Server, *observerauth.Store) {
+	t.Helper()
+
+	store := runtimeStore(t, f.h, logger)
+	apiStore := obspostgres.NewAPI(f.h.Pool, "public")
+	dispatches := dispatch.New(obspostgres.NewDispatch(f.h.Pool, "public"),
+		dispatch.Options{TTL: 30 * time.Minute})
+	handler := httpapi.NewPublicHandler(httpapi.PublicOptions{
+		Auth: store,
+		Snapshots: snapshots.New(f.h.Pool, snapshots.Options{
+			Schema: "public",
+			TTL:    time.Hour,
+			Enrich: apiStore.Enrich,
+		}),
+		Deliveries: apiStore,
+		Dispatches: dispatches,
+		Logger:     logger,
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	return server, store
 }
 
 // TestAcceptanceACC001CrossProjectIsolation verifies the dispatch part of
@@ -508,6 +537,34 @@ func TestAcceptanceACC005LostDeliveryCursor(t *testing.T) {
 		t.Fatalf("stored deliveries = %d, want 2", got)
 	}
 
+	// A valid delivery cursor beyond the last mutation is an empty lower
+	// bound; it must not lose the unacked delivery for the next normal GET.
+	staleCursor := apiRequest(t, server, http.MethodGet,
+		httpapi.DeliveriesPath+"?after=dlv1_"+encodeSeq(t, 99999999), token, "")
+	if staleCursor.Status != http.StatusOK {
+		t.Fatalf("GET deliveries with stale after = %d: %s", staleCursor.Status, staleCursor.Body)
+	}
+	var stalePage deliveryListPayload
+	decodeJSON(t, staleCursor, &stalePage)
+	if len(stalePage.Deliveries) != 0 || stalePage.NextDeliveryCursor != nil {
+		t.Fatalf("stale cursor page = %d deliveries, next %v",
+			len(stalePage.Deliveries), stalePage.NextDeliveryCursor)
+	}
+	afterStale := apiRequest(t, server, http.MethodGet, httpapi.DeliveriesPath, token, "")
+	if afterStale.Status != http.StatusOK {
+		t.Fatalf("GET deliveries after stale cursor = %d: %s", afterStale.Status, afterStale.Body)
+	}
+	var afterStalePage deliveryListPayload
+	decodeJSON(t, afterStale, &afterStalePage)
+	if len(afterStalePage.Deliveries) != 2 {
+		t.Fatalf("deliveries after stale cursor = %d, want 2", len(afterStalePage.Deliveries))
+	}
+	for _, delivery := range afterStalePage.Deliveries {
+		if delivery.DeliveryID == secondID && delivery.Status != "delivered" {
+			t.Fatalf("unacked delivery %s state = %q, want delivered", secondID, delivery.Status)
+		}
+	}
+
 	// A repeated poll does not duplicate events or deliveries.
 	pollOnce(f, t)
 	if got := f.h.CountRows("observer.observer_events"); got != 2 {
@@ -800,12 +857,14 @@ func TestAcceptanceACC013SecretsNeverInPayloadOrLogs(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	f := newObserverFixture(t)
-	server, store := startAPI(t, f, logger)
+	server, store := startAcceptanceDispatchAPI(t, f, logger)
 	_, token := newAPIConsumer(t, store, "acc013", uuid.MustParse(fixtureProject))
 
 	const marker = "OBS-ACC-013-SECRET-MARKER-91c4"
 	const taskID = "fd000000-0000-4000-8000-000000000001"
 	const runID = "fe000000-0000-4000-8000-000000000001"
+	const invalidTaskID = "fd000000-0000-4000-8000-000000000002"
+	const invalidRunID = "fe000000-0000-4000-8000-000000000002"
 	base := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
 	f.h.SeedTask(testkit.TaskSeed{
 		ID: taskID, ProjectID: fixtureProject, Status: "review", ReviewPolicy: "required",
@@ -822,6 +881,18 @@ func TestAcceptanceACC013SecretsNeverInPayloadOrLogs(t *testing.T) {
 			"token":        marker,
 		},
 		CreatedAt: base,
+	})
+	// A second task with a non-canonical state triggers the reconcile Warn
+	// path; the test uses this non-secret state to prove that logs are
+	// captured and still contain no marker.
+	f.h.SeedTask(testkit.TaskSeed{
+		ID: invalidTaskID, ProjectID: fixtureProject, Status: "review",
+		ReviewPolicy: "required", Revision: 8, UpdatedAt: base.Add(time.Second),
+	})
+	f.seedRunWithGit(t, invalidRunID, invalidTaskID, 1, 7, "abc1234")
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: invalidTaskID, RunID: invalidRunID, Type: "task.reviewed",
+		Data: map[string]any{"status": "review"}, CreatedAt: base.Add(time.Second),
 	})
 	f.h.Exec(`UPDATE tasks SET instructions = $1,
 		acceptance_criteria = jsonb_build_array($1::text),
@@ -846,13 +917,32 @@ func TestAcceptanceACC013SecretsNeverInPayloadOrLogs(t *testing.T) {
 	if deliveries.Status != http.StatusOK {
 		t.Fatalf("GET deliveries = %d: %s", deliveries.Status, deliveries.Body)
 	}
+	var deliveryPage deliveryListPayload
+	decodeJSON(t, deliveries, &deliveryPage)
+	if len(deliveryPage.Deliveries) != 1 {
+		t.Fatalf("deliveries = %d, want 1", len(deliveryPage.Deliveries))
+	}
 	tasks := apiRequest(t, server, http.MethodGet, httpapi.TasksPath, token, "")
 	if tasks.Status != http.StatusOK {
 		t.Fatalf("GET tasks = %d: %s", tasks.Status, tasks.Body)
 	}
+	event := loadEvent(t, f.h, taskID)
+	claim := claimByEvent(t, server, token, "acc013-claim", event.EventID,
+		fullExpected(runID, fixtureHeadA))
+	if claim.Status != http.StatusOK {
+		t.Fatalf("claim = %d: %s", claim.Status, claim.Body)
+	}
+	ack := apiRequest(t, server, http.MethodPost,
+		httpapi.DeliveriesPath+"/"+deliveryPage.Deliveries[0].DeliveryID+"/ack", token,
+		`{"request_key":"acc013-ack"}`)
+	if ack.Status != http.StatusOK {
+		t.Fatalf("ack = %d: %s", ack.Status, ack.Body)
+	}
 	for name, payload := range map[string][]byte{
 		"deliveries response": deliveries.Body,
 		"tasks response":      tasks.Body,
+		"claim response":      claim.Body,
+		"ack response":        ack.Body,
 	} {
 		if bytes.Contains(payload, []byte(marker)) {
 			t.Fatalf("%s contains the secret marker: %s", name, payload)
@@ -901,6 +991,8 @@ func TestAcceptanceACC013SecretsNeverInPayloadOrLogs(t *testing.T) {
 		"observer.observer_deliveries",
 		"observer.observer_snapshot_items",
 		"observer.observer_audit",
+		"observer.observer_dispatch_claims",
+		"observer.observer_idempotency",
 	} {
 		var dump string
 		query := `SELECT coalesce(string_agg(row_to_json(t)::text, ' '), '') FROM ` + table + ` AS t`
@@ -912,11 +1004,25 @@ func TestAcceptanceACC013SecretsNeverInPayloadOrLogs(t *testing.T) {
 		}
 	}
 
-	if strings.Contains(logs.String(), marker) {
-		t.Fatalf("logs contain the secret marker: %s", logs.String())
+	if logs.Len() == 0 {
+		t.Fatal("expected log output")
 	}
-	if strings.Contains(logs.String(), token) {
-		t.Fatalf("logs contain the raw bearer token: %s", logs.String())
+	logText := logs.String()
+	for _, operation := range []string{
+		"observer admin operation",
+		"observer: skip a task state with no canonical event",
+		"observer api claim",
+		"observer api ack",
+	} {
+		if !strings.Contains(logText, operation) {
+			t.Fatalf("captured logs do not contain %q: %s", operation, logText)
+		}
+	}
+	if strings.Contains(logText, marker) {
+		t.Fatalf("logs contain the secret marker: %s", logText)
+	}
+	if strings.Contains(logText, token) {
+		t.Fatalf("logs contain the raw bearer token: %s", logText)
 	}
 }
 
@@ -1368,6 +1474,27 @@ func TestAcceptanceACC027ReviewedProvenance(t *testing.T) {
 		t.Fatalf("resulting_status = %v, want [done review]", statuses)
 	}
 
+	// A second task in review uses the canonical reviewed run for
+	// review_ready even when a later task.reviewed record has an approve/done
+	// resulting_status. This contrasts review vs done provenance explicitly.
+	const reviewTaskID = "f0000000-0000-4000-8000-000000000004"
+	const reviewRun = "f0000000-0000-4000-8000-000000000005"
+	const doneRecordRun = "f0000000-0000-4000-8000-000000000006"
+	f.h.SeedTask(testkit.TaskSeed{
+		ID: reviewTaskID, ProjectID: fixtureProject, Status: "review", ReviewPolicy: "required",
+		UpdatedAt: base.Add(2 * time.Minute),
+	})
+	f.seedRunWithGit(t, reviewRun, reviewTaskID, 2, 5, fixtureHeadA)
+	f.seedRunWithGit(t, doneRecordRun, reviewTaskID, 1, 3, fixtureHeadB)
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: reviewTaskID, RunID: reviewRun, Type: "task.reviewed",
+		Data: map[string]any{"status": "review"}, CreatedAt: base.Add(time.Second),
+	})
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: reviewTaskID, RunID: doneRecordRun, Type: "task.reviewed",
+		Data: map[string]any{"status": "done"}, CreatedAt: base.Add(2 * time.Second),
+	})
+
 	engine := reconcile.New(f.h.Pool, reconcile.Options{Schema: "public", BatchSize: 10})
 	if _, err := engine.Reconcile(ctx); err != nil {
 		t.Fatalf("Reconcile(): %v", err)
@@ -1390,6 +1517,43 @@ func TestAcceptanceACC027ReviewedProvenance(t *testing.T) {
 	wantID := uuid.NewSHA1(events.Namespace, []byte(wantKey))
 	if event.EventID != wantID.String() {
 		t.Fatalf("event_id = %s, want UUIDv5 of event_key %s", event.EventID, wantID)
+	}
+
+	reviewEvent := loadEvent(t, f.h, reviewTaskID)
+	wantReviewKey := reviewTaskID + "|" + reviewRun + "|review|" + fixtureHeadA + "|5"
+	if reviewEvent.EventType != "review_ready" || reviewEvent.EventKey != wantReviewKey {
+		t.Fatalf("review event = %s/%q, want review_ready/%q",
+			reviewEvent.EventType, reviewEvent.EventKey, wantReviewKey)
+	}
+	if reviewEvent.RunID == nil || *reviewEvent.RunID != reviewRun {
+		t.Fatalf("review provenance run_id = %v, want canonical run %s", reviewEvent.RunID, reviewRun)
+	}
+	if reviewEvent.HeadCommit == nil || *reviewEvent.HeadCommit != fixtureHeadA {
+		t.Fatalf("review head_commit = %v, want %s", reviewEvent.HeadCommit, fixtureHeadA)
+	}
+	var reviewStatuses []string
+	reviewRows, err := f.h.Pool.Query(ctx, `
+		SELECT resulting_status FROM observer_event_metadata
+		WHERE task_id = $1 ORDER BY source_cursor`, reviewTaskID)
+	if err != nil {
+		t.Fatalf("read review resulting_status: %v", err)
+	}
+	for reviewRows.Next() {
+		var status *string
+		if err := reviewRows.Scan(&status); err != nil {
+			reviewRows.Close()
+			t.Fatalf("scan review resulting_status: %v", err)
+		}
+		if status != nil {
+			reviewStatuses = append(reviewStatuses, *status)
+		}
+	}
+	reviewRows.Close()
+	if err := reviewRows.Err(); err != nil {
+		t.Fatalf("iterate review resulting_status: %v", err)
+	}
+	if strings.Join(reviewStatuses, ",") != "review,done" {
+		t.Fatalf("review resulting_status = %v, want [review done]", reviewStatuses)
 	}
 }
 
