@@ -19,6 +19,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/observer/config"
 	"github.com/taskmesh/taskmesh/internal/observer/dispatch"
 	"github.com/taskmesh/taskmesh/internal/observer/httpapi"
+	obsmetrics "github.com/taskmesh/taskmesh/internal/observer/metrics"
 	observerMigrate "github.com/taskmesh/taskmesh/internal/observer/migrate"
 	"github.com/taskmesh/taskmesh/internal/observer/reconcile"
 	"github.com/taskmesh/taskmesh/internal/observer/snapshots"
@@ -33,6 +34,7 @@ type App struct {
 	public       *tserver.Server
 	admin        *tserver.Server
 	poller       *reconcile.Engine
+	metrics      *obsmetrics.Metrics
 	pollInterval time.Duration
 	logger       *slog.Logger
 }
@@ -64,6 +66,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 		TaskMeshSchema: cfg.Database.TaskMeshSchema,
 		Timeout:        cfg.Database.ConnectTimeout,
 	}
+	metrics := obsmetrics.New(pool, cfg.Database.TaskMeshSchema, cfg.Database.ConnectTimeout)
 
 	authStore := auth.NewStore(pool).WithLogger(logger)
 	apiStore := obspostgres.NewAPI(pool, cfg.Database.TaskMeshSchema)
@@ -96,6 +99,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 			IPRateLimiter: ipLimiter,
 			BodyLimit:     cfg.API.BodyLimitBytes,
 			Logger:        logger,
+			Metrics:       metrics,
 		}),
 		Logger:          logger,
 		ReadTimeout:     cfg.HTTP.ReadTimeout,
@@ -105,7 +109,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 	}
 	admin := &tserver.Server{
 		ListenAddr:      cfg.HTTP.AdminAddr,
-		Handler:         httpapi.NewReadyHandler(readiness),
+		Handler:         httpapi.NewAdminHandler(readiness, metrics.Handler()),
 		Logger:          logger,
 		ReadTimeout:     cfg.HTTP.ReadTimeout,
 		WriteTimeout:    cfg.HTTP.WriteTimeout,
@@ -124,6 +128,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 		public:       public,
 		admin:        admin,
 		poller:       poller,
+		metrics:      metrics,
 		pollInterval: cfg.Poll.Interval,
 		logger:       logger,
 	}, nil
@@ -202,7 +207,11 @@ func (a *App) pollOnce(ctx context.Context) {
 	if a.poller == nil {
 		return
 	}
+	started := time.Now()
 	result, err := a.poller.Poll(ctx)
+	if a.metrics != nil {
+		a.metrics.ObservePollDuration(time.Since(started))
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return

@@ -99,12 +99,24 @@ taskmesh-admin agent --dsn "$DSN" --project alpha --name managed-runner \
 
 ### 4.1. Роли PostgreSQL для observer
 
+Полный эксплуатационный runbook observer'а: установка, служба, Caddy, metrics,
+backup и restore — в [docs/OBSERVER.md](OBSERVER.md).
+
 Если на стенде работает `taskmesh-observer`, сначала провижинятся роли БД.
 Порядок: роли → миграция views TaskMesh → миграция схемы observer → запуск
 службы.
 
+Загрузите параметры подключения из файла с правами `0600` по
+[docs/OBSERVER.md](OBSERVER.md), §2.1. Не передавайте пароль аргументом
+командной строки.
+
 ```bash
-psql "$DSN" -v ON_ERROR_STOP=1 -f deploy/observer/provision_roles.sql
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql -v ON_ERROR_STOP=1 -f deploy/observer/provision_roles.sql
+'
 ```
 
 Скрипт создаёт роли `taskmesh_observer_migrator` и `taskmesh_observer`, если их
@@ -143,9 +155,20 @@ Views используют `security_invoker` и требуют PostgreSQL 15+; 
 провижининга создаёт роль в состоянии `NOLOGIN`, а без `LOGIN` подключение не
 откроется и `CREATE SCHEMA observer` не пройдёт.
 
+Храните строку подключения в отдельном файле с правами `0600`/`0640` (см.
+[docs/OBSERVER.md](OBSERVER.md), §2.1 и §4). Файл должен принадлежать
+`root:taskmesh-observer` с правами `0640` или
+`taskmesh-observer:taskmesh-observer` с правами `0600`. Иначе пользователь
+`taskmesh-observer` его не прочитает. Загрузите файл в окружение до запуска
+команды.
+
 ```bash
-sudo -u taskmesh env TASKMESH_OBSERVER_MIGRATE_DSN="$OBSERVER_MIGRATE_DSN" \
-  taskmesh-observer migrate
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer-migrate.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer migrate
+'
 ```
 
 Runtime (`taskmesh-observer serve`) миграции не применяет. Runtime открывает
@@ -178,28 +201,79 @@ runtime-роли. Секрет задают только через окруже
 Bootstrap создаёт consumer, project allowlist и subscriptions и один раз
 печатает сырой токен:
 
+Храните admin-секрет в отдельном файле с правами `0600`/`0640`. Файл должен
+принадлежать `root:taskmesh-observer` с правами `0640` или
+`taskmesh-observer:taskmesh-observer` с правами `0600`. Иначе пользователь
+`taskmesh-observer` его не прочитает. Загрузите runtime-файл и файл секрета в
+окружение до запуска команды (см. [docs/OBSERVER.md](OBSERVER.md), §2.1 и
+§6).
+
 ```bash
-sudo -u taskmesh env \
-  TASKMESH_OBSERVER_DATABASE_DSN="$OBSERVER_DSN" \
-  TASKMESH_OBSERVER_ADMIN_SECRET="$OBSERVER_ADMIN_SECRET" \
-  taskmesh-observer admin bootstrap \
-    --name opencode-plugin \
-    --project "$PROJECT_ID" \
-    --subscription "$PROJECT_ID:review_ready,failed,blocked,cancelled"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin bootstrap \
+  --name opencode-plugin \
+  --project "$1" \
+  --subscription "$1:review_ready,failed,blocked,cancelled"
+' -- "$PROJECT_ID"
 ```
 
 Токен сохраняют в файл с правами `0600`. Повторно CLI его не покажет.
 
-Остальные команды:
+Остальные команды используйте в полном виде с тем же префиксом загрузки
+runtime-файла и файла admin-секрета. Позиционные аргументы передаются после
+`--`, а внутри `bash -c` используются `"$1"` и `"$2"`.
 
 ```bash
-taskmesh-observer admin rotate-token --consumer-id "$CONSUMER_ID"
-taskmesh-observer admin revoke       --consumer-id "$CONSUMER_ID"
-taskmesh-observer admin allowlist add    --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID"
-taskmesh-observer admin allowlist remove --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID"
-taskmesh-observer admin subscription add    --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID" \
-  --event-types review_ready,done
-taskmesh-observer admin subscription remove --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin rotate-token --consumer-id "$1"
+' -- "$CONSUMER_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin revoke --consumer-id "$1"
+' -- "$CONSUMER_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin allowlist add \
+  --consumer-id "$1" --project "$2"
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin allowlist remove \
+  --consumer-id "$1" --project "$2"
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin subscription add \
+  --consumer-id "$1" --project "$2" --event-types review_ready,done
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin subscription remove \
+  --consumer-id "$1" --project "$2"
+' -- "$CONSUMER_ID" "$PROJECT_ID"
 ```
 
 `rotate-token` выдаёт новый токен и сразу инвалидирует старый. `revoke`
@@ -240,6 +314,12 @@ JSON. Токен печатают только `bootstrap` и `rotate-token`, р
 IP-лимит считается по `RemoteAddr` и не доверяет `X-Forwarded-For`. Лимит
 применяется до проверки bearer token, поэтому перебор токенов не создаёт
 нагрузку на БД. `GET /v1/observer/healthz` IP-лимитом не покрыт.
+
+Readiness `/readyz` и metrics `/metrics` отдаются только на loopback admin
+listener `TASKMESH_OBSERVER_ADMIN_ADDR`. Публичный listener возвращает `404` на
+эти пути. Отдельный Caddy vhost находится в `deploy/Caddyfile.observer`, unit
+службы — в `deploy/taskmesh-observer.service`, пример окружения — в
+`deploy/observer/taskmesh-observer.env.example`.
 
 ## 5. Обратный прокси
 

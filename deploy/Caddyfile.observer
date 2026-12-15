@@ -1,0 +1,52 @@
+# Separate Caddy vhost for the TaskMesh observer consumer API (DEP-OBS-003,
+# OBSSEC-004, ACC-OBS-021).
+#
+# Connect this file to the existing Caddy configuration on the host, for
+# example by copying the two site blocks into the main Caddyfile, or by
+# importing this file from it:
+#
+#   import /etc/caddy/conf.d/observer.caddy
+#
+# The global options block (ACME e-mail and storage) stays in the main
+# Caddyfile, because Caddy allows only one global options block. Set
+# OBSERVER_DOMAIN in the environment of the Caddy service before reload.
+#
+# The backend listens on loopback only. The administrative listener
+# 127.0.0.1:9091 (readiness and metrics) is intentionally never proxied and
+# must not be published outside the host.
+
+{$OBSERVER_DOMAIN} {
+	encode zstd gzip
+
+	reverse_proxy 127.0.0.1:8091
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+	}
+}
+
+# Plain HTTP to the observer API is rejected and never proxied.
+#
+# Caddy enables ACME HTTP-01 and TLS-ALPN-01 challenges by default and falls
+# back between them. Automatic HTTPS does not override explicit configuration,
+# so this host-matched site block handles plain HTTP requests for the domain
+# without reverse_proxy. Recent Caddy releases handle the ACME HTTP-01 path
+# separately before user-defined handlers, but the Caddy documentation does
+# not guarantee that route order for every version. Mandatory contour checks
+# before rollout: certificate issuance succeeds, an ordinary http:// request
+# gets 403 and is not proxied, https:// works, and an ACME challenge request
+# to /.well-known/acme-challenge/ does not get 403. If the installed Caddy
+# version returns 403 for the challenge, add this block to the HTTPS vhost
+# above (the global options block stays in the main Caddyfile), then repeat
+# caddy validate and the certificate check. disable_http_challenge requires
+# Caddy 2.7 or newer:
+#
+#   tls {
+#       issuer acme {
+#           disable_http_challenge
+#       }
+#   }
+http://{$OBSERVER_DOMAIN} {
+	respond "HTTPS is required" 403
+}

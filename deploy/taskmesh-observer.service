@@ -1,0 +1,49 @@
+# Systemd unit of the TaskMesh observer runtime (DEP-OBS-001, DEP-OBS-002).
+#
+# The service runs under its own unprivileged user. Configuration and secrets
+# live only in the environment file with mode 0600, owned by taskmesh-observer;
+# the unit never carries a token, DSN or password.
+#
+# The runtime does not apply migrations. Apply them with the separate
+# "taskmesh-observer migrate" command before starting or upgrading the service
+# (DEP-OBS-004, DEP-OBS-005).
+[Unit]
+Description=TaskMesh observer
+# network-online.target is a weak ordering dependency only. PostgreSQL may run
+# in Docker on the same host or on a separate host; a hard Requires= on
+# docker.service would break a standalone observer host. The service retries
+# through Restart=always until the database is reachable.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=taskmesh-observer
+Group=taskmesh-observer
+WorkingDirectory=/var/lib/taskmesh-observer
+# systemd creates /var/lib/taskmesh-observer with the service owner and mode
+# 0750 even on a fresh host; ReadWritePaths keeps it writable under
+# ProtectSystem=strict.
+StateDirectory=taskmesh-observer
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/taskmesh-observer
+EnvironmentFile=/etc/taskmesh/taskmesh-observer.env
+ExecStart=/opt/taskmesh/bin/taskmesh-observer serve
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
