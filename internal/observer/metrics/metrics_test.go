@@ -51,13 +51,46 @@ func TestWriteExpositionIncludesAllMetrics(t *testing.T) {
 			t.Errorf("exposition is missing %q\n%s", want, output)
 		}
 	}
-	if strings.Contains(output, `\r`) || strings.ContainsRune(output, '\r') {
-		t.Errorf("exposition contains an invalid carriage return escape or byte:\n%q", output)
+	if strings.ContainsRune(output, '\r') {
+		t.Errorf("exposition contains a raw carriage return byte:\n%q", output)
 	}
 	for _, line := range strings.Split(output, "\n") {
 		if strings.HasPrefix(line, "observer_") && !strings.Contains(line, " ") {
 			t.Errorf("metric line has no value: %q", line)
 		}
+	}
+}
+
+func TestEscapeLabel(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"a\rb", "a b"},
+		{"a\\rb", `a\\rb`},
+		{"a\"b", `a\"b`},
+		{"a\nb", `a\nb`},
+		{"a\\b", `a\\b`},
+	}
+	for _, tc := range cases {
+		if got := escapeLabel(tc.input); got != tc.want {
+			t.Errorf("escapeLabel(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+
+	m := New(nil, "public", time.Second)
+	var buffer bytes.Buffer
+	m.write(&buffer, GaugeValues{Pending: []PendingDelivery{{
+		ConsumerID: "literal\\r",
+		ProjectID:  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		Count:      1,
+	}}})
+	output := buffer.String()
+	if !strings.Contains(output, `consumer_id="literal\\r"`) {
+		t.Fatalf("literal backslash-r label is broken:\n%s", output)
+	}
+	if strings.ContainsRune(output, '\r') {
+		t.Fatalf("output contains a raw carriage return:\n%q", output)
 	}
 }
 

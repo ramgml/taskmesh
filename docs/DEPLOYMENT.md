@@ -156,15 +156,18 @@ Views используют `security_invoker` и требуют PostgreSQL 15+; 
 откроется и `CREATE SCHEMA observer` не пройдёт.
 
 Храните строку подключения в отдельном файле с правами `0600`/`0640` (см.
-[docs/OBSERVER.md](OBSERVER.md), §2.1 и §4). Загрузите её в окружение до
-запуска команды.
+[docs/OBSERVER.md](OBSERVER.md), §2.1 и §4). Файл должен принадлежать
+`root:taskmesh-observer` с правами `0640` или
+`taskmesh-observer:taskmesh-observer` с правами `0600`. Иначе пользователь
+`taskmesh-observer` его не прочитает. Загрузите файл в окружение до запуска
+команды.
 
 ```bash
 sudo -u taskmesh-observer bash -c '
 set -a
 . /etc/taskmesh/taskmesh-observer-migrate.env
 set +a
-exec taskmesh-observer migrate
+exec /opt/taskmesh/bin/taskmesh-observer migrate
 '
 ```
 
@@ -198,9 +201,12 @@ runtime-роли. Секрет задают только через окруже
 Bootstrap создаёт consumer, project allowlist и subscriptions и один раз
 печатает сырой токен:
 
-Храните admin-секрет в отдельном файле с правами `0600`/`0640`. Загрузите
-runtime-файл и файл секрета в окружение до запуска команды (см.
-[docs/OBSERVER.md](OBSERVER.md), §2.1 и §6).
+Храните admin-секрет в отдельном файле с правами `0600`/`0640`. Файл должен
+принадлежать `root:taskmesh-observer` с правами `0640` или
+`taskmesh-observer:taskmesh-observer` с правами `0600`. Иначе пользователь
+`taskmesh-observer` его не прочитает. Загрузите runtime-файл и файл секрета в
+окружение до запуска команды (см. [docs/OBSERVER.md](OBSERVER.md), §2.1 и
+§6).
 
 ```bash
 sudo -u taskmesh-observer bash -c '
@@ -208,7 +214,7 @@ set -a
 . /etc/taskmesh/taskmesh-observer.env
 . /etc/taskmesh/taskmesh-observer-admin.env
 set +a
-exec taskmesh-observer admin bootstrap \
+exec /opt/taskmesh/bin/taskmesh-observer admin bootstrap \
   --name opencode-plugin \
   --project "$1" \
   --subscription "$1:review_ready,failed,blocked,cancelled"
@@ -217,18 +223,57 @@ exec taskmesh-observer admin bootstrap \
 
 Токен сохраняют в файл с правами `0600`. Повторно CLI его не покажет.
 
-Остальные команды запускайте с тем же префиксом `sudo -u taskmesh-observer
-bash -c '...' -- ...`, который загружает runtime-файл и файл admin-секрета.
-Ниже показан только хвост команды.
+Остальные команды используйте в полном виде с тем же префиксом загрузки
+runtime-файла и файла admin-секрета. Позиционные аргументы передаются после
+`--`, а внутри `bash -c` используются `"$1"` и `"$2"`.
 
 ```bash
-taskmesh-observer admin rotate-token --consumer-id "$CONSUMER_ID"
-taskmesh-observer admin revoke       --consumer-id "$CONSUMER_ID"
-taskmesh-observer admin allowlist add    --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID"
-taskmesh-observer admin allowlist remove --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID"
-taskmesh-observer admin subscription add    --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID" \
-  --event-types review_ready,done
-taskmesh-observer admin subscription remove --consumer-id "$CONSUMER_ID" --project "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin rotate-token --consumer-id "$1"
+' -- "$CONSUMER_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin revoke --consumer-id "$1"
+' -- "$CONSUMER_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin allowlist add \
+  --consumer-id "$1" --project "$2"
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin allowlist remove \
+  --consumer-id "$1" --project "$2"
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin subscription add \
+  --consumer-id "$1" --project "$2" --event-types review_ready,done
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin subscription remove \
+  --consumer-id "$1" --project "$2"
+' -- "$CONSUMER_ID" "$PROJECT_ID"
 ```
 
 `rotate-token` выдаёт новый токен и сразу инвалидирует старый. `revoke`

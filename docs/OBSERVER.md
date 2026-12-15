@@ -398,19 +398,19 @@ challenge HTTP-01 и TLS-ALPN-01. Caddy выбирает один из дост�
 Поэтому проверьте вашу версию Caddy на контуре.
 
 Если ACME-запрос получает `403` от vhost, переключите HTTPS-vhost на
-TLS-ALPN-01. Добавьте блок `tls` в HTTPS-vhost (не в глобальный блок опций):
+TLS-ALPN-01. Вставьте только блок `tls` внутрь существующего HTTPS-vhost.
+Не заменяйте весь vhost: `encode` и `header` с HSTS и
+`X-Content-Type-Options` должны остаться.
 
 ```caddyfile
-{$OBSERVER_DOMAIN} {
-	tls {
-		issuer acme {
-			disable_http_challenge
-		}
+tls {
+	issuer acme {
+		disable_http_challenge
 	}
-	reverse_proxy 127.0.0.1:8091
 }
 ```
 
+Директива `disable_http_challenge` требует Caddy версии 2.7 или новее.
 Глобальный блок опций с ACME e-mail и storage остаётся в основном Caddyfile.
 После изменения повторите `caddy validate` и проверку сертификата.
 
@@ -619,10 +619,12 @@ exec make restore BACKUP=/var/backups/taskmesh/<метка>
 Запускайте команду из корня репозитория. Тот же результат даёт прямой вызов
 `./scripts/restore.sh /var/backups/taskmesh/<метка>` с тем же окружением.
 
-Верните владельца схемы и всех её объектов. `ALTER ... OWNER TO` требует
-суперпользователя или членства в роли `taskmesh_observer_migrator`. При
-необходимости выдайте членство от суперпользователя:
-`GRANT taskmesh_observer_migrator TO taskmesh;`.
+Верните владельца схемы и всех её объектов. Выполните этот блок от
+суперпользователя PostgreSQL. Альтернатива: суперпользователь выдаёт
+членство командой `GRANT taskmesh_observer_migrator TO taskmesh;`, после чего
+блок может выполнять пользователь `taskmesh`. Без суперпользователя и без
+членства в `taskmesh_observer_migrator` команда `ALTER ... OWNER TO` откажет
+с ошибкой прав.
 
 Этот блок возвращает владельца схемы, таблиц, секвенций, views и
 materialized views. Владелец индексов совпадает с владельцем таблицы.

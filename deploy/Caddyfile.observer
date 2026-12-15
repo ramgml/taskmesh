@@ -39,7 +39,8 @@
 # to /.well-known/acme-challenge/ does not get 403. If the installed Caddy
 # version returns 403 for the challenge, add this block to the HTTPS vhost
 # above (the global options block stays in the main Caddyfile), then repeat
-# caddy validate and the certificate check:
+# caddy validate and the certificate check. disable_http_challenge requires
+# Caddy 2.7 or newer:
 #
 #   tls {
 #       issuer acme {
