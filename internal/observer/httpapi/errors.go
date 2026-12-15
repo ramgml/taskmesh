@@ -59,8 +59,20 @@ func statusForCode(code string) int {
 	}
 }
 
+// errorRecorder is implemented by the per-request metrics response writer.
+type errorRecorder interface {
+	recordAPIError(code string)
+	recordClaimConflict()
+}
+
 // writeError writes the envelope with the HTTP status of the code.
 func writeError(w http.ResponseWriter, code, message string, details map[string]any) {
+	if recorder, ok := w.(errorRecorder); ok {
+		recorder.recordAPIError(code)
+		if code == codeAlreadyClaimed {
+			recorder.recordClaimConflict()
+		}
+	}
 	writeJSON(w, statusForCode(code), apiError{Code: code, Message: message, Details: details})
 }
 

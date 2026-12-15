@@ -44,6 +44,14 @@ type DeliveryStore interface {
 		deliveryID, requestKey, fingerprint string) (obspostgres.AckResult, error)
 }
 
+// Metrics records bounded observer counters. Nil disables recording.
+type Metrics interface {
+	// RecordAPIError counts one consumer API error response by code.
+	RecordAPIError(code string)
+	// RecordClaimConflict counts one already_claimed response.
+	RecordClaimConflict()
+}
+
 // PublicOptions configures the public listener handler.
 type PublicOptions struct {
 	// Auth is required for every protected endpoint.
@@ -64,6 +72,27 @@ type PublicOptions struct {
 	BodyLimit int64
 	// Logger receives redacted operation logs. Nil disables logging.
 	Logger *slog.Logger
+	// Metrics records error and conflict counters. Nil disables recording.
+	Metrics Metrics
+}
+
+// metricsWriter exposes the error hook of writeError without a global
+// variable, so every error response increments observer_api_errors_total.
+type metricsWriter struct {
+	http.ResponseWriter
+	metrics Metrics
+}
+
+func (w *metricsWriter) recordAPIError(code string) {
+	if w.metrics != nil {
+		w.metrics.RecordAPIError(code)
+	}
+}
+
+func (w *metricsWriter) recordClaimConflict() {
+	if w.metrics != nil {
+		w.metrics.RecordClaimConflict()
+	}
 }
 
 type handler struct {
@@ -91,7 +120,13 @@ func NewPublicHandler(opts PublicOptions) http.Handler {
 	mux.HandleFunc(DispatchesPath+"/{id}/release", h.authenticated(h.release))
 	mux.HandleFunc(DispatchesPath+"/{id}/complete", h.authenticated(h.complete))
 	mux.HandleFunc("/", h.notFound)
-	return h.limitBody(mux)
+	base := h.limitBody(mux)
+	if opts.Metrics == nil {
+		return base
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base.ServeHTTP(&metricsWriter{ResponseWriter: w, metrics: opts.Metrics}, r)
+	})
 }
 
 func (h *handler) notFound(w http.ResponseWriter, _ *http.Request) {

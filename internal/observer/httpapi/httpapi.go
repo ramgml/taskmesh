@@ -23,6 +23,8 @@ const (
 	HealthPath = "/v1/observer/healthz"
 	// ReadyPath is the readiness probe of the administrative listener.
 	ReadyPath = "/readyz"
+	// MetricsPath is the Prometheus endpoint of the administrative listener.
+	MetricsPath = "/metrics"
 	// TasksPath is the versioned task snapshot endpoint.
 	TasksPath = "/v1/observer/tasks"
 	// DeliveriesPath is the delivery list endpoint.
@@ -48,6 +50,13 @@ type Readiness struct {
 
 // NewReadyHandler builds the administrative readiness handler.
 func NewReadyHandler(readiness Readiness) http.Handler {
+	return NewAdminHandler(readiness, nil)
+}
+
+// NewAdminHandler builds the administrative handler: readiness and the
+// optional Prometheus metrics endpoint. Both live only on the loopback admin
+// listener and are never mounted on the public listener (RET-003, RET-004).
+func NewAdminHandler(readiness Readiness, metricsHandler http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+ReadyPath, func(w http.ResponseWriter, r *http.Request) {
 		reason, ok := readiness.check(r.Context())
@@ -60,6 +69,9 @@ func NewReadyHandler(readiness Readiness) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
+	if metricsHandler != nil {
+		mux.Handle("GET "+MetricsPath, metricsHandler)
+	}
 	return mux
 }
 
