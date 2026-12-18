@@ -102,7 +102,7 @@ func (a *Agent) RunOnce(ctx context.Context) error {
 func (a *Agent) step(ctx context.Context) (bool, error) {
 	requestKey := fmt.Sprintf("runner-%d-%s", time.Now().UnixNano(), randomSuffix())
 
-	claim, err := a.client.claimNext(ctx, requestKey, []string{"managed"})
+	claim, err := a.client.claimNext(ctx, requestKey, []string{"managed"}, a.cfg.ClaimCapabilities)
 	if err != nil {
 		return false, err
 	}

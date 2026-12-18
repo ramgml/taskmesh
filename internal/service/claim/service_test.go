@@ -77,6 +77,31 @@ func (f *fixture) createAgent(t *testing.T, name string) domain.AgentID {
 	return agent.ID
 }
 
+// principalWithCapabilities stores an agent with the given capabilities
+// and returns its principal.
+func (f *fixture) principalWithCapabilities(t *testing.T, name string,
+	capabilities []domain.Capability) *auth.Principal {
+	t.Helper()
+	store := pgauth.NewStore(f.harness.Pool)
+	agent, err := store.CreateAgent(context.Background(), domain.Agent{
+		ProjectID:    f.principal.ProjectID,
+		Name:         name,
+		Scopes:       []domain.Scope{domain.ScopeTasksRead, domain.ScopeTasksExecute},
+		Capabilities: capabilities,
+		TokenHash:    name + "-hash",
+	})
+	if err != nil {
+		t.Fatalf("CreateAgent %s: %v", name, err)
+	}
+	return &auth.Principal{
+		AgentID:      agent.ID,
+		ProjectID:    agent.ProjectID,
+		Name:         agent.Name,
+		Scopes:       agent.Scopes,
+		Capabilities: agent.Capabilities,
+	}
+}
+
 // createTask stores a task through the task service.
 func (f *fixture) createTask(t *testing.T, req tasks.CreateRequest) domain.Task {
 	t.Helper()
@@ -422,6 +447,57 @@ func TestClaimNextSkipsIncompatibleCandidates(t *testing.T) {
 	}
 	if result.Task.ID != available.ID {
 		t.Fatalf("claimed task = %s, want %s", result.Task.ID, available.ID)
+	}
+}
+
+// TestClaimNextRoleCapabilities verifies that a role capability routes a
+// task to the runner that holds the role: a worker must not claim a tester
+// task and vice versa, while the holder of the role claims its own task.
+func TestClaimNextRoleCapabilities(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// The fixture principal holds only http. Give it the worker role in a
+	// second principal built from a dedicated agent, and a tester agent
+	// with the tester role: the store keeps capabilities per agent.
+	workerPrincipal := f.principalWithCapabilities(t, "role-worker",
+		[]domain.Capability{domain.CapabilityManagedExecution, domain.CapabilityWorker})
+	testerPrincipal := f.principalWithCapabilities(t, "role-tester",
+		[]domain.Capability{domain.CapabilityManagedExecution, domain.CapabilityTester})
+
+	testerTask := f.createTask(t, tasks.CreateRequest{
+		Title:                "verify",
+		ExecutionPolicy:      domain.ExecutionPolicyManaged,
+		RequiredCapabilities: []domain.Capability{domain.CapabilityManagedExecution, domain.CapabilityTester},
+	})
+	workerTask := f.createTask(t, tasks.CreateRequest{
+		Title:                "implement",
+		ExecutionPolicy:      domain.ExecutionPolicyManaged,
+		RequiredCapabilities: []domain.Capability{domain.CapabilityManagedExecution, domain.CapabilityWorker},
+	})
+
+	// The worker takes its own task, not the tester task.
+	result, err := f.service.ClaimNext(ctx, workerPrincipal, claim.Request{
+		ExecutionPolicies:    []domain.ExecutionPolicy{domain.ExecutionPolicyManaged},
+		RequiredCapabilities: []domain.Capability{domain.CapabilityManagedExecution, domain.CapabilityWorker},
+	})
+	if err != nil {
+		t.Fatalf("worker ClaimNext: %v", err)
+	}
+	if !result.Claimed || result.Task.ID != workerTask.ID {
+		t.Fatalf("worker must claim the worker task, got claimed=%v task=%v reason=%s", result.Claimed, result.Task, result.Reason)
+	}
+
+	// The tester takes its own task, not a worker one (already claimed).
+	result, err = f.service.ClaimNext(ctx, testerPrincipal, claim.Request{
+		ExecutionPolicies:    []domain.ExecutionPolicy{domain.ExecutionPolicyManaged},
+		RequiredCapabilities: []domain.Capability{domain.CapabilityManagedExecution, domain.CapabilityTester},
+	})
+	if err != nil {
+		t.Fatalf("tester ClaimNext: %v", err)
+	}
+	if !result.Claimed || result.Task.ID != testerTask.ID {
+		t.Fatalf("tester must claim the tester task, got claimed=%v task=%v reason=%s", result.Claimed, result.Task, result.Reason)
 	}
 }
 
