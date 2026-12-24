@@ -92,6 +92,7 @@ LOG="${WORKSPACE}/agent.log"
 COMMIT_WORK() {
   if [[ -d .git ]]; then
     git add -A >/dev/null 2>&1 || true
+    git reset -q -- agent.log report.md task.json >/dev/null 2>&1 || true
     git -c user.name=taskmesh-runner -c user.email=runner@taskmesh \
       commit -q -m "taskmesh: the work of the agent" >/dev/null 2>&1 || true
   fi

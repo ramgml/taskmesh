@@ -10,6 +10,64 @@ import (
 )
 
 // gitInit creates a repository with one commit.
+// TestCommitWorkspaceExcludesIgnoredDiagnostics checks that an ignored
+// agent.log does not break the commit of the workspace.
+func TestCommitWorkspaceExcludesIgnoredDiagnostics(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	workspace := filepath.Join(root, "workspace")
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitInit(t, source)
+	if err := os.WriteFile(filepath.Join(source, ".gitignore"), []byte("*.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCommit(t, source, "base.txt", "base\n", "the base commit")
+	clone := exec.Command("git", "clone", "-q", "file://"+source, workspace)
+	if output, err := clone.CombinedOutput(); err != nil {
+		t.Fatalf("the clone failed: %v: %s", err, output)
+	}
+	for name, content := range map[string]string{
+		"work.txt":  "work\n",
+		"agent.log": "log\n",
+		"report.md": "report\n",
+		"task.json": "{}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(workspace, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agent := &Agent{}
+	head, err := agent.commitWorkspace(context.Background(), workspace, claimResult{
+		Task: taskPayload{ID: "task-1", Title: "the task"},
+		Run:  runPayload{ID: "run-1"},
+	}, true)
+	if err != nil {
+		t.Fatalf("the workspace is not committed: %v", err)
+	}
+	files := exec.Command("git", "show", "--name-only", "--pretty=format:", head)
+	files.Dir = workspace
+	output, err := files.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the files of the commit are not read: %v: %s", err, output)
+	}
+	for _, name := range []string{"agent.log", "report.md", "task.json"} {
+		if strings.Contains(string(output), name) {
+			t.Fatalf("the diagnostics %s are in the commit: %s", name, output)
+		}
+	}
+	if !strings.Contains(string(output), "work.txt") {
+		t.Fatalf("the work of the task is not in the commit: %s", output)
+	}
+}
+
 func gitInit(t *testing.T, directory string) {
 	t.Helper()
 	commands := [][]string{

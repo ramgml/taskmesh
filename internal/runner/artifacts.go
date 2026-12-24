@@ -158,7 +158,7 @@ func workspaceArchive(workspace string) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("runner: open the file: %w", err)
 		}
-		if _, err := io.Copy(archive, file); err != nil {
+		if _, err := io.CopyN(archive, file, entry.info.Size()); err != nil {
 			_ = file.Close()
 			return nil, fmt.Errorf("runner: copy the file: %w", err)
 		}
