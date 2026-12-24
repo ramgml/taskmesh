@@ -527,6 +527,12 @@ func (a *Agent) command(ctx context.Context, workspace string,
 			}
 			sandbox = append(sandbox, "--bind", path, path)
 		}
+		// The executor is an agent with a shell tool: its temporary files
+		// go to /tmp. A private tmpfs keeps /tmp writable without sharing
+		// the host directory between runs, and it is mounted after the
+		// read only root and the configured binds so that a configured
+		// path cannot replace it.
+		sandbox = append(sandbox, "--tmpfs", "/tmp")
 		if a.cfg.PublishRemote != "" || a.cfg.SandboxShareNetwork {
 			// The publication and the model API need the network, so the
 			// network stays shared. Every other namespace stays isolated.

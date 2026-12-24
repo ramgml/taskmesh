@@ -46,6 +46,16 @@ func TestSandboxKeepsTheDevicesOfTheSandbox(t *testing.T) {
 		t.Fatalf("the devices of the sandbox have to be mounted after the root "+
 			"of the host: %s", arguments)
 	}
+	// The shell tool of the executor writes large output to /tmp. A private
+	// tmpfs keeps it writable without exposing the host /tmp to the run.
+	tmpIndex := strings.Index(arguments, "--tmpfs /tmp")
+	if tmpIndex < 0 {
+		t.Fatalf("the sandbox has to mount a writable /tmp: %s", arguments)
+	}
+	if tmpIndex < rootIndex {
+		t.Fatalf("the tmpfs of the sandbox has to be mounted after the root "+
+			"of the host: %s", arguments)
+	}
 
 	// The mount point of the workspace exists before the sandbox starts: a
 	// directory cannot be mounted onto itself.
