@@ -247,6 +247,8 @@ MVP-политика изменения задачи:
 
 `PATCH` MUST принимать `expected_revision` и request key и MUST NOT напрямую изменять `status`, `current_run_id`, fencing или locks. Состояние меняется только специализированными командами.
 
+`base_commit` задачи MAY быть явно переведён на `head_commit` salvaged-прогона только административной командой `taskmesh-admin advance-base` по правилам GIT-002. Она требует `expected_revision` и `request_key`, отклоняет задачу в `running` и `review` с `invalid_state` и пишет audit-событие `task.base_advanced`. Обычный `PATCH` сохраняет прежнее поведение.
+
 ### 9.2. Иерархия и подзадачи
 
 `parent_task_id` выражает декомпозицию, но не заменяет dependencies и не меняет readiness родителя автоматически. MCP `task_create_subtask` и REST subtask endpoint создают обычную Task с `parent_task_id`; блокировка выполнения оформляется отдельными dependencies.
@@ -973,6 +975,15 @@ Claim Git-задачи выделяет уникальный `result_ref`, вк�
 
 Worker публикует только выданную result ref. **Каждый новый Run** получает новую ref; idempotent replay claim возвращает исходный Run и исходную ref. Перезапись результата другого Run запрещена policy и проверяется по returned `head_commit`.
 
+Оператор MAY явно перевести `base_commit` задачи на `head_commit` salvaged-прогона командой `taskmesh-admin advance-base --project NAME TASK_ID --run RUN_ID --expected-revision N --request-key KEY [--skip-fetch-check] [--dry-run]`. Команда MUST:
+
+- проверить, что Run принадлежит задаче и проекту, `head_commit` — полный 40-символьный SHA, отличается от текущего `base_commit`, задача не находится в `running` или `review` (иначе `invalid_state`), а `expected_revision` обязателен;
+- быть идемпотентной по `request_key`: повтор с тем же ключом возвращает исходный результат, другой payload с тем же ключом даёт `idempotency_conflict`;
+- при заданном source remote проверить fetch по SHA в source remote и отказать при неудаче; `--skip-fetch-check` разрешает офлайн-случай; `--dry-run` выполняет проверки без изменения задачи, события и idempotency record;
+- записать audit-событие `task.base_advanced` с `run_id`, `old_base_commit`, `new_base_commit` и оператором.
+
+Перевод `base_commit` не меняет статус задачи, её бюджет попыток и не делает salvaged-результат принятым. Автоматическое продолжение от salvaged head по-прежнему запрещено (GIT-011).
+
 ### GIT-003. Remote integrity и allowlist
 
 Complete Git-результата содержит:
@@ -1100,7 +1111,7 @@ Salvage **не является принятым результатом**:
 - `failed_attempts` и failure budget расходуются ровно как при обычном сбое;
 - статус `salvaged` не даёт права на approve, merge или автоматическое продолжение.
 
-Следующая попытка по-прежнему стартует от `base_commit` Task: автоматическое продолжение от `head_commit` сбойного Run не входит в baseline и требует отдельного решения.
+Следующая попытка по-прежнему стартует от `base_commit` Task: автоматическое продолжение от `head_commit` сбойного Run не входит в baseline. Оператор MAY явно перевести `base_commit` на salvaged head командой `advance-base` по правилам GIT-002.
 
 ### 26.2. Review record
 

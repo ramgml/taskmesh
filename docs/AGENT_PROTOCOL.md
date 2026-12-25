@@ -122,6 +122,26 @@ task_create → task_claim → task_heartbeat → task_progress → task_complet
 обычным правилам, review не создаётся, бюджет попыток расходуется как при
 обычном сбое. Клиент без блока работает как раньше.
 
+### 3.6. Явный перевод base на salvaged head
+
+Оператор MAY явно продолжить работу со salvaged-результата сбойного Run:
+
+```bash
+taskmesh-admin advance-base --project NAME TASK_ID --run RUN_ID \
+  --expected-revision N --request-key KEY [--skip-fetch-check] [--dry-run]
+```
+
+Команда переводит `task.base_commit` на `head_commit` salvaged-блока Run.
+Она проверяет принадлежность Run задаче и проекту, полный 40-символьный SHA,
+отличие head от текущего base, обязательный `expected_revision` и запрещает
+изменение в `running` и `review` (`invalid_state`). При заданном source
+remote команда проверяет fetch по SHA и отказывает при неудаче;
+`--skip-fetch-check` нужен для офлайн-случая, `--dry-run` только проверяет.
+Повтор с тем же `request_key` идемпотентен. Успешное выполнение пишет
+событие `task.base_advanced` с `run_id`, `old_base_commit`, `new_base_commit`
+и оператором. Статус задачи, бюджет попыток и review-семантика не меняются:
+это явное действие оператора, а не автоматическое продолжение.
+
 ## 4. Владение результатом
 
 Результат, сообщённый универсальным клиентом, является `self_reported`.

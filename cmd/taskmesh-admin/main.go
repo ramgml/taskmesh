@@ -45,6 +45,9 @@ Usage:
   taskmesh-admin stale       [--project NAME]
   taskmesh-admin events      TASK_ID [--project NAME]
   taskmesh-admin requeue     --project NAME TASK_ID [--additional-attempts N]
+  taskmesh-admin advance-base --project NAME TASK_ID --run RUN_ID \
+                             --expected-revision N --request-key KEY \
+                             [--skip-fetch-check] [--dry-run]
   taskmesh-admin cancel      --project NAME TASK_ID --reason TEXT
   taskmesh-admin maintenance staged [--ttl DURATION] [--limit N] [--dry-run]
   taskmesh-admin version
@@ -74,14 +77,63 @@ func main() {
 // The standard flag package stops parsing at the first non-flag argument, so
 // the subcommand of the maintenance command is moved behind the flags. Both
 // "maintenance staged --dsn URL" and "maintenance --dsn URL staged" work.
+// The advance-base command also accepts the task identifier between flags:
+// its flags are moved in front of the positional task identifier so that the
+// documented "--project NAME TASK_ID --run RUN_ID ..." form parses.
 func commandArgs(args []string) []string {
-	if len(args) == 0 || args[0] != "maintenance" {
+	if len(args) == 0 {
+		return nil
+	}
+	switch args[0] {
+	case "maintenance":
+		if len(args) > 1 && args[1] == "staged" {
+			return append(append([]string{}, args[2:]...), args[1])
+		}
+		return args[1:]
+	case "advance-base":
+		return reorderAdvanceBaseArgs(args[1:])
+	default:
 		return args[1:]
 	}
-	if len(args) > 1 && args[1] == "staged" {
-		return append(append([]string{}, args[2:]...), args[1])
+}
+
+// reorderAdvanceBaseArgs moves the flags of advance-base in front of its
+// positional task identifier. The flags with a separate value consume the
+// next argument, so that value is not mistaken for the task identifier.
+func reorderAdvanceBaseArgs(args []string) []string {
+	valueFlags := map[string]bool{
+		"dsn": true, "project": true, "agent": true, "name": true,
+		"scope": true, "capability": true, "source": true, "result": true,
+		"branch": true, "allowed-hosts": true, "status": true, "limit": true,
+		"reason": true, "request-key": true, "additional-attempts": true,
+		"title": true, "instructions": true, "accept": true, "policy": true,
+		"review-policy": true, "depends-on": true, "git-profile": true,
+		"base-commit": true, "max-attempts": true, "priority": true,
+		"ttl": true, "run": true, "expected-revision": true,
 	}
-	return args[1:]
+	flags := make([]string, 0, len(args))
+	positionals := make([]string, 0, 1)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			name := strings.TrimLeft(arg, "-")
+			if strings.Contains(name, "=") {
+				continue
+			}
+			if valueFlags[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		positionals = append(positionals, arg)
+	}
+	return append(flags, positionals...)
 }
 
 // run executes the command and writes its output to out.
@@ -121,6 +173,9 @@ func run(args []string, out io.Writer) error {
 	reason := flags.String("reason", "", "the reason of the requeue")
 	requestKey := flags.String("request-key", "", "the idempotency key of the command")
 	additionalAttempts := flags.Int("additional-attempts", 0, "the additional attempts of the task")
+	runID := flags.String("run", "", "the salvaged run of the task")
+	expectedRevision := flags.Int64("expected-revision", 0, "the expected revision of the task")
+	skipFetchCheck := flags.Bool("skip-fetch-check", false, "skip the source remote fetch check")
 	title := flags.String("title", "", "the title of the task")
 	instructions := flags.String("instructions", "", "the brief of the task")
 	criteria := flags.String("accept", "", "comma separated acceptance criteria")
@@ -208,6 +263,13 @@ func run(args []string, out io.Writer) error {
 		}
 		return requeueTask(ctx, out, pool, service, *projectName, *agentName,
 			flags.Args()[0], *reason, *requestKey, *additionalAttempts, *asJSON)
+	case "advance-base":
+		if len(flags.Args()) < 1 {
+			return errors.New("the identifier of the task is required")
+		}
+		return advanceBase(ctx, out, pool, service, *projectName, *agentName,
+			flags.Args()[0], *runID, *expectedRevision, *requestKey,
+			*skipFetchCheck, *dryRun, *asJSON)
 	case "create-task":
 		return createTask(ctx, out, pool, service, *projectName, *agentName,
 			*title, *instructions, *criteria, *policy, *reviewPolicy, *capabilities,

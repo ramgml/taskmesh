@@ -15,20 +15,21 @@ import (
 
 // Operation names used as the request key scope.
 const (
-	OpTaskCreate     = "task.create"
-	OpTaskUpdate     = "task.update"
-	OpTaskClaim      = "task.claim"
-	OpTaskComplete   = "task.complete"
-	OpTaskFail       = "task.fail"
-	OpTaskBlock      = "task.block"
-	OpTaskRelease    = "task.release"
-	OpTaskCancel     = "task.cancel"
-	OpTaskResolve    = "task.resolve"
-	OpTaskRequeue    = "task.requeue"
-	OpTaskReview     = "task.review"
-	OpTaskSubtask    = "task.subtask"
-	OpArtifactCreate = "artifact.create"
-	OpEventProgress  = "event.progress"
+	OpTaskCreate      = "task.create"
+	OpTaskUpdate      = "task.update"
+	OpTaskClaim       = "task.claim"
+	OpTaskComplete    = "task.complete"
+	OpTaskFail        = "task.fail"
+	OpTaskBlock       = "task.block"
+	OpTaskRelease     = "task.release"
+	OpTaskCancel      = "task.cancel"
+	OpTaskResolve     = "task.resolve"
+	OpTaskRequeue     = "task.requeue"
+	OpTaskReview      = "task.review"
+	OpTaskAdvanceBase = "task.advance_base"
+	OpTaskSubtask     = "task.subtask"
+	OpArtifactCreate  = "artifact.create"
+	OpEventProgress   = "event.progress"
 )
 
 // Store is the PostgreSQL implementation of the idempotency store.

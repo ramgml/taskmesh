@@ -2,10 +2,11 @@
 // resolution and the continuation builder.
 //
 // The package is provider neutral: it validates GitHub and SourceCraft
-// profiles with exactly the same code path and never performs a network
-// call. The server cannot prove that a commit is fetchable or that its
-// ancestry holds, so every result stays self reported until a reviewer or a
-// CI system verifies it independently (SPEC §26).
+// profiles with exactly the same code path and the server-side validation
+// never performs a network call. The server cannot prove that a commit is
+// fetchable or that its ancestry holds, so every result stays self reported
+// until a reviewer or a CI system verifies it independently (SPEC §26).
+// FetchCommit is the explicit operator-side check used by admin advance-base.
 package githandoff
 
 import (

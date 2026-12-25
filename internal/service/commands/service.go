@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -614,6 +615,221 @@ func (s *Service) Requeue(ctx context.Context, principal *auth.Principal,
 		return domain.Task{}, fmt.Errorf("commands: commit: %w", err)
 	}
 	return updated, nil
+}
+
+// AdvanceBaseRequest describes the explicit operator command that moves the
+// base commit of a task to the salvaged head of a failed run (SPEC §26 GIT-002).
+type AdvanceBaseRequest struct {
+	// TaskID is the task whose base commit changes.
+	TaskID domain.TaskID
+	// RunID is the failed run with the salvaged head.
+	RunID domain.RunID
+	// ExpectedRevision is the revision the operator has read.
+	ExpectedRevision int64
+	// RequestKey makes the command idempotent.
+	RequestKey domain.RequestKey
+	// SkipFetchCheck skips the source remote fetch check for offline use.
+	SkipFetchCheck bool
+	// DryRun validates the command without changing the task.
+	DryRun bool
+}
+
+// AdvanceBaseResult is the outcome of an explicit base commit advance.
+type AdvanceBaseResult struct {
+	// Task is the task after the command (unchanged on a dry run).
+	Task domain.Task `json:"task"`
+	// RunID is the run whose salvaged head becomes the base commit.
+	RunID domain.RunID `json:"run_id"`
+	// OldBaseCommit is the base commit before the command.
+	OldBaseCommit string `json:"old_base_commit"`
+	// NewBaseCommit is the salvaged head that becomes the base commit.
+	NewBaseCommit string `json:"new_base_commit"`
+	// DryRun reports that nothing was changed.
+	DryRun bool `json:"dry_run"`
+}
+
+// AdvanceBase moves the base commit of a task to the salvaged head of a
+// failed run.
+//
+// The command is the explicit, validated and auditable way to continue from
+// the work of a failed run (SPEC §26 GIT-002, GIT-011). It does not change
+// the status, the run, the failure budget or the ordinary PATCH behavior:
+// the task keeps its state and only gets a new revision with a new base
+// commit. A running or review task is rejected with invalid_state, because a
+// new base must never silently change the work under review.
+func (s *Service) AdvanceBase(ctx context.Context, principal *auth.Principal,
+	req AdvanceBaseRequest) (AdvanceBaseResult, error) {
+
+	if err := principal.RequireScope(domain.ScopeAdministration); err != nil {
+		return AdvanceBaseResult{}, err
+	}
+	if req.ExpectedRevision <= 0 {
+		return AdvanceBaseResult{}, domain.NewError(domain.CodeInvalidRequest,
+			"expected_revision is required")
+	}
+	requestKey := strings.TrimSpace(string(req.RequestKey))
+	if requestKey == "" || len(requestKey) > 200 {
+		return AdvanceBaseResult{}, domain.NewError(domain.CodeInvalidRequest,
+			"request_key is required and must not exceed 200 characters")
+	}
+	taskID, err := domain.ParseTaskID(string(req.TaskID))
+	if err != nil {
+		return AdvanceBaseResult{}, domain.NewError(domain.CodeInvalidRequest,
+			"task_id must be a valid identifier")
+	}
+	runID, err := domain.ParseRunID(string(req.RunID))
+	if err != nil {
+		return AdvanceBaseResult{}, domain.NewError(domain.CodeInvalidRequest,
+			"run_id must be a valid identifier")
+	}
+	req.TaskID = taskID
+	req.RunID = runID
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return AdvanceBaseResult{}, fmt.Errorf("commands: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if !req.DryRun {
+		fingerprint, err := domain.NewRequestFingerprint(postgres.OpTaskAdvanceBase,
+			"taskmesh-admin advance-base",
+			domain.FingerprintTarget{TaskID: req.TaskID, RunID: req.RunID}, req)
+		if err != nil {
+			return AdvanceBaseResult{}, err
+		}
+		record, err := s.idem.Reserve(ctx, tx, principal.AgentID,
+			postgres.OpTaskAdvanceBase, req.RequestKey, fingerprint,
+			domain.FingerprintTarget{TaskID: req.TaskID, RunID: req.RunID})
+		if err != nil {
+			return AdvanceBaseResult{}, err
+		}
+		if record != nil {
+			if !record.Completed {
+				return AdvanceBaseResult{}, domain.NewError(domain.CodeIdempotencyConflict,
+					"request key %q is already in progress", req.RequestKey)
+			}
+			var replayed AdvanceBaseResult
+			if err := json.Unmarshal(record.Response, &replayed); err != nil {
+				return AdvanceBaseResult{}, fmt.Errorf("commands: decode replayed advance-base: %w", err)
+			}
+			return replayed, nil
+		}
+	}
+
+	task, err := s.tasks.Lock(ctx, tx, req.TaskID)
+	if err != nil {
+		return AdvanceBaseResult{}, err
+	}
+	if err := principal.RequireProject(task.ProjectID); err != nil {
+		return AdvanceBaseResult{}, err
+	}
+	if task.Status == domain.TaskStatusRunning || task.Status == domain.TaskStatusReview {
+		return AdvanceBaseResult{}, domain.NewError(domain.CodeInvalidState,
+			"the task is %s and its base commit cannot be advanced", task.Status).
+			WithDetail("status", string(task.Status))
+	}
+	if task.Revision != req.ExpectedRevision {
+		return AdvanceBaseResult{}, domain.NewError(domain.CodeRevisionConflict,
+			"task %s has revision %d, expected %d",
+			task.ID, task.Revision, req.ExpectedRevision).
+			WithDetail("current_revision", task.Revision).
+			WithDetail("expected_revision", req.ExpectedRevision)
+	}
+
+	run, err := s.runs.Lock(ctx, tx, req.RunID)
+	if err != nil {
+		return AdvanceBaseResult{}, err
+	}
+	if run.TaskID != task.ID {
+		return AdvanceBaseResult{}, domain.NewError(domain.CodeInvalidRequest,
+			"the run does not belong to the task").
+			WithDetail("task_id", string(task.ID)).
+			WithDetail("run_id", string(run.ID)).
+			WithDetail("run_task_id", string(run.TaskID))
+	}
+	if run.Salvaged == nil || strings.TrimSpace(run.Salvaged.HeadCommit) == "" {
+		return AdvanceBaseResult{}, domain.NewError(domain.CodeInvalidRequest,
+			"the run has no salvaged head").
+			WithDetail("run_id", string(run.ID))
+	}
+	newBase := run.Salvaged.HeadCommit
+	if !githandoff.IsFullSHA(newBase) {
+		return AdvanceBaseResult{}, domain.NewError(domain.CodeInvalidRequest,
+			"the salvaged head must be a full commit SHA").
+			WithDetail("run_id", string(run.ID)).
+			WithDetail("head_commit", newBase)
+	}
+	if newBase == task.BaseCommit {
+		return AdvanceBaseResult{}, domain.NewError(domain.CodeInvalidRequest,
+			"the salvaged head is already the base commit of the task").
+			WithDetail("base_commit", task.BaseCommit)
+	}
+
+	// The new base becomes the start of the next run, so the commit has to
+	// be fetchable from the source remote. The check is skipped when the
+	// run has no source remote or the operator is offline.
+	sourceRemote := ""
+	if run.GitHandoff != nil {
+		sourceRemote = strings.TrimSpace(run.GitHandoff.SourceRemote)
+	}
+	if !req.SkipFetchCheck && sourceRemote != "" {
+		if err := githandoff.FetchCommit(ctx, sourceRemote, newBase); err != nil {
+			return AdvanceBaseResult{}, domain.NewError(domain.CodeInvalidRequest,
+				"the salvaged head cannot be fetched from the source remote; use --skip-fetch-check for an offline check").
+				WithDetail("head_commit", newBase).
+				WithDetail("source_remote", sourceRemote).
+				WithDetail("fetch_error", err.Error())
+		}
+	}
+
+	oldBase := task.BaseCommit
+	result := AdvanceBaseResult{
+		Task:          task,
+		RunID:         run.ID,
+		OldBaseCommit: oldBase,
+		NewBaseCommit: newBase,
+		DryRun:        req.DryRun,
+	}
+	if req.DryRun {
+		// The transaction is rolled back by the deferred rollback: a dry
+		// run never changes the task, writes an event or reserves a key.
+		return result, nil
+	}
+
+	updated := task
+	updated.BaseCommit = newBase
+	updated, err = s.tasks.Update(ctx, tx, task.ID, task.Revision, updated)
+	if err != nil {
+		return AdvanceBaseResult{}, err
+	}
+
+	if _, err := s.events.Append(ctx, tx, eventstore.Event{
+		TaskID:  &updated.ID,
+		RunID:   &run.ID,
+		AgentID: &principal.AgentID,
+		Type:    eventstore.TypeTaskBaseAdvanced,
+		Data: map[string]any{
+			"run_id":          string(run.ID),
+			"old_base_commit": oldBase,
+			"new_base_commit": newBase,
+			"operator":        string(principal.AgentID),
+			"operator_name":   principal.Name,
+			"revision":        updated.Revision,
+		},
+	}); err != nil {
+		return AdvanceBaseResult{}, err
+	}
+
+	result.Task = updated
+	if err := s.idem.Complete(ctx, tx, principal.AgentID, postgres.OpTaskAdvanceBase,
+		req.RequestKey, 200, result); err != nil {
+		return AdvanceBaseResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return AdvanceBaseResult{}, fmt.Errorf("commands: commit: %w", err)
+	}
+	return result, nil
 }
 
 // statusAfterResolve computes the status of a task after a resolve or a

@@ -42,19 +42,20 @@ type Event struct {
 
 // Event types used by TaskMesh.
 const (
-	TypeTaskCreated   = "task.created"
-	TypeTaskUpdated   = "task.updated"
-	TypeTaskClaimed   = "task.claimed"
-	TypeTaskTakeover  = "task.takeover"
-	TypeTaskCompleted = "task.completed"
-	TypeTaskFailed    = "task.failed"
-	TypeTaskBlocked   = "task.blocked"
-	TypeTaskReleased  = "task.released"
-	TypeTaskCancelled = "task.cancelled"
-	TypeTaskResolved  = "task.resolved"
-	TypeTaskRequeued  = "task.requeued"
-	TypeTaskReviewed  = "task.reviewed"
-	TypeRunProgress   = "run.progress"
+	TypeTaskCreated      = "task.created"
+	TypeTaskUpdated      = "task.updated"
+	TypeTaskClaimed      = "task.claimed"
+	TypeTaskTakeover     = "task.takeover"
+	TypeTaskCompleted    = "task.completed"
+	TypeTaskFailed       = "task.failed"
+	TypeTaskBlocked      = "task.blocked"
+	TypeTaskReleased     = "task.released"
+	TypeTaskCancelled    = "task.cancelled"
+	TypeTaskResolved     = "task.resolved"
+	TypeTaskRequeued     = "task.requeued"
+	TypeTaskReviewed     = "task.reviewed"
+	TypeTaskBaseAdvanced = "task.base_advanced"
+	TypeRunProgress      = "run.progress"
 )
 
 // ErrDuplicateClientEvent is returned when an event with the same client
