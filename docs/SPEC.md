@@ -267,6 +267,36 @@ MVP-политика изменения задачи:
 
 Operator `requeue` MAY увеличить `max_attempts` на явно переданное `additional_attempts`. Если `failed_attempts >= max_attempts`, `additional_attempts` обязателен и должен сделать budget положительным; иначе возвращается `attempts_exhausted`. Сброс истории Runs запрещён.
 
+### 9.4. Комментарии задачи (CMT)
+
+Комментарий — неизменяемое короткое сообщение в контексте задачи. Комментарии предназначены для обсуждений между исполнителем, reviewer и оператором и НЕ являются заменой `task.progress`, `Run.result`, Review или findings: канонический источник findings остаётся immutable Review (§26.2, FIND-001). Создание комментария не меняет статус Task, Run, fencing или review и не требует fencing token.
+
+Серия требований выделена в CMT, а не продолжена в FIND: FIND описывает доставку findings из Review, а комментарии — отдельную conversation-сущность, которая ссылается на Review, но не является его частью.
+
+#### CMT-001. Модель и неизменяемость
+
+Комментарий хранится в отдельной таблице `task_comments` и имеет поля `id`, `task_id`, `author_id`, `body`, `created_at` и необязательные `run_id`, `review_id`, `finding_id`. `author_id` всегда равен `principal.AgentID` аутентифицированного вызывающего; клиент не может выбрать другого автора. Поля `author_id`, `id` и `created_at` в теле создания запрещены: попытка их передачи отклоняется с `invalid_request` и не игнорируется молча. В MVP нет `PATCH`, `DELETE`, `edited_at` и soft delete: тело и автор неизменны после создания. `finding_id` допустим только вместе с `review_id` и только для finding именно этого review.
+
+#### CMT-002. Ссылки и границы проекта
+
+Любой project commenter может ссылаться на run, review или finding той же задачи. Сервис внутри транзакции создания проверяет, что `run_id` принадлежит задаче, `review_id` принадлежит задаче, а `finding_id` принадлежит указанному `review_id`. Ссылка на отсутствующий или чужой (другой задачи/проекта) ресурс отклоняется с `invalid_request` без раскрытия существования этого ресурса вне задачи. Ссылки не расширяют права и не означают ownership: автору не требуется быть владельцем упомянутого Run.
+
+#### CMT-003. Чтение и preview в `task_get`
+
+REST `GET /v1/tasks/{id}` и MCP `task_get` возвращают bounded preview `comments` и `comments_next_cursor` наряду с `reviews`/`last_review`. Порядок — `created_at DESC, id DESC`; курсор непрозрачен и кодирует последнюю пару `(created_at, id)`. `comments_limit` отделён от `reviews_limit`: по умолчанию 50, допустимый диапазон 0..100; значение 0 подавляет preview (`comments` пуст, `comments_next_cursor` равен `null`, а `comments_cursor` при этом запрещён). Невалидные `comments_limit`/`comments_cursor` отклоняются с `invalid_request`. Отдельные `GET /v1/tasks/{id}/comments` и MCP `task_comments_list` используют тот же порядок и формат курсора с `limit` по умолчанию 50 и максимумом 100. Preview не является полной историей: произвольное число комментариев отдаёт только отдельный list endpoint/tool.
+
+#### CMT-004. Идемпотентность
+
+Создание комментария — изменяющая команда с обязательным `request_key` (REST: поле тела или заголовок `X-Request-Key`; MCP: аргумент `request_key`). Операция — `task.comment.create`; fingerprint включает `task_id`, `body`, `run_id`, `review_id` и `finding_id` и не включает серверные `id`, автора, метку времени и транспорт. Канонический endpoint fingerprint — REST-маршрут `POST /v1/tasks/{id}/comments` для обоих транспортов, как принято для Review: повтор с тем же ключом и payload через другой транспорт возвращает тот же сохранённый комментарий без второй строки и второго события; другой payload с тем же ключом возвращает `idempotency_conflict`. Комментарий, событие и запись идемпотентности создаются в одной транзакции под блокировкой строки Task.
+
+#### CMT-005. Лимиты
+
+`body` — untrusted input не длиннее 16 KiB в UTF-8 байтах; превышение возвращает `payload_too_large`, пустое или whitespace-only тело — `invalid_request`. На одну задачу допускается не более 10 000 комментариев; проверка счётчика и вставка выполняются под блокировкой строки Task, при достижении cap возвращается `comments_limit_reached`. Действующий транспортный `MaxRequestBytes` и общий per-agent rate limiter применяются как обычно; отдельного безлимитного пути нет. Токены, пароли, private keys и другие секреты запрещены в комментариях; сервер не обещает семантического обнаружения секретов в свободном тексте.
+
+#### CMT-006. Авторизация, события и observer
+
+Создание требует scope `tasks:comment` и membership в проекте задачи; `tasks:create` и scope `review` сами по себе право писать комментарии не дают. Чтение (включая preview, list и событие) требует scope `tasks:read` и membership в проекте задачи; проверка начинается с Task и проекта, и отказ не раскрывает тело, существование комментария или связанных run/review/finding. В той же транзакции создаётся metadata-only событие `task.commented` с полями `comment_id`, `task_id`, `run_id`, `review_id`, `finding_id` (ссылочные поля — либо UUID, либо `null`) и `agent_id` автора; тело, excerpt и markdown в событие не попадают. Observer v1 тело не получает: `task.commented` не входит в actionable-подписки observer, его view не содержит body, а reconcile игнорирует неподдерживаемый тип. Уведомление о новых комментариях в observer — отдельное будущее решение, а не следствие нового типа события.
+
 ## 10. Модель Run
 
 | Поле | Назначение |
@@ -709,6 +739,8 @@ Retryable failure использует exponential backoff с jitter и `failed_
 | `POST /v1/tasks/{id}/resolve` | Разрешить blocked и перевести в pending/ready |
 | `POST /v1/tasks/{id}/requeue` | Administrative recovery failed/cancelled/blocked |
 | `POST /v1/tasks/{id}/review` | Approve или request changes |
+| `POST /v1/tasks/{id}/comments` | Создать immutable комментарий задачи (scope `tasks:comment`, CMT-001..CMT-006) |
+| `GET /v1/tasks/{id}/comments?cursor=&limit=` | Список комментариев задачи, newest first, keyset cursor |
 | `POST /v1/claims` | Claim конкретной или следующей задачи с request key |
 | `POST /v1/runs/{id}/heartbeat` | Продлить lease |
 | `POST /v1/runs/{id}/events` | Добавить progress event с client event ID |
@@ -726,7 +758,7 @@ Retryable failure использует exponential backoff с jitter и `failed_
 
 Bootstrap projects/agents выполняется через `taskmesh-admin`, а не через необязательный `agentctl` и не через прямой SQL.
 
-API MUST быть versioned. Ошибки содержат стабильный `code`, человекочитаемое `message` и optional structured `details`. `GET /v1/tasks/{id}` включает `reviews` и `last_review`; `GET /v1/events` отдаёт payload `task.reviewed` с фазой и findings; `GET /v1/runs/{id}/git-handoff` возвращает Review projection и при отсутствии Git handoff успешный ответ с `git_available: false`.
+API MUST быть versioned. Ошибки содержат стабильный `code`, человекочитаемое `message` и optional structured `details`. `GET /v1/tasks/{id}` включает `reviews`, `last_review`, bounded preview `comments` и `comments_next_cursor` (CMT-003); `GET /v1/events` отдаёт payload `task.reviewed` с фазой и findings; `GET /v1/runs/{id}/git-handoff` возвращает Review projection и при отсутствии Git handoff успешный ответ с `git_available: false`.
 
 Минимальные error codes:
 
@@ -761,6 +793,7 @@ artifact_checksum_mismatch
 artifact_not_finalized
 payload_too_large
 rate_limited
+comments_limit_reached
 ```
 
 ## 21. MCP contract
@@ -784,6 +817,8 @@ task_cancel
 task_resolve
 task_requeue
 task_review
+task_comment_create
+task_comments_list
 event_list
 run_git_handoff_get
 artifact_put
@@ -812,7 +847,7 @@ MCP instructions описывают безопасный lifecycle, но не з
 
 ### MCP-006. Паритет команд
 
-`task_update` соответствует revisioned PATCH, `task_create_subtask` — subtask endpoint, `task_review/resolve/requeue` — одноимённым Task actions, `event_list` — `GET /v1/events` с теми же cursor/filter semantics. Request keys и structured errors обязательны на обоих транспортах. `task_requeue` доступен только administration scope.
+`task_update` соответствует revisioned PATCH, `task_create_subtask` — subtask endpoint, `task_review/resolve/requeue` — одноимённым Task actions, `event_list` — `GET /v1/events` с теми же cursor/filter semantics. Request keys и structured errors обязательны на обоих транспортах. `task_requeue` доступен только administration scope. `task_comment_create`/`task_comments_list` соответствуют REST comment endpoints и используют тот же сервис комментариев (CMT-004); `task_get` принимает `comments_limit`/`comments_cursor` (CMT-003).
 
 ### MCP-007. Artifacts
 
@@ -849,6 +884,7 @@ REST и MCP MUST использовать один domain service и одну re
 - `run_git_results`;
 - `task_reviews`;
 - `review_findings`;
+- `task_comments` (с FK на task/agent/run/review и составным FK `(review_id, finding_id)` на `review_findings`; `run_id`/`review_id` при административном удалении описаны CMT-002, тело сохраняется);
 - `workspace_locks`;
 - `resource_locks`;
 - `task_events`;
@@ -882,7 +918,8 @@ Heartbeat не обязан создавать постоянную audit event 
 
 Scopes как минимум разделяют:
 
-- `tasks:read` — чтение задач, Run, Review projections, events и read-only Git handoff в разрешённых проектах;
+- `tasks:read` — чтение задач, Run, Review projections, комментариев задач, events и read-only Git handoff в разрешённых проектах;
+- `tasks:comment` — создание комментариев задач (CMT-006); само по себе не даёт чтения;
 - создание;
 - claim/execution;
 - `review` — review action;
@@ -944,7 +981,7 @@ Rate limit общий для REST и MCP в пределах одного про
 ## 25. Events, logs и artifacts
 
 - События имеют монотонный cursor.
-- Audit включает create, claim, takeover, transitions, resolve, review, cancel и admin recovery.
+- Audit включает create, claim, takeover, transitions, resolve, review, cancel, admin recovery и metadata-only `task.commented` без тела комментария (CMT-006).
 
 ### FIND-005. Findings в событиях
 

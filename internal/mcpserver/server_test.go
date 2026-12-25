@@ -27,6 +27,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/mcpserver"
 	"github.com/taskmesh/taskmesh/internal/service/claim"
 	"github.com/taskmesh/taskmesh/internal/service/commands"
+	"github.com/taskmesh/taskmesh/internal/service/comments"
 	"github.com/taskmesh/taskmesh/internal/service/runs"
 	"github.com/taskmesh/taskmesh/internal/service/tasks"
 	pgauth "github.com/taskmesh/taskmesh/internal/store/postgres/auth"
@@ -68,7 +69,7 @@ func newFixture(t *testing.T) *fixture {
 		Name:      "worker",
 		Scopes: []domain.Scope{
 			domain.ScopeTasksRead, domain.ScopeTasksCreate,
-			domain.ScopeTasksExecute, domain.ScopeReview,
+			domain.ScopeTasksExecute, domain.ScopeReview, domain.ScopeTasksComment,
 		},
 		TokenHash: hash,
 	})
@@ -113,6 +114,7 @@ func (f *fixture) start(t *testing.T) {
 		Claims:    claim.NewService(f.pool),
 		Runs:      runs.NewService(f.pool, runs.DefaultLimits()),
 		Commands:  commands.NewService(f.pool),
+		Comments:  comments.NewService(f.pool),
 		Artifacts: artifacts.NewService(f.pool, storage),
 		Auth:      &auth.Authenticator{Store: pgauth.NewStore(f.pool)},
 	}

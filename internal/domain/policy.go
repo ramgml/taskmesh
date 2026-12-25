@@ -74,6 +74,7 @@ const (
 	ScopeTasksRead      Scope = "tasks:read"
 	ScopeTasksCreate    Scope = "tasks:create"
 	ScopeTasksExecute   Scope = "tasks:execute"
+	ScopeTasksComment   Scope = "tasks:comment"
 	ScopeReview         Scope = "review"
 	ScopeAdministration Scope = "administration"
 )
@@ -133,6 +134,7 @@ func AllScopes() []Scope {
 		ScopeTasksRead,
 		ScopeTasksCreate,
 		ScopeTasksExecute,
+		ScopeTasksComment,
 		ScopeReview,
 		ScopeAdministration,
 	}

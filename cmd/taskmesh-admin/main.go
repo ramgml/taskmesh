@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/taskmesh/taskmesh/internal/admin"
+	"github.com/taskmesh/taskmesh/internal/artifacts"
 	"github.com/taskmesh/taskmesh/internal/buildinfo"
 	"github.com/taskmesh/taskmesh/internal/config"
 	"github.com/taskmesh/taskmesh/internal/domain"
@@ -47,6 +48,8 @@ Usage:
   taskmesh-admin requeue     --project NAME TASK_ID [--additional-attempts N]
   taskmesh-admin cancel      --project NAME TASK_ID --reason TEXT
   taskmesh-admin maintenance staged [--ttl DURATION] [--limit N] [--dry-run]
+  taskmesh-admin artifacts migrate --from filesystem|s3 --to s3|filesystem
+                             [--dry-run] [--continue] [--manifest FILE] [--json]
   taskmesh-admin version
 
 Common flags:
@@ -75,10 +78,11 @@ func main() {
 // the subcommand of the maintenance command is moved behind the flags. Both
 // "maintenance staged --dsn URL" and "maintenance --dsn URL staged" work.
 func commandArgs(args []string) []string {
-	if len(args) == 0 || args[0] != "maintenance" {
-		return args[1:]
+	if len(args) == 0 {
+		return args
 	}
-	if len(args) > 1 && args[1] == "staged" {
+	if (args[0] == "maintenance" || args[0] == "artifacts") && len(args) > 1 &&
+		(args[1] == "staged" || args[1] == "migrate") {
 		return append(append([]string{}, args[2:]...), args[1])
 	}
 	return args[1:]
@@ -133,6 +137,10 @@ func run(args []string, out io.Writer) error {
 	priority := flags.Int("priority", 0, "the priority of the task")
 	ttl := flags.Duration("ttl", 0, "the retention of staged artifacts (default: TASKMESH_ARTIFACTS_STAGED_TTL)")
 	dryRun := flags.Bool("dry-run", false, "report the planned maintenance without changing anything")
+	fromBackend := flags.String("from", "", "migration source backend: filesystem or s3")
+	toBackend := flags.String("to", "", "migration destination backend: filesystem or s3")
+	manifestPath := flags.String("manifest", "", "append the migration manifest to this file")
+	continueOnError := flags.Bool("continue", false, "continue the migration after a failed artifact")
 
 	if err := flags.Parse(commandArgs(args)); err != nil {
 		return err
@@ -224,6 +232,14 @@ func run(args []string, out io.Writer) error {
 			return errors.New("the identifier of the task is required")
 		}
 		return listEvents(ctx, out, pool, flags.Args()[0], *limit, *asJSON)
+	case "artifacts":
+		if len(flags.Args()) < 1 || flags.Args()[0] != "migrate" {
+			return errors.New("the artifacts command is required: migrate")
+		}
+		// A migration copies and verifies every object; the 30 second
+		// command timeout of the other admin commands does not apply.
+		return artifactsMigrate(context.Background(), out, pool, *dsn, *fromBackend,
+			*toBackend, *dryRun, *continueOnError, *manifestPath, *asJSON)
 	case "maintenance":
 		if len(flags.Args()) < 1 {
 			return errors.New("the maintenance command is required")
@@ -546,18 +562,19 @@ func parseCapabilities(value string) []domain.Capability {
 // maintenanceStaged removes the expired staged artifacts of terminal runs.
 //
 // The command does not create task or run mutations and writes no audit
-// events: it only deletes artifact metadata and the content below the
-// artifact root. The artifact root comes from TASKMESH_ARTIFACTS_ROOT_DIR,
-// because the content lives on the same volume as the API.
+// events: it only deletes artifact metadata and the content of the
+// configured backend. The backend comes from the same configuration as the
+// API (TASKMESH_ARTIFACTS_BACKEND and, for s3, TASKMESH_ARTIFACTS_S3_*);
+// a misconfigured backend fails before any metadata is deleted.
 func maintenanceStaged(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 	dsn string, ttl time.Duration, limit int, dryRun, asJSON bool) error {
 
-	root, configuredTTL, err := maintenanceSettings(dsn)
+	cfg, err := artifactSettings(dsn)
 	if err != nil {
 		return err
 	}
 	if ttl <= 0 {
-		ttl = configuredTTL
+		ttl = cfg.Artifacts.StagedTTL
 	}
 	if ttl <= 0 {
 		return errors.New("the staged TTL must be positive")
@@ -566,12 +583,22 @@ func maintenanceStaged(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 		limit = maintenance.DefaultBatchSize
 	}
 
-	service, err := maintenance.New(pool, maintenance.Config{
-		Root:      root,
+	maintenanceCfg := maintenance.Config{
+		Backend:   cfg.Artifacts.Backend,
+		Root:      cfg.Artifacts.RootDir,
 		TTL:       ttl,
 		BatchSize: limit,
 		DryRun:    dryRun,
-	})
+	}
+	if strings.EqualFold(cfg.Artifacts.Backend, artifacts.BackendS3) {
+		s3Storage, err := artifacts.NewS3Storage(s3OptionsOf(cfg))
+		if err != nil {
+			return err
+		}
+		maintenanceCfg.S3 = s3Storage
+	}
+
+	service, err := maintenance.New(pool, maintenanceCfg)
 	if err != nil {
 		return err
 	}
@@ -597,27 +624,118 @@ func maintenanceStaged(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
 	return err
 }
 
-// maintenanceSettings resolves the artifact root and the staged TTL from the
-// server configuration.
+// artifactsMigrate copies artifact content between the filesystem and S3
+// backends and repoints the rows (S3_ARTIFACTS_PROPOSAL §7).
+//
+// The API must be stopped: there is no dual-write. Source content is never
+// deleted, so the reverse migration is the rollback.
+func artifactsMigrate(ctx context.Context, out io.Writer, pool *pgxpool.Pool,
+	dsn, fromBackend, toBackend string, dryRun, continueOnError bool,
+	manifestPath string, asJSON bool) error {
+
+	fromBackend = strings.ToLower(strings.TrimSpace(fromBackend))
+	toBackend = strings.ToLower(strings.TrimSpace(toBackend))
+	valid := func(b string) bool {
+		return b == artifacts.BackendFilesystem || b == artifacts.BackendS3
+	}
+	if !valid(fromBackend) || !valid(toBackend) || fromBackend == toBackend {
+		return errors.New("--from and --to must be different backends: filesystem or s3")
+	}
+	cfg, err := artifactSettings(dsn)
+	if err != nil {
+		return err
+	}
+	// The migration pair is explicit on the command line; the storages are
+	// built for that pair, not for the server's configured backend.
+	pairCfg := cfg
+	pairCfg.Artifacts.Backend = fromBackend
+	from, err := storageForBackend(pairCfg, fromBackend)
+	if err != nil {
+		return err
+	}
+	to, err := storageForBackend(pairCfg, toBackend)
+	if err != nil {
+		return err
+	}
+
+	var manifest io.Writer
+	if manifestPath != "" {
+		file, err := os.OpenFile(manifestPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return fmt.Errorf("open the manifest: %w", err)
+		}
+		defer func() { _ = file.Close() }()
+		manifest = file
+	}
+
+	stats, err := artifacts.MigrateArtifacts(ctx, pool, from, to, artifacts.MigrationOptions{
+		FromBackend: fromBackend,
+		ToBackend:   toBackend,
+		DryRun:      dryRun,
+		Continue:    continueOnError,
+		Manifest:    manifest,
+	})
+	if asJSON {
+		encoded, encodeErr := json.MarshalIndent(stats, "", "  ")
+		if encodeErr != nil {
+			return encodeErr
+		}
+		if _, printErr := fmt.Fprintln(out, string(encoded)); printErr != nil {
+			return printErr
+		}
+	} else {
+		fmt.Fprintf(out,
+			"artifacts migrate %s->%s: scanned=%d copied=%d reused=%d skipped=%d failed=%d\n",
+			fromBackend, toBackend, stats.Scanned, stats.Copied, stats.Reused,
+			stats.Skipped, stats.Failed)
+		if dryRun {
+			fmt.Fprintln(out, "dry run: nothing was copied or updated")
+		}
+	}
+	return err
+}
+
+// s3OptionsOf maps the server configuration to S3 storage options.
+func s3OptionsOf(cfg config.Config) artifacts.S3Options {
+	return artifacts.S3Options{
+		Endpoint:                cfg.Artifacts.S3Endpoint,
+		Bucket:                  cfg.Artifacts.S3Bucket,
+		Region:                  cfg.Artifacts.S3Region,
+		AccessKeyID:             cfg.Artifacts.S3AccessKeyID,
+		SecretAccessKey:         cfg.Artifacts.S3SecretAccessKey,
+		SessionToken:            cfg.Artifacts.S3SessionToken,
+		ForcePathStyle:          cfg.Artifacts.S3ForcePathStyle,
+		MultipartThresholdBytes: cfg.Artifacts.S3MultipartThresholdBytes,
+		PartSizeBytes:           cfg.Artifacts.S3PartSizeBytes,
+		Concurrency:             cfg.Artifacts.S3Concurrency,
+	}
+}
+
+// storageForBackend builds the named backend from the configuration.
+func storageForBackend(cfg config.Config, backend string) (artifacts.Storage, error) {
+	if backend == artifacts.BackendS3 {
+		return artifacts.NewS3Storage(s3OptionsOf(cfg))
+	}
+	return artifacts.NewLocalStorage(cfg.Artifacts.RootDir)
+}
+
+// artifactSettings resolves the artifact configuration from the server
+// configuration.
 //
 // Only the artifact settings and the connection string are read: the CLI
 // must not require a full server environment, but it must honour the same
-// TASKMESH_ARTIFACTS_STAGED_TTL value as the API.
-func maintenanceSettings(dsn string) (root string, ttl time.Duration, err error) {
-	cfg, err := config.LoadFrom(func(name string) (string, bool) {
-		switch name {
-		case "TASKMESH_DATABASE_DSN":
+// backend, S3 and TTL values as the API.
+func artifactSettings(dsn string) (config.Config, error) {
+	return config.LoadFrom(func(name string) (string, bool) {
+		switch {
+		case name == "TASKMESH_DATABASE_DSN":
 			return dsn, dsn != ""
-		case "TASKMESH_ARTIFACTS_ROOT_DIR", "TASKMESH_ARTIFACTS_STAGED_TTL":
+		case strings.HasPrefix(name, "TASKMESH_ARTIFACTS_"):
 			return os.LookupEnv(name)
 		default:
 			return "", false
 		}
 	})
-	if err != nil {
-		return "", 0, err
-	}
-	return cfg.Artifacts.RootDir, cfg.Artifacts.StagedTTL, nil
 }
 
 // splitList splits a comma separated list of values.

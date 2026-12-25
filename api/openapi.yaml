@@ -132,6 +132,26 @@ paths:
             minimum: 1
             maximum: 500
             default: 100
+        - name: comments_limit
+          in: query
+          description: |
+            Maximum number of comments returned in the `comments`
+            preview, newest first. An absent value defaults to 50;
+            `0` suppresses the preview (`comments` is empty and
+            `comments_next_cursor` is null); values outside 0..100
+            are rejected as invalid.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 100
+            default: 50
+        - name: comments_cursor
+          in: query
+          description: |
+            Opaque keyset cursor continuing a previous comments
+            preview. Must not be set when `comments_limit` is 0.
+          schema:
+            type: string
       responses:
         "200":
           description: The task.
@@ -333,6 +353,64 @@ paths:
               schema:
                 $ref: "#/components/schemas/ReviewResult"
         "409":
+          $ref: "#/components/responses/Error"
+
+  /v1/tasks/{id}/comments:
+    parameters:
+      - $ref: "#/components/parameters/TaskID"
+      - $ref: "#/components/parameters/RequestKey"
+    post:
+      tags: [tasks]
+      summary: Add an immutable comment to a task
+      description: |
+        Requires the `tasks:comment` scope and project membership.
+        The author is the authenticated principal; `author_id`, `id`
+        and `created_at` must not be sent. Optional `run_id`,
+        `review_id` and `finding_id` links must belong to the same
+        task; `finding_id` requires `review_id` and a finding of
+        that review. A body over 16 KiB is `payload_too_large`; a
+        task with 10000 comments rejects new ones with
+        `comments_limit_reached`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommentCreateRequest"
+      responses:
+        "201":
+          description: The created comment.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommentResult"
+        "409":
+          $ref: "#/components/responses/Error"
+    get:
+      tags: [tasks]
+      summary: List the comments of a task
+      parameters:
+        - name: cursor
+          in: query
+          description: Opaque keyset cursor from a previous page.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          description: Page size, 1..100 (default 50).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: A page of comments, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommentList"
+        "404":
           $ref: "#/components/responses/Error"
 
   /v1/claims:
@@ -935,6 +1013,20 @@ components:
             The most recent review of the task (any decision), or `null` when
             the task has never been reviewed. The same object as the first
             element of `reviews`, not a copy.
+        comments:
+          type: array
+          description: |
+            Bounded preview of the task comments (default 50,
+            maximum 100), newest first. Independent of `reviews`.
+          items:
+            $ref: "#/components/schemas/Comment"
+        comments_next_cursor:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: |
+            Opaque cursor continuing the comments preview, or `null`
+            when the preview is suppressed or exhausted.
 
     SchedulingDiagnostics:
       type: object
@@ -1788,6 +1880,83 @@ components:
         review:
           type: object
           additionalProperties: true
+
+    CommentCreateRequest:
+      type: object
+      required: [body]
+      properties:
+        body:
+          type: string
+          description: |
+            Comment text, at most 16384 UTF-8 bytes and not
+            whitespace-only. Untrusted input: secrets must not be
+            placed in comments.
+        run_id:
+          type: string
+          format: uuid
+          description: Optional run of the same task.
+        review_id:
+          type: string
+          format: uuid
+          description: Optional review of the same task.
+        finding_id:
+          type: string
+          format: uuid
+          description: |
+            Optional finding of `review_id`; requires `review_id`.
+        request_key:
+          type: string
+          description: |
+            Mandatory idempotency key (header `X-Request-Key`
+            also accepted and wins when both are sent).
+
+    Comment:
+      type: object
+      required: [id, task_id, author_id, body, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        task_id:
+          type: string
+          format: uuid
+        author_id:
+          type: string
+          format: uuid
+        run_id:
+          type: string
+          format: uuid
+        review_id:
+          type: string
+          format: uuid
+        finding_id:
+          type: string
+          format: uuid
+        body:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    CommentResult:
+      type: object
+      required: [comment]
+      properties:
+        comment:
+          $ref: "#/components/schemas/Comment"
+
+    CommentList:
+      type: object
+      required: [comments, next_cursor]
+      properties:
+        comments:
+          type: array
+          items:
+            $ref: "#/components/schemas/Comment"
+        next_cursor:
+          anyOf:
+            - type: string
+            - type: "null"
 
     Artifact:
       type: object

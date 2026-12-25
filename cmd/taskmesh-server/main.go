@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/taskmesh/taskmesh/internal/app"
@@ -24,6 +25,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/ratelimit"
 	"github.com/taskmesh/taskmesh/internal/service/claim"
 	"github.com/taskmesh/taskmesh/internal/service/commands"
+	"github.com/taskmesh/taskmesh/internal/service/comments"
 	"github.com/taskmesh/taskmesh/internal/service/runs"
 	"github.com/taskmesh/taskmesh/internal/service/tasks"
 	"github.com/taskmesh/taskmesh/internal/store/postgres"
@@ -72,7 +74,7 @@ func run() error {
 	}
 	defer pool.Close()
 
-	storage, err := artifacts.NewLocalStorage(cfg.Artifacts.RootDir)
+	storage, err := artifacts.NewConfiguredStorage(cfg.Artifacts)
 	if err != nil {
 		return err
 	}
@@ -91,16 +93,28 @@ func run() error {
 		MaxEventsPerMinute: cfg.Limits.EventRatePerMinute,
 	})
 	commandService := commands.NewService(pool)
+	commentService := comments.NewService(pool)
 	artifactLimits := artifacts.DefaultLimits()
 	artifactLimits.MaxArtifactBytes = cfg.Artifacts.MaxArtifactBytes
 	artifactLimits = artifactLimits.Normalize()
-	artifactService := artifacts.NewService(pool, storage, artifacts.WithLimits(artifactLimits))
+	artifactOptions := []artifacts.Option{artifacts.WithLimits(artifactLimits)}
+	if strings.EqualFold(strings.TrimSpace(cfg.Artifacts.Backend), config.ArtifactBackendS3) {
+		// Mixed rows exist while artifacts migrate from the filesystem to
+		// S3: keep the local directory readable for not-yet-migrated rows.
+		fsStorage, err := artifacts.NewLocalStorage(cfg.Artifacts.RootDir)
+		if err != nil {
+			return err
+		}
+		artifactOptions = append(artifactOptions, artifacts.WithStorage(artifacts.BackendFilesystem, fsStorage))
+	}
+	artifactService := artifacts.NewService(pool, storage, artifactOptions...)
 
 	restHandler, mcpHandler := newHandlers(cfg, sharedDeps{
 		tasks:          taskService,
 		claims:         claimService,
 		runs:           runService,
 		commands:       commandService,
+		comments:       commentService,
 		artifacts:      artifactService,
 		auth:           authenticator,
 		health:         health,
@@ -142,6 +156,7 @@ type sharedDeps struct {
 	claims         *claim.Service
 	runs           *runs.Service
 	commands       *commands.Service
+	comments       *comments.Service
 	artifacts      *artifacts.Service
 	auth           *auth.Authenticator
 	health         *app.HealthHandler
@@ -168,6 +183,7 @@ func newHandlers(cfg config.Config, deps sharedDeps) (rest, mcp http.Handler) {
 		Claims:    deps.claims,
 		Runs:      deps.runs,
 		Commands:  deps.commands,
+		Comments:  deps.comments,
 		Artifacts: deps.artifacts,
 		Auth:      deps.auth,
 		Health:    deps.health,
@@ -187,6 +203,7 @@ func newHandlers(cfg config.Config, deps sharedDeps) (rest, mcp http.Handler) {
 		Claims:    deps.claims,
 		Runs:      deps.runs,
 		Commands:  deps.commands,
+		Comments:  deps.comments,
 		Artifacts: deps.artifacts,
 		Auth:      deps.auth,
 		Limits: mcpserver.Limits{

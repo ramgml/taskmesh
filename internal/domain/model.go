@@ -275,6 +275,22 @@ type ReviewFinding struct {
 	Required bool            `json:"required"`
 }
 
+// TaskComment is an immutable short message in the context of a task
+// (SPEC §9.4). It is a conversation record, not a lifecycle transition:
+// creating one never changes the task status, a run or a review. The
+// optional run/review/finding links are navigation only; a finding link
+// is valid only together with the review that owns the finding.
+type TaskComment struct {
+	ID        CommentID        `json:"id"`
+	TaskID    TaskID           `json:"task_id"`
+	AuthorID  AgentID          `json:"author_id"`
+	RunID     *RunID           `json:"run_id,omitempty"`
+	ReviewID  *ReviewID        `json:"review_id,omitempty"`
+	FindingID *ReviewFindingID `json:"finding_id,omitempty"`
+	Body      string           `json:"body"`
+	CreatedAt time.Time        `json:"created_at"`
+}
+
 // GitProfile is a registered Git remote profile of a project (SPEC §26 GIT-001).
 type GitProfile struct {
 	ID              GitProfileID `json:"id"`

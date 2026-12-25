@@ -46,6 +46,7 @@ const (
 	CodeInvalidRequest        ErrorCode = "invalid_request"
 	CodeInternal              ErrorCode = "internal_error"
 	CodeDependencyUnresolved  ErrorCode = "dependency_unresolved"
+	CodeCommentsLimitReached  ErrorCode = "comments_limit_reached"
 	CodeManagedOnlyDiagnostic ErrorCode = "managed_execution_required"
 )
 
@@ -85,6 +86,7 @@ func AllErrorCodes() []ErrorCode {
 		CodeRateLimited,
 		CodeInvalidRequest,
 		CodeInternal,
+		CodeCommentsLimitReached,
 	}
 }
 

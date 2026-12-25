@@ -111,6 +111,29 @@ func WithLimits(limits Limits) Option {
 	}
 }
 
+// Storage backends recorded in artifacts.storage_backend.
+const (
+	// BackendFilesystem is the local-directory backend.
+	BackendFilesystem = "filesystem"
+	// BackendS3 is the S3-compatible backend.
+	BackendS3 = "s3"
+)
+
+// WithStorage registers an additional backend storage.
+//
+// The storage passed to NewService is the primary backend used for new
+// artifacts. During a migration rows of both backends exist, and reads and
+// removals are routed by the storage_backend column of the row; this option
+// registers the other backend for that mixed period.
+func WithStorage(backend string, storage Storage) Option {
+	return func(service *Service) {
+		if service.storages == nil {
+			service.storages = map[string]Storage{}
+		}
+		service.storages[backend] = storage
+	}
+}
+
 // Storage is the content storage of the artifacts.
 type Storage interface {
 	// Put writes the content of an artifact and returns its path.
@@ -136,6 +159,12 @@ func NewLocalStorage(root string) (*LocalStorage, error) {
 	}
 	return &LocalStorage{root: root}, nil
 }
+
+// Backend returns the backend name recorded for this storage.
+func (s *LocalStorage) Backend() string { return BackendFilesystem }
+
+// Root returns the storage root directory.
+func (s *LocalStorage) Root() string { return s.root }
 
 // Put writes the content of an artifact.
 func (s *LocalStorage) Put(ctx context.Context, key string, content io.Reader) (string, int64, error) {
@@ -216,6 +245,7 @@ type Service struct {
 	events    *eventstore.Repository
 	idem      *postgres.Store
 	storage   Storage
+	storages  map[string]Storage
 	limits    Limits
 }
 
@@ -228,6 +258,7 @@ func NewService(pool *pgxpool.Pool, storage Storage, options ...Option) *Service
 		events:    eventstore.NewRepository(pool),
 		idem:      postgres.NewStore(pool),
 		storage:   storage,
+		storages:  map[string]Storage{backendNameOf(storage): storage},
 		limits:    DefaultLimits(),
 	}
 	for _, option := range options {
@@ -445,6 +476,13 @@ func (s *Service) Create(ctx context.Context, principal *auth.Principal,
 	path, size, err := s.storage.Put(ctx, storageKey(run.ID, artifactID), content)
 	if err != nil {
 		return domain.Artifact{}, err
+	}
+	if size != staged.size {
+		_ = s.storage.Remove(ctx, path)
+		return domain.Artifact{}, domain.NewError(domain.CodeArtifactChecksum,
+			"the stored size does not match the staged content").
+			WithDetail("expected_size", staged.size).
+			WithDetail("reported_size", size)
 	}
 
 	artifact := domain.Artifact{
@@ -745,11 +783,15 @@ func (s *Service) Get(ctx context.Context, principal *auth.Principal,
 			"the artifact is not finalized")
 	}
 
-	path, err := s.pathOf(ctx, artifactID)
+	backend, ref, err := s.storageRefOf(ctx, artifactID)
 	if err != nil {
 		return domain.Artifact{}, nil, err
 	}
-	content, err := s.storage.Open(ctx, path)
+	storage, err := s.storageForBackend(backend)
+	if err != nil {
+		return domain.Artifact{}, nil, err
+	}
+	content, err := storage.Open(ctx, ref)
 	if err != nil {
 		return domain.Artifact{}, nil, err
 	}
@@ -802,11 +844,12 @@ func (s *Service) insert(ctx context.Context, tx pgx.Tx, artifact domain.Artifac
 	var stored domain.Artifact
 	err := tx.QueryRow(ctx,
 		`INSERT INTO artifacts (id, run_id, project_id, name, media_type, size,
-		    sha256, state, storage_path)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		    sha256, state, storage_path, storage_backend)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		 RETURNING id, run_id, project_id, name, media_type, size, sha256, state, created_at`,
 		artifact.ID, artifact.RunID, artifact.ProjectID, artifact.Name,
-		artifact.MediaType, artifact.Size, artifact.SHA256, artifact.State, path).
+		artifact.MediaType, artifact.Size, artifact.SHA256, artifact.State, path,
+		backendNameOf(s.storage)).
 		Scan(&stored.ID, &stored.RunID, &stored.ProjectID, &stored.Name,
 			&stored.MediaType, &stored.Size, &stored.SHA256, &stored.State,
 			&stored.CreatedAt)
@@ -816,18 +859,40 @@ func (s *Service) insert(ctx context.Context, tx pgx.Tx, artifact domain.Artifac
 	return stored, nil
 }
 
-// pathOf returns the storage path of an artifact.
-func (s *Service) pathOf(ctx context.Context, artifactID domain.ArtifactID) (string, error) {
-	var path *string
+// storageRefOf returns the backend and the opaque storage reference of an
+// artifact: a filesystem path or an S3 object key, selected by the row.
+func (s *Service) storageRefOf(ctx context.Context, artifactID domain.ArtifactID) (string, string, error) {
+	var ref *string
+	var backend string
 	if err := s.pool.QueryRow(ctx,
-		`SELECT storage_path FROM artifacts WHERE id = $1`, artifactID).Scan(&path); err != nil {
-		return "", fmt.Errorf("artifacts: read storage path: %w", err)
+		`SELECT storage_path, storage_backend FROM artifacts WHERE id = $1`, artifactID).
+		Scan(&ref, &backend); err != nil {
+		return "", "", fmt.Errorf("artifacts: read storage reference: %w", err)
 	}
-	if path == nil {
-		return "", domain.NewError(domain.CodeNotFound,
+	if ref == nil {
+		return "", "", domain.NewError(domain.CodeNotFound,
 			"the artifact has no stored content")
 	}
-	return *path, nil
+	return backend, *ref, nil
+}
+
+// storageForBackend returns the storage registered for a backend.
+func (s *Service) storageForBackend(backend string) (Storage, error) {
+	if storage, ok := s.storages[backend]; ok {
+		return storage, nil
+	}
+	return nil, fmt.Errorf("artifacts: no storage is registered for backend %q", backend)
+}
+
+// backendNameOf returns the backend name of a storage, defaulting to the
+// filesystem backend for storages that do not name themselves.
+func backendNameOf(storage Storage) string {
+	if named, ok := storage.(interface{ Backend() string }); ok {
+		if name := named.Backend(); name != "" {
+			return name
+		}
+	}
+	return BackendFilesystem
 }
 
 // projectOfTx returns the project of a task inside the given transaction.
