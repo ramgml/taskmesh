@@ -1287,3 +1287,22 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 ### Gate F-B/C — Findings delivery
 
 После IMP-801–810: воркер на чистом universal MCP-клиенте проходит цикл `review → changes_requested → claim continuation с findings → approve` для задачи без Git-профиля и с Git-профилем; все гейты §4 зелёные; review координатора пройден.
+
+**Статус §16:** выполнено и смержено (PR #17 — IMP-801–810 база findings delivery; PR #18 — content_revision split, лимит reviews, resolved_finding_ids). Деплой на стенд hermes-orenda выполнен дважды (dc4517e, затем c1119fc с миграциями 00005–00007), live-check 25/25. TaskMesh-карточки IMP-801…810 закрыты координатором как выполненные в составе PR #17/#18.
+
+## 17. Backlog: последующие этапы SPEC §31 и отложенные решения
+
+Задачи этого раздела — эпики, а не готовые к claim карточки: каждая требует отдельной спецификации (SPEC или OBS-документ), разложения на атомарные IMP-задачи по правилам §1–§2 и явного разрешения владельца. В TaskMesh карточки не заводятся до такой спецификации, чтобы свободный агент не взял неописанную работу.
+
+| Эпик | Статус на 2026-12-25 | Следующий шаг |
+|---|---|---|
+| Generic `agentctl` (OpenAPI-клиент) | Не реализован: универсальный `taskmesh-mcp` закрывает MCP-профиль, CLI-клиента нет | Спецификация командного скелета поверх OpenAPI |
+| Managed runner / reference headless execution | Реализован вне baseline: `cmd/taskmesh-runner` с systemd-юнитами на code-factory | Поддержание; reference headless = runner |
+| Local agent-node (node/workspace binding) | Не реализован | Спецификация binding и workspace-протокола |
+| Дополнительные MCP authorization flows | Bearer-профиль работает (remote MCP, stdio client); OAuth-подобных flows нет | Спецификация flows перед реализацией |
+| S3 artifacts backend | Файловый backend; S3 не подключён | Спецификация storage-интерфейса: filesystem → S3 с checksum/migration |
+| Metrics, quotas, scheduling improvements | Частично: rate-limit есть, observer metrics есть | Приоритизация метрик и квот по наблюдаемой нагрузке стенда |
+| Side-effect executor с fencing-aware authorization | Не реализован (в MVP сознательно исключён) | Отдельная спецификация безопасности до любого кода |
+| Merge queue для coding workflows | Не реализован как продукт; слияния идут через GitHub PR вручную | Спецификация очереди и её связи с review-гейтами |
+| Observer + OpenCode интеграция | Ядро observer реализовано и влито (OBS-IMP-001…009); observer-служба на стенде hermes-orenda отсутствует | Решение владельца о деплое observer и OpenCode-интеграции |
+| `task_comments` | Спецификация готова (`docs/TASK_COMMENTS_PROPOSAL.md`), реализация отложена | Подтверждение conversation-сценариев, scope `tasks:comment`, observer-политики |
