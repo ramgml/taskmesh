@@ -1146,3 +1146,144 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 - Если worker обнаружил пробел спецификации, он останавливается и возвращает вопрос оркестратору, а не выбирает semantics самостоятельно.
 - Если две задачи начали требовать одни migration/OpenAPI/generated files, они последовательно интегрируются через владельца поверхности.
 - План не является разрешением начинать кодинг, deploy или push без отдельной команды пользователя.
+
+## 16. Findings delivery (пост-MVP расширение)
+
+Основание: [FINDINGS_DELIVERY_SPEC.md](FINDINGS_DELIVERY_SPEC.md) (проект после команды architect/writer/tester, решения координатора — §2). Черновики и сценарии: `docs/review-findings-drafts/01-architecture.md`, `02-spec-text.md`, `03-tests.md`. Реализация по §9 спецификации: сначала нормативная синхронизация (IMP-801–803), затем код (IMP-804–808), затем acceptance (IMP-809) и уборка workaround (IMP-810). Правила §1–§4 и §15 действуют полностью; каждая задача — отдельный worktree `imp-<id>-<short-name>`, отдельный коммит, worker не пушит и не мержит.
+
+**Статус:** IMP-801–810 выполнены в общем рабочем дереве под координацией владельца сессии (гейты fmt-check/vet/test/race/integration зелёные по IMP-809, дефекты авторизации исправлены до gate). Коммиты по задачам, пуш и закрытие TaskMesh-карточек IMP-801…810 не выполнены и требуют отдельного решения владельца; TaskMesh-карточки остаются записями декомпозиции (IMP-801–803 `ready`, остальные `pending` по зависимостям) и прогонами через claim не закрывались.
+
+### Волны
+
+| Волна | Задачи | Параллельность |
+|---|---|---|
+| F-A | IMP-801, IMP-802, IMP-803 | Параллельно, разные файлы; решения §2 спецификации фиксированы до старта |
+| F-B | IMP-804, IMP-805, IMP-807 | Параллельно после Gate F-A, разные поверхности |
+| F-B2 | IMP-806, IMP-808 | После IMP-804/IMP-805 соответственно |
+| F-C | IMP-809 → IMP-810 | Последовательно |
+
+### IMP-801 — Синхронизация SPEC: требования FIND-001–013
+
+**Зависимости:** нет.
+
+**Scope:** только `docs/SPEC.md`.
+
+**Реализовать:** FIND-001…013 (текст — `02-spec-text.md` §2 с поправками FINDINGS_DELIVERY_SPEC §2–§3) в §18/§21/§23/§25/§26.2; правки REWORK-002/REWORK-003; ACC-030…034 в §30. Числовая `Task.revision` не меняется state-переходами как содержательный инвариант (FIND-002).
+
+**Критерии:** каждый FIND встречается один раз в нормативном тексте; ссылки REWORK/MCP-008 на FIND согласованы; нет противоречий с §26.2/REWORK-001…005.
+
+**Spec:** FINDINGS_DELIVERY_SPEC §3–§4, §9.
+
+### IMP-802 — Синхронизация DECISIONS и AGENT_PROTOCOL
+
+**Зависимости:** нет.
+
+**Scope:** только `docs/DECISIONS.md`, `docs/AGENT_PROTOCOL.md`.
+
+**Реализовать:** новая D-запись о read-модели findings (канонический Review, запрет записи в instructions, отклонённые альтернативы); в AGENT_PROTOCOL — чтение findings воркером (`task_get`, continuation claim, `event_list`), handoff без Git возвращает 200 `git_available:false`.
+
+**Критерии:** терминология и имена полей совпадают с IMP-801; D-запись не противоречит D15/D18/D19.
+
+**Spec:** FINDINGS_DELIVERY_SPEC §2, §5, §9.
+
+### IMP-803 — Синхронизация OpenAPI
+
+**Зависимости:** нет.
+
+**Scope:** только `api/openapi.yaml`.
+
+**Реализовать:** схемы `ReviewView`/`FindingView`; `reviews`/`last_review` в task read; `continuation` в claim response; `phase`/`summary`/`findings` в событии `task.reviewed`; nullable Git-поля и `git_available` в handoff read model; `finding.id` optional в review request (REST и MCP-описание).
+
+**Критерии:** OpenAPI валиден; поля 1-в-1 с §4 спецификации; generated bindings не требуются этой задачей.
+
+**Spec:** FINDINGS_DELIVERY_SPEC §3–§4.
+
+### Gate F-A — Нормативная синхронизация
+
+После IMP-801–803: координатор сводит имена полей и нумерацию FIND по трём файлам; расхождения правятся владельцами файлов до старта F-B.
+
+### IMP-804 — Handoff DTO и envelope без Git (FIND-006, FIND-007)
+
+**Зависимости:** IMP-801, IMP-802, IMP-803.
+
+**Scope:** `internal/service/githandoff/continuation.go`, `internal/service/githandoff/service.go`; при необходимости DTO в этом же пакете.
+
+**Реализовать:** top-level `findings` с JSON-тегом в нижнем регистре; `git_available`; `profile`/`handoff` nullable; `HandoffForRun` без Git handoff возвращает envelope (200 на транспорте) вместо `git_result_required`; вложенный `review` сохраняется.
+
+**Критерии:** unit/service тесты: Git run как раньше + credentials отсутствуют; non-Git run с review отдаёт findings; non-Git без review отдаёт `findings: []`, `review_id: null`.
+
+**Spec:** FIND-006, FIND-007; MCP-008.
+
+### IMP-805 — Проекция reviews в `task_get` (FIND-003)
+
+**Зависимости:** IMP-801, IMP-802, IMP-803.
+
+**Scope:** `internal/service/tasks/service.go` (read), `internal/httpapi/handlers.go` (GET task), `internal/mcpserver/server.go` (`task_get`) — владелец task_get envelope на обоих транспортах.
+
+**Реализовать:** `reviews[]` newest-first (`created_at DESC, id DESC`) и `last_review` из `reviewstore.ByTask*`; авторизация существующая (`tasks:read` + project).
+
+**Критерии:** REST/MCP паритет на одной БД; задача без review: `reviews: []`, `last_review: null`; `approved` последним: findings пустые.
+
+**Spec:** FIND-003, FIND-008, FIND-009.
+
+### IMP-806 — Continuation-блок в claim (FIND-004, FIND-012)
+
+**Зависимости:** IMP-804, IMP-801, IMP-802, IMP-803.
+
+**Scope:** `internal/service/claim/service.go`; подключение `BuildContinuation` из githandoff (без изменения его DTO из IMP-804).
+
+**Реализовать:** `claim.Result.continuation {review_id, continuation_of, task_revision, head_commit, summary, findings}` в той же транзакции, что аллокация Run; replay по request key возвращает сохранённый блок.
+
+**Критерии:** integration: changes_requested → явный и generic claim получают findings без handoff; обычный claim без continuation; конкурентный claim — один Run.
+
+**Spec:** FIND-004, FIND-008, FIND-012; REWORK-002.
+
+### IMP-807 — События `task.reviewed` с findings и фазой (FIND-005)
+
+**Зависимости:** IMP-801, IMP-802, IMP-803.
+
+**Scope:** `internal/service/commands/service.go` (review event), `internal/service/runs/terminal.go` (submitted event).
+
+**Реализовать:** фактический review: `phase: "decision"` + `summary`, `findings`, `task_id`, `task_revision`, `head_commit`; complete-before-review: `phase: "submitted"`, `review_id: null`, `findings: []`. Тип события не меняется.
+
+**Критерии:** REST/MCP `event_list` отдают одинаковый payload; старые события без фаз читаются.
+
+**Spec:** FIND-005, FIND-008.
+
+### IMP-808 — Паритет `finding.id` в MCP (FIND-013)
+
+**Зависимости:** IMP-805, IMP-801, IMP-802, IMP-803.
+
+**Scope:** `internal/mcpserver/server.go` (`task_review`).
+
+**Реализовать:** принимать клиентский `finding.id` как REST; отсутствующий — генерировать; уникальность внутри Review валидируется общим путём.
+
+**Критерии:** MCP review с явными id сохраняет их в `last_review` и continuation; повтор по request key не даёт `idempotency_conflict`.
+
+**Spec:** FIND-013, FIND-008, FIND-012.
+
+### IMP-809 — Acceptance и contract тесты findings delivery
+
+**Зависимости:** IMP-804, IMP-805, IMP-806, IMP-807, IMP-808.
+
+**Scope:** `tests/acceptance/`, `tests/contract/`, сервисные тесты затронутых пакетов.
+
+**Реализовать:** сценарии S-FND-01…18 и N-FND-01…14 из `03-tests.md` с поправками FINDINGS_DELIVERY_SPEC §2/§6 (handoff без Git = 200; ревизия = содержание, не число).
+
+**Критерии:** все гейты §4 зелёные на реальном PostgreSQL, включая `make race`; REST/MCP паритет покрыт; ACC-030…034 имеют evidence.
+
+**Spec:** FIND-001…013, ACC-030…034, ACC-019.
+
+### IMP-810 — Уборка workaround и трассировка
+
+**Зависимости:** IMP-809.
+
+**Scope:** `docs/ACC_TRACEABILITY.md`; операционная правка задачи advance-base (`9bab9539…`) revisioned PATCH без append findings.
+
+**Реализовать:** убрать из `instructions` задачи advance-base блок «Ревью прогона…» отдельной ревизией; отметить FIND/ACC evidence в трассировке; статус задач §16.
+
+**Критерии:** instructions задачи не содержат findings-текста; трассировка ссылается на коммиты IMP-801–809.
+
+### Gate F-B/C — Findings delivery
+
+После IMP-801–810: воркер на чистом universal MCP-клиенте проходит цикл `review → changes_requested → claim continuation с findings → approve` для задачи без Git-профиля и с Git-профилем; все гейты §4 зелёные; review координатора пройден.

@@ -4,6 +4,7 @@ package commands_test
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -91,6 +92,22 @@ func (f *fixture) claimTask(t *testing.T, taskID domain.TaskID) domain.Run {
 		t.Fatalf("Claim: %v", err)
 	}
 	return *result.Run
+}
+
+// latestReviewedEvent returns the payload of the newest task.reviewed event.
+func (f *fixture) latestReviewedEvent(t *testing.T, taskID domain.TaskID) map[string]any {
+	t.Helper()
+	var data []byte
+	if err := f.harness.Pool.QueryRow(context.Background(),
+		`SELECT data FROM task_events WHERE task_id = $1 AND type = 'task.reviewed'
+		 ORDER BY cursor DESC LIMIT 1`, taskID).Scan(&data); err != nil {
+		t.Fatalf("read the reviewed event: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatalf("decode the reviewed event: %v", err)
+	}
+	return payload
 }
 
 func TestCancelClosesTheRunAndBlocksTheDependents(t *testing.T) {
@@ -204,11 +221,12 @@ func TestChangesRequestedMovesTheTaskToReady(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
+	findingID := domain.NewReviewFindingID()
 	result, err := f.commands.Review(ctx, f.principal, commands.ReviewRequest{
 		TaskID: task.ID, RunID: run.ID, TaskRevision: current.Revision,
 		Decision: domain.ReviewDecisionChangesRequested, Summary: "fix the bug",
 		Findings: []domain.ReviewFinding{{
-			ID: domain.NewReviewFindingID(), Severity: "major",
+			ID: findingID, Severity: "major",
 			Body: "the parser drops the last token", Required: true,
 		}},
 	})
@@ -229,6 +247,41 @@ func TestChangesRequestedMovesTheTaskToReady(t *testing.T) {
 	}
 	if len(result.Review.Findings) != 1 {
 		t.Fatalf("findings = %d", len(result.Review.Findings))
+	}
+
+	// The decision event carries the phase and the full review beside the
+	// legacy keys (SPEC FIND-005).
+	event := f.latestReviewedEvent(t, task.ID)
+	if event["phase"] != "decision" {
+		t.Fatalf("phase = %v", event["phase"])
+	}
+	if event["task_id"] != string(task.ID) {
+		t.Fatalf("task_id = %v", event["task_id"])
+	}
+	if event["task_revision"] != float64(result.Review.TaskRevision) {
+		t.Fatalf("task_revision = %v, want %d", event["task_revision"], result.Review.TaskRevision)
+	}
+	if event["summary"] != "fix the bug" {
+		t.Fatalf("summary = %v", event["summary"])
+	}
+	if head, ok := event["head_commit"].(string); !ok || head != result.Review.HeadCommit {
+		t.Fatalf("head_commit = %v, want %q", event["head_commit"], result.Review.HeadCommit)
+	}
+	findings, ok := event["findings"].([]any)
+	if !ok || len(findings) != 1 {
+		t.Fatalf("findings = %v", event["findings"])
+	}
+	finding, ok := findings[0].(map[string]any)
+	if !ok || finding["id"] != string(findingID) || finding["severity"] != "major" ||
+		finding["body"] != "the parser drops the last token" || finding["required"] != true {
+		t.Fatalf("finding = %v", findings[0])
+	}
+	if event["decision"] != string(domain.ReviewDecisionChangesRequested) ||
+		event["review_id"] != string(result.Review.ID) ||
+		event["head"] != result.Review.HeadCommit ||
+		event["revision"] != float64(result.Task.Revision) ||
+		event["status"] != string(domain.TaskStatusReady) {
+		t.Fatalf("legacy fields are missing: %v", event)
 	}
 	if result.Task.FailedAttempts != 0 {
 		t.Fatalf("failed attempts = %d", result.Task.FailedAttempts)

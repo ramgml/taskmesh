@@ -384,11 +384,12 @@ func (h *handler) getTask(w http.ResponseWriter, r *http.Request, principal *aut
 		return
 	}
 
-	task, err := h.deps.Tasks.Get(r.Context(), principal, domain.TaskID(id))
+	detail, err := h.deps.Tasks.GetDetail(r.Context(), principal, domain.TaskID(id))
 	if err != nil {
 		writeError(w, err)
 		return
 	}
+	task := detail.Task
 
 	diagnostics, err := h.deps.Tasks.Diagnostics(r.Context(), principal, task.ID)
 	if err != nil {
@@ -411,6 +412,8 @@ func (h *handler) getTask(w http.ResponseWriter, r *http.Request, principal *aut
 		"diagnostics":  diagnostics,
 		"dependencies": dependencies,
 		"runs":         runs,
+		"reviews":      detail.Reviews,
+		"last_review":  detail.LastReview,
 	})
 }
 

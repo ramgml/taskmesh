@@ -15,10 +15,11 @@ import (
 )
 
 type fixture struct {
-	repo    *eventstore.Repository
-	taskID  domain.TaskID
-	agentID domain.AgentID
-	harness *testkit.Harness
+	repo      *eventstore.Repository
+	projectID domain.ProjectID
+	taskID    domain.TaskID
+	agentID   domain.AgentID
+	harness   *testkit.Harness
 }
 
 func newFixture(t *testing.T) fixture {
@@ -36,10 +37,11 @@ func newFixture(t *testing.T) fixture {
 		[]any{projectID, "task", "pending", agentID})
 
 	return fixture{
-		repo:    eventstore.NewRepository(h.Pool),
-		taskID:  domain.TaskID(taskID),
-		agentID: domain.AgentID(agentID),
-		harness: h,
+		repo:      eventstore.NewRepository(h.Pool),
+		projectID: domain.ProjectID(projectID),
+		taskID:    domain.TaskID(taskID),
+		agentID:   domain.AgentID(agentID),
+		harness:   h,
 	}
 }
 
@@ -165,6 +167,83 @@ func TestLastCursor(t *testing.T) {
 	}
 	if cursor != last.Cursor {
 		t.Fatalf("cursor = %d, want %d", cursor, last.Cursor)
+	}
+}
+
+func TestListFiltersByProject(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// A second project with its own task and events.
+	foreignProject := f.harness.InsertRow("projects", []string{"name"},
+		[]any{"other-" + t.Name()})
+	foreignTask := f.harness.InsertRow("tasks",
+		[]string{"project_id", "title", "status", "created_by"},
+		[]any{foreignProject, "foreign task", "pending", f.agentID})
+
+	f.append(t, eventstore.TypeTaskCreated, map[string]any{"marker": "own-1"})
+	f.append(t, eventstore.TypeTaskClaimed, map[string]any{"marker": "own-2"})
+
+	// Events of the foreign task and an event without a task.
+	tx, err := f.harness.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	foreignTaskID := domain.TaskID(foreignTask)
+	if _, err := f.repo.Append(ctx, tx, eventstore.Event{
+		TaskID:  &foreignTaskID,
+		AgentID: &f.agentID,
+		Type:    eventstore.TypeTaskCreated,
+		Data:    map[string]any{"marker": "BODY-DO-NOT-LEAK"},
+	}); err != nil {
+		t.Fatalf("Append foreign: %v", err)
+	}
+	if _, err := f.repo.Append(ctx, tx, eventstore.Event{
+		AgentID: &f.agentID,
+		Type:    eventstore.TypeTaskCreated,
+		Data:    map[string]any{"marker": "no-task"},
+	}); err != nil {
+		t.Fatalf("Append without task: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	// The own project sees only its own events; the task-less event is
+	// excluded by the inner join.
+	own, err := f.repo.List(ctx, eventstore.Filter{ProjectID: &f.projectID})
+	if err != nil {
+		t.Fatalf("List by own project: %v", err)
+	}
+	if len(own) != 2 {
+		t.Fatalf("own project events = %d, want 2: %+v", len(own), own)
+	}
+	for _, event := range own {
+		if event.TaskID == nil || *event.TaskID != f.taskID {
+			t.Fatalf("own project list returned a foreign event: %+v", event)
+		}
+	}
+
+	foreignProjectID := domain.ProjectID(foreignProject)
+	foreign, err := f.repo.List(ctx, eventstore.Filter{ProjectID: &foreignProjectID})
+	if err != nil {
+		t.Fatalf("List by foreign project: %v", err)
+	}
+	if len(foreign) != 1 {
+		t.Fatalf("foreign project events = %d, want 1: %+v", len(foreign), foreign)
+	}
+	if foreign[0].TaskID == nil || *foreign[0].TaskID != foreignTaskID {
+		t.Fatalf("foreign project event = %+v, want task %s", foreign[0], foreignTaskID)
+	}
+
+	// Without a project filter the repository keeps its global semantics
+	// (internal callers without a principal).
+	all, err := f.repo.List(ctx, eventstore.Filter{})
+	if err != nil {
+		t.Fatalf("List without project: %v", err)
+	}
+	if len(all) != 4 {
+		t.Fatalf("unfiltered events = %d, want 4", len(all))
 	}
 }
 

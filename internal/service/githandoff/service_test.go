@@ -4,6 +4,7 @@ package githandoff_test
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -765,6 +766,15 @@ func TestBuildContinuationPrefersTheReviewedAgent(t *testing.T) {
 	if continuation.PreferredUntil == nil {
 		t.Fatal("the preference must have a deadline")
 	}
+	if continuation.Summary != "fix it" {
+		t.Fatalf("summary = %q, want the stored review summary", continuation.Summary)
+	}
+	if continuation.TaskRevision != 1 {
+		t.Fatalf("task revision = %d, want the stored review revision 1", continuation.TaskRevision)
+	}
+	if continuation.HeadCommit != shaA {
+		t.Fatalf("head commit = %q, want %q", continuation.HeadCommit, shaA)
+	}
 }
 
 func TestBuildContinuationRejectsApproval(t *testing.T) {
@@ -820,5 +830,224 @@ func TestProfileOfAnotherProjectIsRejected(t *testing.T) {
 	})
 	if domain.CodeOf(err) != domain.CodeGitRemoteForbidden {
 		t.Fatalf("code = %q, want git_remote_forbidden", domain.CodeOf(err))
+	}
+}
+
+// addReview stores a changes-requested review with one finding of a run.
+func (f *fixture) addReview(t *testing.T, task domain.Task, run domain.Run) domain.Review {
+	t.Helper()
+	ctx := context.Background()
+
+	review := domain.Review{
+		ID:         domain.NewReviewID(),
+		TaskID:     task.ID,
+		RunID:      run.ID,
+		ReviewerID: f.agent,
+		Decision:   domain.ReviewDecisionChangesRequested,
+		Summary:    "needs rework",
+	}
+	_, err := f.harness.Pool.Exec(ctx,
+		`INSERT INTO task_reviews (id, task_id, run_id, task_revision, reviewer_id, decision, summary)
+		 VALUES ($1, $2, $3, 1, $4, 'changes_requested', $5)`,
+		review.ID, review.TaskID, review.RunID, review.ReviewerID, review.Summary)
+	if err != nil {
+		t.Fatalf("insert review: %v", err)
+	}
+
+	findingID := domain.NewReviewFindingID()
+	_, err = f.harness.Pool.Exec(ctx,
+		`INSERT INTO review_findings (review_id, finding_id, severity, path, line, body, required)
+		 VALUES ($1, $2, 'major', 'main.go', 7, 'fix the bug', true)`,
+		review.ID, findingID)
+	if err != nil {
+		t.Fatalf("insert finding: %v", err)
+	}
+	return review
+}
+
+// TestHandoffForRunWithoutGitReturnsReviewFindings checks that a run
+// without a Git handoff returns a successful envelope with the findings
+// of the linked review instead of git_result_required (FIND-007).
+func TestHandoffForRunWithoutGitReturnsReviewFindings(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	task := f.createTask(t, false)
+	run := f.createRun(t, task, 1)
+	review := f.addReview(t, task, run)
+
+	handoff, err := f.service.HandoffForRun(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("HandoffForRun: %v", err)
+	}
+	if handoff.GitAvailable {
+		t.Fatal("a run without a Git handoff must report git_available=false")
+	}
+	if handoff.Task.ID != task.ID || handoff.Run.ID != run.ID {
+		t.Fatalf("the envelope must carry the task and the run: %+v", handoff)
+	}
+	if handoff.Profile != nil || handoff.Handoff != nil {
+		t.Fatalf("profile and handoff must be null without Git: %+v %+v", handoff.Profile, handoff.Handoff)
+	}
+	if handoff.HeadCommit != nil || handoff.Delivery != nil || handoff.ResultRef != nil ||
+		handoff.BaseCommit != nil || handoff.TargetBranch != nil {
+		t.Fatalf("the Git scalars must be null without Git: %+v", handoff)
+	}
+	if handoff.Verification != nil {
+		t.Fatalf("verification must be null without Git, got %q", *handoff.Verification)
+	}
+	if handoff.Review == nil || handoff.Review.ID != review.ID {
+		t.Fatalf("review = %+v", handoff.Review)
+	}
+	if len(handoff.Findings) != 1 || handoff.Findings[0].Body != "fix the bug" {
+		t.Fatalf("findings = %+v", handoff.Findings)
+	}
+	if handoff.ReviewID == nil || *handoff.ReviewID != review.ID {
+		t.Fatalf("review_id = %v", handoff.ReviewID)
+	}
+	if handoff.Summary == nil || *handoff.Summary != review.Summary {
+		t.Fatalf("summary = %v", handoff.Summary)
+	}
+
+	encoded, err := json.Marshal(handoff)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"findings":[{`) {
+		t.Fatalf("the top-level findings key must be lower case: %s", encoded)
+	}
+	for _, key := range []string{
+		`"head_commit":null`, `"delivery":null`, `"result_ref":null`,
+		`"base_commit":null`, `"target_branch":null`, `"verification":null`,
+	} {
+		if !strings.Contains(string(encoded), key) {
+			t.Fatalf("the JSON must contain %s: %s", key, encoded)
+		}
+	}
+	if strings.Contains(string(encoded), `"Findings":`) {
+		t.Fatalf("the JSON must not contain the capitalized Findings key: %s", encoded)
+	}
+}
+
+// TestHandoffForRunWithoutGitAndWithoutReview checks the empty envelope:
+// findings=[], review_id=null, summary=null (FIND-007).
+func TestHandoffForRunWithoutGitAndWithoutReview(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	task := f.createTask(t, false)
+	run := f.createRun(t, task, 1)
+
+	handoff, err := f.service.HandoffForRun(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("HandoffForRun: %v", err)
+	}
+	if handoff.GitAvailable || handoff.Profile != nil || handoff.Handoff != nil {
+		t.Fatalf("the Git envelope must be empty: %+v", handoff)
+	}
+	if handoff.Review != nil || handoff.ReviewID != nil || handoff.Summary != nil {
+		t.Fatalf("review fields must be null without a review: %+v", handoff)
+	}
+	if handoff.HeadCommit != nil || handoff.Delivery != nil || handoff.ResultRef != nil ||
+		handoff.BaseCommit != nil || handoff.TargetBranch != nil || handoff.Verification != nil {
+		t.Fatalf("the Git scalars must be null without Git: %+v", handoff)
+	}
+	if handoff.Findings == nil || len(handoff.Findings) != 0 {
+		t.Fatalf("findings must be an empty array, got %+v", handoff.Findings)
+	}
+
+	encoded, err := json.Marshal(handoff)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, key := range []string{
+		`"git_available":false`, `"profile":null`, `"handoff":null`,
+		`"head_commit":null`, `"delivery":null`, `"result_ref":null`,
+		`"base_commit":null`, `"target_branch":null`, `"verification":null`,
+		`"findings":[]`, `"review":null`, `"review_id":null`, `"summary":null`,
+	} {
+		if !strings.Contains(string(encoded), key) {
+			t.Fatalf("the JSON must contain %s: %s", key, encoded)
+		}
+	}
+}
+
+// TestHandoffForRunWithGitKeepsTheContract checks that a Git run keeps
+// its previous read model, now with git_available=true and the top-level
+// review fields (FIND-006).
+func TestHandoffForRunWithGitKeepsTheContract(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	task := f.createTask(t, true)
+	run := f.createRun(t, task, 1)
+	review := f.addReview(t, task, run)
+	f.saveResult(t, run, shaA)
+
+	_, err := f.harness.Pool.Exec(ctx,
+		`UPDATE task_runs SET git_profile_id = $2, source_remote = $3, result_remote = $4,
+		    target_branch = 'main', result_ref = $5, base_commit = $6, delivery = 'remote'
+		 WHERE id = $1`,
+		run.ID, f.profile.ID, f.profile.SourceRemote, f.profile.ResultRemote,
+		"refs/heads/taskmesh/x/"+string(run.ID), shaB)
+	if err != nil {
+		t.Fatalf("attach the Git handoff: %v", err)
+	}
+
+	handoff, err := f.service.HandoffForRun(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("HandoffForRun: %v", err)
+	}
+	if !handoff.GitAvailable {
+		t.Fatal("a Git run must report git_available=true")
+	}
+	if handoff.Profile == nil || handoff.Profile.ID != f.profile.ID {
+		t.Fatalf("profile = %+v", handoff.Profile)
+	}
+	if handoff.Handoff == nil || handoff.Handoff.BaseCommit != shaB {
+		t.Fatalf("handoff = %+v", handoff.Handoff)
+	}
+	if handoff.HeadCommit == nil || *handoff.HeadCommit != shaA ||
+		handoff.BaseCommit == nil || *handoff.BaseCommit != shaB ||
+		handoff.TargetBranch == nil || *handoff.TargetBranch != "main" ||
+		handoff.Delivery == nil || *handoff.Delivery != "remote" ||
+		handoff.Verification == nil || *handoff.Verification != string(domain.VerificationSelfReported) {
+		t.Fatalf("Git scalars = head %v base %v branch %v delivery %v verification %v",
+			handoff.HeadCommit, handoff.BaseCommit, handoff.TargetBranch, handoff.Delivery, handoff.Verification)
+	}
+	if handoff.ResultRef == nil || *handoff.ResultRef != "refs/heads/taskmesh/x/"+string(run.ID) {
+		t.Fatalf("result ref = %v", handoff.ResultRef)
+	}
+	if handoff.Review == nil || handoff.Review.ID != review.ID || len(handoff.Findings) != 1 {
+		t.Fatalf("review = %+v findings = %+v", handoff.Review, handoff.Findings)
+	}
+	if handoff.ReviewID == nil || *handoff.ReviewID != review.ID {
+		t.Fatalf("review_id = %v", handoff.ReviewID)
+	}
+	if handoff.Summary == nil || *handoff.Summary != review.Summary {
+		t.Fatalf("summary = %v", handoff.Summary)
+	}
+
+	encoded, err := json.Marshal(handoff)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, key := range []string{
+		`"git_available":true`,
+		`"head_commit":"` + shaA + `"`,
+		`"delivery":"remote"`,
+		`"verification":"self_reported"`,
+		`"base_commit":"` + shaB + `"`,
+		`"target_branch":"main"`,
+		`"findings":[{`,
+	} {
+		if !strings.Contains(string(encoded), key) {
+			t.Fatalf("the JSON must contain %s: %s", key, encoded)
+		}
+	}
+	for _, key := range []string{`"Findings":`, `"BaseCommit":`, `"TargetBranch":`} {
+		if strings.Contains(string(encoded), key) {
+			t.Fatalf("the JSON must not contain the capitalized key %s: %s", key, encoded)
+		}
 	}
 }

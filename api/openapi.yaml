@@ -532,11 +532,14 @@ paths:
       summary: Get the Git handoff of a run
       responses:
         "200":
-          description: The handoff without credentials.
+          description: |
+            The handoff read model without credentials. A run without a Git
+            handoff still returns `200` with `git_available: false`, null Git
+            fields and the findings of the linked review, if any.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/GitHandoff"
+                $ref: "#/components/schemas/GitHandoffReadModel"
         "404":
           $ref: "#/components/responses/Error"
 
@@ -868,7 +871,7 @@ components:
 
     TaskDetail:
       type: object
-      required: [task]
+      required: [task, reviews, last_review]
       properties:
         task:
           $ref: "#/components/schemas/Task"
@@ -888,6 +891,21 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Run"
+        reviews:
+          type: array
+          description: |
+            All reviews of the task, newest first (`created_at` DESC, then
+            `id` DESC). Empty when the task has never been reviewed.
+          items:
+            $ref: "#/components/schemas/ReviewView"
+        last_review:
+          anyOf:
+            - $ref: "#/components/schemas/ReviewView"
+            - type: "null"
+          description: |
+            The most recent review of the task (any decision), or `null` when
+            the task has never been reviewed. The same object as the first
+            element of `reviews`, not a copy.
 
     SchedulingDiagnostics:
       type: object
@@ -1117,6 +1135,42 @@ components:
           $ref: "#/components/schemas/Run"
         handoff:
           $ref: "#/components/schemas/GitHandoff"
+        continuation:
+          anyOf:
+            - $ref: "#/components/schemas/ClaimContinuation"
+            - type: "null"
+          description: |
+            Present only when the claim creates a rework run after a
+            `changes_requested` review; absent or `null` for an ordinary
+            claim.
+
+    ClaimContinuation:
+      type: object
+      required: [review_id, continuation_of, task_revision, summary, findings]
+      properties:
+        review_id:
+          type: string
+          format: uuid
+          description: The review that requested the rework.
+        continuation_of:
+          type: string
+          format: uuid
+          description: The reviewed run continued by this claim.
+        task_revision:
+          type: integer
+          format: int64
+          description: The revision checked by the reviewer; matches `Review.task_revision`.
+        head_commit:
+          type: [string, "null"]
+          description: The reviewed head commit, or `null` for a non-Git result.
+        summary:
+          type: string
+          description: The summary of the requesting review.
+        findings:
+          type: array
+          description: The full findings of the requesting review.
+          items:
+            $ref: "#/components/schemas/FindingView"
 
     Run:
       type: object
@@ -1185,6 +1239,125 @@ components:
         delivery:
           type: string
           enum: [remote, bundle]
+
+    GitProfile:
+      type: object
+      required: [id, project_id, name, source_remote, result_remote, target_branch, result_ref_prefix, allowed_hosts]
+      properties:
+        id:
+          type: string
+          format: uuid
+        project_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        source_remote:
+          type: string
+        result_remote:
+          type: string
+        target_branch:
+          type: string
+        result_ref_prefix:
+          type: string
+        allowed_hosts:
+          type: array
+          items:
+            type: string
+
+    GitHandoffReadModel:
+      type: object
+      description: |
+        The read model of `GET /v1/runs/{id}/git-handoff` and its MCP
+        counterpart: the Git fields without credentials plus the review
+        findings of the run. Without a Git handoff `git_available` is
+        `false` and the Git fields are `null`, while `review`, `findings`,
+        `review_id` and `summary` still describe the linked review.
+      required: [git_available, profile, handoff, findings, review_id, summary, review]
+      properties:
+        git_available:
+          type: boolean
+          description: Whether the run has a Git handoff.
+        task:
+          $ref: "#/components/schemas/Task"
+        run:
+          $ref: "#/components/schemas/Run"
+        profile:
+          anyOf:
+            - $ref: "#/components/schemas/GitProfile"
+            - type: "null"
+          description: The Git profile of the project, or `null` without a Git handoff.
+        handoff:
+          anyOf:
+            - $ref: "#/components/schemas/GitHandoff"
+            - type: "null"
+          description: The immutable Git snapshot of the run, or `null` without a Git handoff.
+        head_commit:
+          type: [string, "null"]
+          description: The reported head commit, or `null` without a Git result.
+        delivery:
+          type: [string, "null"]
+          description: The delivery of the result (`remote` or `bundle`), or `null` without a Git result.
+        result_ref:
+          type: [string, "null"]
+          description: The server issued result ref, or `null` without a Git handoff.
+        base_commit:
+          type: [string, "null"]
+          description: The base commit of the run, or `null` without a Git handoff.
+        target_branch:
+          type: [string, "null"]
+          description: The target branch of the profile, or `null` without a Git handoff.
+        inputs:
+          type: array
+          description: The Git results the run was built on; empty without a Git result.
+          items:
+            type: object
+            properties:
+              run_id:
+                type: string
+                format: uuid
+              head_commit:
+                type: string
+        integration:
+          anyOf:
+            - $ref: "#/components/schemas/IntegrationManifest"
+            - type: "null"
+          description: The self reported integration manifest of a multi-input task.
+        checks:
+          type: array
+          description: The self reported checks of the result; empty without a Git result.
+          items:
+            type: string
+        verification:
+          type: [string, "null"]
+          description: The verification level of the result (`self_reported` or `runner_attested`), or `null` without a Git result.
+        review:
+          anyOf:
+            - $ref: "#/components/schemas/ReviewView"
+            - type: "null"
+          description: The review of the run, or `null` when the run has not been reviewed.
+        findings:
+          type: array
+          description: |
+            Top-level findings of the linked review in lower case; empty
+            when the run has no review.
+          items:
+            $ref: "#/components/schemas/FindingView"
+        review_id:
+          anyOf:
+            - type: string
+              format: uuid
+            - type: "null"
+          description: The id of the linked review, or `null` when the run has not been reviewed.
+        summary:
+          type: [string, "null"]
+          description: The summary of the linked review, or `null` when the run has not been reviewed.
+        continuation_of:
+          anyOf:
+            - type: string
+              format: uuid
+            - type: "null"
+          description: The reviewed run continued by this run, if any.
 
     GitResult:
       type: object
@@ -1357,17 +1530,109 @@ components:
         data:
           type: object
           additionalProperties: true
+          description: |
+            Free-form event payload. For `task.reviewed` events it carries
+            `phase` (`submitted` when a result is handed over for review,
+            `decision` for the actual review decision) and the new keys
+            below, together with the legacy keys `decision`, `review_id`,
+            `head`, `revision` and `status`, which keep their names. On
+            `phase: submitted` the review fields are `null` and `findings`
+            is empty; on `phase: decision` all fields below are present.
+          properties:
+            phase:
+              type: string
+              enum: [submitted, decision]
+              description: The phase of a `task.reviewed` event; consumers must distinguish the phases.
+            task_id:
+              type: string
+              format: uuid
+              description: The reviewed task.
+            task_revision:
+              type: [integer, "null"]
+              format: int64
+              description: The revision checked by the reviewer (`Review.task_revision`); `null` on the submitted phase.
+            summary:
+              type: string
+              description: The review summary on the decision phase; the result summary on the submitted phase.
+            findings:
+              type: array
+              description: The full findings of the review on the decision phase; empty on the submitted phase.
+              items:
+                $ref: "#/components/schemas/FindingView"
+            head_commit:
+              type: [string, "null"]
+              description: The reviewed head commit, or `null` for a non-Git result.
+        created_at:
+          type: string
+          format: date-time
+
+    FindingView:
+      type: object
+      description: A single structured review remark as stored in a review.
+      required: [id, severity, body, required]
+      properties:
+        id:
+          type: string
+          format: uuid
+        severity:
+          type: string
+        path:
+          type: [string, "null"]
+        line:
+          type: [integer, "null"]
+        body:
+          type: string
+        required:
+          type: boolean
+
+    ReviewView:
+      type: object
+      description: A stored immutable task review with its findings.
+      required: [id, task_id, run_id, task_revision, reviewer_id, decision, summary, findings, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        task_id:
+          type: string
+          format: uuid
+        run_id:
+          type: string
+          format: uuid
+        task_revision:
+          type: integer
+          format: int64
+        head_commit:
+          type: [string, "null"]
+          description: The reviewed head commit, or `null` for a non-Git result.
+        reviewer_id:
+          type: string
+          format: uuid
+        decision:
+          type: string
+          enum: [approved, changes_requested]
+        summary:
+          type: string
+        findings:
+          type: array
+          description: The findings of the review; empty for an approval.
+          items:
+            $ref: "#/components/schemas/FindingView"
         created_at:
           type: string
           format: date-time
 
     ReviewFinding:
       type: object
-      required: [id, severity, body]
+      description: A finding of a review request.
+      required: [severity, body]
       properties:
         id:
           type: string
           format: uuid
+          description: |
+            Optional in the request: a client supplied id is stored as is,
+            an absent id is generated by the server.
         severity:
           type: string
         path:

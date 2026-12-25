@@ -149,7 +149,8 @@ func (r *Repository) ByTaskTx(ctx context.Context, tx pgx.Tx,
 	return reviews, nil
 }
 
-// ByTask returns the reviews of a task, newest first.
+// ByTask returns the reviews of a task, newest first, together with
+// their findings in the store order.
 func (r *Repository) ByTask(ctx context.Context, taskID domain.TaskID) ([]domain.Review, error) {
 	rows, err := r.pool.Query(ctx,
 		`SELECT id, task_id, run_id, task_revision, head_commit, reviewer_id,
@@ -170,6 +171,13 @@ func (r *Repository) ByTask(ctx context.Context, taskID domain.TaskID) ([]domain
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("reviewstore: iterate reviews: %w", err)
+	}
+	for i := range reviews {
+		findings, err := r.findings(ctx, reviews[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		reviews[i].Findings = findings
 	}
 	return reviews, nil
 }

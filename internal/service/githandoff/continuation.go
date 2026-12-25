@@ -29,6 +29,15 @@ type Continuation struct {
 	PreferredUntil *time.Time
 	// Findings are the open findings of the review.
 	Findings []domain.ReviewFinding `json:"findings"`
+	// Summary is the summary of the review that requested the rework.
+	Summary string `json:"summary"`
+	// TaskRevision is the task revision checked by the reviewer
+	// (Review.TaskRevision).
+	TaskRevision int64 `json:"task_revision"`
+	// HeadCommit is the head commit recorded on the requesting review,
+	// empty for a non-Git result. Unlike BaseCommit it has no fallback
+	// to the reviewed run result.
+	HeadCommit string `json:"head_commit"`
 }
 
 // DefaultPreferredWindow is the duration of the assignment preference after
@@ -69,9 +78,29 @@ func (s *Service) BuildContinuation(ctx context.Context, review domain.Review,
 		deadline = &computed
 	}
 
-	findings, err := s.reviewFindings(ctx, review.ID)
+	stored, err := s.reviews.ByID(ctx, review.ID)
 	if err != nil {
 		return Continuation{}, err
+	}
+	findings := stored.Findings
+	if findings == nil {
+		findings = []domain.ReviewFinding{}
+	}
+
+	// The review passed by the caller is authoritative; the stored
+	// record only fills the fields a partially built review leaves
+	// empty (the same reason the findings are re-read above).
+	summary := review.Summary
+	if summary == "" {
+		summary = stored.Summary
+	}
+	taskRevision := review.TaskRevision
+	if taskRevision == 0 {
+		taskRevision = stored.TaskRevision
+	}
+	headCommit := review.HeadCommit
+	if headCommit == "" {
+		headCommit = stored.HeadCommit
 	}
 
 	return Continuation{
@@ -82,18 +111,10 @@ func (s *Service) BuildContinuation(ctx context.Context, review domain.Review,
 		PreferredAgentID: reviewedRun.AgentID,
 		PreferredUntil:   deadline,
 		Findings:         findings,
+		Summary:          summary,
+		TaskRevision:     taskRevision,
+		HeadCommit:       headCommit,
 	}, nil
-}
-
-// reviewFindings returns the findings of a review.
-func (s *Service) reviewFindings(ctx context.Context, reviewID domain.ReviewID) (
-	[]domain.ReviewFinding, error) {
-
-	stored, err := s.reviews.ByID(ctx, reviewID)
-	if err != nil {
-		return nil, err
-	}
-	return stored.Findings, nil
 }
 
 // ReviewerHandoff is the public read model of a reviewable result.
@@ -106,37 +127,60 @@ type ReviewerHandoff struct {
 	Task domain.Task `json:"task"`
 	// Run is the reviewed run.
 	Run domain.Run `json:"run"`
-	// Profile is the Git remote profile of the project.
-	Profile domain.GitProfile `json:"profile"`
-	// Handoff is the immutable Git snapshot of the run.
-	Handoff domain.GitHandoff `json:"handoff"`
-	// HeadCommit is the reported head commit.
-	HeadCommit string `json:"head_commit"`
-	// Delivery is the delivery of the result.
-	Delivery string `json:"delivery"`
-	// ResultRef is the server issued result ref.
-	ResultRef string `json:"result_ref"`
-	// BaseCommit is the base commit of the run.
-	BaseCommit string
-	// TargetBranch is the target branch of the profile.
-	TargetBranch string `json:"target_branch"`
+	// GitAvailable reports whether the run has a Git handoff. Without one
+	// the Git fields stay empty or null and the review fields still
+	// describe the linked review (FIND-007).
+	GitAvailable bool `json:"git_available"`
+	// Profile is the Git remote profile of the project, or nil without a
+	// Git handoff.
+	Profile *domain.GitProfile `json:"profile"`
+	// Handoff is the immutable Git snapshot of the run, or nil without a
+	// Git handoff.
+	Handoff *domain.GitHandoff `json:"handoff"`
+	// HeadCommit is the reported head commit, or nil without a Git
+	// result.
+	HeadCommit *string `json:"head_commit"`
+	// Delivery is the delivery of the result, or nil without a Git
+	// result.
+	Delivery *string `json:"delivery"`
+	// ResultRef is the server issued result ref, or nil without a Git
+	// handoff.
+	ResultRef *string `json:"result_ref"`
+	// BaseCommit is the base commit of the run, or nil without a Git
+	// handoff.
+	BaseCommit *string `json:"base_commit"`
+	// TargetBranch is the target branch of the profile, or nil without a
+	// Git handoff.
+	TargetBranch *string `json:"target_branch"`
 	// Inputs are the Git results the run was built on.
 	Inputs []domain.GitInputResult `json:"inputs"`
 	// Integration is the integration manifest of a multi-input task.
 	Integration *domain.IntegrationManifest `json:"integration,omitempty"`
 	// Checks are the self reported checks of the result.
 	Checks []string `json:"checks"`
-	// Verification is the verification level of the result.
-	Verification domain.VerificationLevel `json:"verification"`
+	// Verification is the verification level of the result, or nil
+	// without a Git result.
+	Verification *string `json:"verification"`
 	// Review is the review record of the run, if any.
-	Review *domain.Review `json:"review,omitempty"`
+	Review *domain.Review `json:"review"`
 	// Findings are the findings of the review.
-	Findings []domain.ReviewFinding
+	Findings []domain.ReviewFinding `json:"findings"`
+	// ReviewID is the id of the linked review, or nil when the run has
+	// not been reviewed.
+	ReviewID *domain.ReviewID `json:"review_id"`
+	// Summary is the summary of the linked review, or nil when the run
+	// has not been reviewed.
+	Summary *string `json:"summary"`
 	// ContinuationOf is the reviewed run of a rework.
 	ContinuationOf *domain.RunID `json:"continuation_of,omitempty"`
 }
 
 // HandoffForRun builds the reviewer read model of a run.
+//
+// A run without a Git handoff still returns a successful envelope
+// (FIND-007): the task and the run are loaded, the Git fields stay empty
+// or null with git_available=false, and the review and its findings are
+// returned through the linked review record.
 func (s *Service) HandoffForRun(ctx context.Context, runID domain.RunID) (ReviewerHandoff, error) {
 	run, err := s.runs.Get(ctx, runID)
 	if err != nil {
@@ -146,9 +190,21 @@ func (s *Service) HandoffForRun(ctx context.Context, runID domain.RunID) (Review
 	if err != nil {
 		return ReviewerHandoff{}, err
 	}
+
+	handoff := ReviewerHandoff{
+		Task:           task,
+		Run:            run,
+		Findings:       []domain.ReviewFinding{},
+		Inputs:         []domain.GitInputResult{},
+		Checks:         []string{},
+		ContinuationOf: run.ContinuationOf,
+	}
+
 	if run.GitHandoff == nil {
-		return ReviewerHandoff{}, domain.NewError(domain.CodeGitResultRequired,
-			"the run has no Git handoff")
+		if err := s.applyReview(ctx, &handoff, run.ID); err != nil {
+			return ReviewerHandoff{}, err
+		}
+		return handoff, nil
 	}
 
 	profile, err := s.profile(ctx, nil, task.ProjectID, run.GitHandoff.GitProfileID)
@@ -156,43 +212,68 @@ func (s *Service) HandoffForRun(ctx context.Context, runID domain.RunID) (Review
 		return ReviewerHandoff{}, err
 	}
 
-	handoff := ReviewerHandoff{
-		Task:           task,
-		Run:            run,
-		Profile:        profile,
-		Handoff:        *run.GitHandoff,
-		HeadCommit:     run.GitHandoff.BaseCommit,
-		Delivery:       run.GitHandoff.Delivery,
-		ResultRef:      run.GitHandoff.ResultRef,
-		BaseCommit:     run.GitHandoff.BaseCommit,
-		TargetBranch:   run.GitHandoff.TargetBranch,
-		Verification:   domain.VerificationSelfReported,
-		ContinuationOf: run.ContinuationOf,
-	}
+	handoff.GitAvailable = true
+	handoff.Profile = &profile
+	handoff.Handoff = run.GitHandoff
+	handoff.HeadCommit = stringPtr(run.GitHandoff.BaseCommit)
+	handoff.Delivery = stringPtr(run.GitHandoff.Delivery)
+	handoff.ResultRef = stringPtr(run.GitHandoff.ResultRef)
+	handoff.BaseCommit = stringPtr(run.GitHandoff.BaseCommit)
+	handoff.TargetBranch = stringPtr(run.GitHandoff.TargetBranch)
+	handoff.Verification = stringPtr(string(domain.VerificationSelfReported))
 
 	manifest, err := s.resultOf(ctx, run.ID)
 	if err != nil {
 		return ReviewerHandoff{}, err
 	}
 	if manifest != nil {
-		handoff.HeadCommit = manifest.HeadCommit
-		handoff.Delivery = manifest.Delivery
-		handoff.Inputs = manifest.InputResults
+		handoff.HeadCommit = stringPtr(manifest.HeadCommit)
+		handoff.Delivery = stringPtr(manifest.Delivery)
+		if manifest.InputResults != nil {
+			handoff.Inputs = manifest.InputResults
+		}
 		handoff.Integration = manifest.Integration
-		handoff.Checks = manifest.Checks
-		handoff.Verification = manifest.Verification
+		if manifest.Checks != nil {
+			handoff.Checks = manifest.Checks
+		}
+		handoff.Verification = stringPtr(string(manifest.Verification))
 	}
 
-	review, err := s.reviewOf(ctx, run.ID)
-	if err != nil {
+	if err := s.applyReview(ctx, &handoff, run.ID); err != nil {
 		return ReviewerHandoff{}, err
-	}
-	if review != nil {
-		handoff.Review = review
-		handoff.Findings = review.Findings
 	}
 
 	return handoff, nil
+}
+
+// stringPtr returns a pointer to a copy of value.
+func stringPtr(value string) *string {
+	return &value
+}
+
+// applyReview attaches the review of a run to the handoff, if any.
+//
+// Without a review the review stays null and the findings stay an empty
+// array (FIND-007).
+func (s *Service) applyReview(ctx context.Context, handoff *ReviewerHandoff,
+	runID domain.RunID) error {
+
+	review, err := s.reviewOf(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if review == nil {
+		return nil
+	}
+	handoff.Review = review
+	if review.Findings != nil {
+		handoff.Findings = review.Findings
+	}
+	reviewID := review.ID
+	handoff.ReviewID = &reviewID
+	summary := review.Summary
+	handoff.Summary = &summary
+	return nil
 }
 
 // resultOf returns the Git result manifest of a run, if any.

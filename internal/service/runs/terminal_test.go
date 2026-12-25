@@ -4,6 +4,7 @@ package runs_test
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/service/claim"
 	"github.com/taskmesh/taskmesh/internal/service/runs"
 	"github.com/taskmesh/taskmesh/internal/service/tasks"
+	"github.com/taskmesh/taskmesh/internal/store/postgres/eventstore"
 )
 
 func TestCompleteMovesTaskToDone(t *testing.T) {
@@ -54,13 +56,89 @@ func TestCompleteMovesTaskToReview(t *testing.T) {
 
 	result, err := f.runs.Complete(ctx, f.principal, runs.CompleteRequest{
 		RunID: claimed.Run.ID, FencingToken: claimed.Run.FencingToken,
-		Result: domain.RunResult{Outcome: "success"},
+		Result: domain.RunResult{Outcome: "success", Summary: "finished"},
 	})
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
 	if result.Status != domain.TaskStatusReview {
 		t.Fatalf("status = %q, want review", result.Status)
+	}
+
+	// The submitted event is marked so consumers can tell the handover
+	// apart from the review decision (SPEC FIND-005).
+	var data []byte
+	if err := f.harness.Pool.QueryRow(ctx,
+		`SELECT data FROM task_events WHERE task_id = $1 AND type = 'task.reviewed'
+		 ORDER BY cursor DESC LIMIT 1`, task.ID).Scan(&data); err != nil {
+		t.Fatalf("read the reviewed event: %v", err)
+	}
+	var event map[string]any
+	if err := json.Unmarshal(data, &event); err != nil {
+		t.Fatalf("decode the reviewed event: %v", err)
+	}
+	if event["phase"] != "submitted" {
+		t.Fatalf("phase = %v", event["phase"])
+	}
+	if event["task_id"] != string(task.ID) {
+		t.Fatalf("task_id = %v", event["task_id"])
+	}
+	if taskRevision, ok := event["task_revision"]; !ok || taskRevision != nil {
+		t.Fatalf("task_revision = %v, want null", event["task_revision"])
+	}
+	if headCommit, ok := event["head_commit"]; !ok || headCommit != nil {
+		t.Fatalf("head_commit = %v, want null", event["head_commit"])
+	}
+	if reviewID, ok := event["review_id"]; !ok || reviewID != nil {
+		t.Fatalf("review_id = %v, want null", event["review_id"])
+	}
+	if decision, ok := event["decision"]; !ok || decision != nil {
+		t.Fatalf("decision = %v, want null", event["decision"])
+	}
+	if findings, ok := event["findings"].([]any); !ok || len(findings) != 0 {
+		t.Fatalf("findings = %v, want empty", event["findings"])
+	}
+	if event["outcome"] != "success" || event["summary"] != "finished" ||
+		event["revision"] != float64(result.Task.Revision) ||
+		event["status"] != string(domain.TaskStatusReview) {
+		t.Fatalf("the submitted event lost its fields: %v", event)
+	}
+}
+
+// Events written before the phase existed stay readable (SPEC FIND-005).
+func TestLegacyReviewedEventWithoutPhaseIsReadable(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	task, run := f.claimTask(t)
+	legacy := `{"decision":"approved","review_id":"` + string(domain.NewReviewID()) +
+		`","head":"","revision":1,"status":"done"}`
+	if _, err := f.harness.Pool.Exec(ctx,
+		`INSERT INTO task_events (task_id, run_id, agent_id, type, data)
+		 VALUES ($1, $2, $3, 'task.reviewed', $4)`,
+		task.ID, run.ID, f.principal.AgentID, legacy); err != nil {
+		t.Fatalf("insert the legacy event: %v", err)
+	}
+
+	events, err := f.runs.Events(ctx, f.principal, eventstore.Filter{TaskID: &task.ID})
+	if err != nil {
+		t.Fatalf("Events: %v", err)
+	}
+	found := false
+	for _, event := range events {
+		if event.Type != eventstore.TypeTaskReviewed {
+			continue
+		}
+		found = true
+		if event.Data["decision"] != "approved" {
+			t.Fatalf("decision = %v", event.Data["decision"])
+		}
+		if _, hasPhase := event.Data["phase"]; hasPhase {
+			t.Fatalf("the legacy event must not gain a phase: %v", event.Data)
+		}
+	}
+	if !found {
+		t.Fatal("the legacy reviewed event must be listed")
 	}
 }
 

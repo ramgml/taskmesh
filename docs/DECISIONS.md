@@ -145,3 +145,23 @@
 **Цена.** Появляются второй deploy-компонент, отдельные DB-роли `taskmesh_observer_migrator` и `taskmesh_observer`, отдельная схема и миграции. Нужны poll/snapshot reconciliation, версионированный per-consumer snapshot, журнал мутаций delivery (STORE-004, STORE-023) и retention версий snapshot. Snapshot может быть stale относительно TaskMesh, поэтому claim подтверждает состояние только на момент одного чтения, а окончательная защита остаётся за `task_review`.
 
 **Ограничение.** Observer не является обязательным и не входит в baseline. Он не даёт файловой изоляции и не управляет процессами harness. Plugin, TUI и review coordinator остаются вне scope central observer; полная приёмка OBS-SPEC-001 без них не закрывается. Observer не удаляет idempotency records и события по TTL и не выполняет merge или production deploy.
+
+## D20. Findings доставляются через read-модель immutable Review
+
+**Решение.** `Review` — канонический immutable источник findings. Findings не
+записываются в `Task.instructions`, `acceptance_criteria`, `context` или
+`task_snapshot`; они проецируются без дублирования в `task_get` (`reviews[]`
+и `last_review`), continuation в `task_claim`, событие `task.reviewed` с
+`phase: "decision"` и публичный `run_git_handoff_get`. После `changes_requested`
+воркер получает тот же Review с `review_id`, `continuation_of`,
+`task_revision`, `head_commit`, `summary` и полным `findings`; для handoff без
+Git read model возвращает `200`, `git_available: false`, Git-поля `null`, но
+сохраняет Review/findings.
+
+**Причина.** Канонический Review сохраняет привязку findings к `run_id`,
+`task_revision` и проверенному head, а единая read-модель даёт одинаковую
+доставку через REST и MCP. Запись findings в `instructions` нарушает
+неизменность содержательного snapshot, запись в `task.context` использует
+мутабельный нетипизированный JSONB и не является источником истины. Отдельная
+`task_comments` сейчас избыточна для reviewer → worker доставки; она может
+появиться позднее для общих обсуждений и ссылаться на `review_id`/`finding_id`.
