@@ -17,6 +17,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -353,7 +355,17 @@ func (s *Service) Update(ctx context.Context, principal *auth.Principal,
 			WithDetail("expected_revision", req.ExpectedRevision)
 	}
 
+	before := task
 	applyUpdate(&task, req)
+
+	// The content revision grows only when a content field actually
+	// changes; a PATCH that repeats the current values is a lifecycle-only
+	// update (both numbers are computed from the diff under the row lock,
+	// never from the request).
+	intent := taskstore.LifecycleOnly
+	if contentChanged(before, task) {
+		intent = taskstore.ContentChange
+	}
 
 	if err := validateTask(&task); err != nil {
 		return domain.Task{}, err
@@ -367,7 +379,7 @@ func (s *Service) Update(ctx context.Context, principal *auth.Principal,
 		}
 	}
 
-	updated, err := s.tasks.Update(ctx, tx, task.ID, req.ExpectedRevision, task)
+	updated, err := s.tasks.Update(ctx, tx, task.ID, req.ExpectedRevision, task, intent)
 	if err != nil {
 		return domain.Task{}, err
 	}
@@ -377,8 +389,9 @@ func (s *Service) Update(ctx context.Context, principal *auth.Principal,
 		AgentID: &principal.AgentID,
 		Type:    eventstore.TypeTaskUpdated,
 		Data: map[string]any{
-			"revision": updated.Revision,
-			"status":   string(updated.Status),
+			"revision":         updated.Revision,
+			"content_revision": updated.ContentRevision,
+			"status":           string(updated.Status),
 		},
 	}); err != nil {
 		return domain.Task{}, err
@@ -414,8 +427,16 @@ func (s *Service) Get(ctx context.Context, principal *auth.Principal,
 	return task, nil
 }
 
+// DefaultReviewsLimit is the number of reviews GetDetail returns when
+// the caller does not set a limit (FIND-003).
+const DefaultReviewsLimit = 100
+
+// MaxReviewsLimit is the largest number of reviews GetDetail may return.
+const MaxReviewsLimit = 500
+
 // Detail is the task read projection shared by the REST and MCP task_get
-// tools (FIND-003, FIND-008): the task together with every review of it.
+// tools (FIND-003, FIND-008): the task together with its reviews, newest
+// first and bounded by the requested reviews limit.
 //
 // Reviews are newest-first (created_at DESC, id DESC, as ordered by the
 // store); LastReview is the first element of Reviews, or nil when the task
@@ -424,8 +445,9 @@ func (s *Service) Get(ctx context.Context, principal *auth.Principal,
 type Detail struct {
 	// Task is the task itself.
 	Task domain.Task `json:"task"`
-	// Reviews holds every review of the task, newest first. It is never
-	// nil: an unreviewed task projects to an empty array.
+	// Reviews holds up to the requested limit of reviews of the task,
+	// newest first. It is never nil: an unreviewed task projects to an
+	// empty array.
 	Reviews []domain.Review `json:"reviews"`
 	// LastReview is the most recent review of the task (any decision), or
 	// nil when the task has never been reviewed.
@@ -434,19 +456,34 @@ type Detail struct {
 
 // GetDetail returns a task together with its review projection.
 //
+// reviewsLimit bounds the returned reviews: zero selects
+// DefaultReviewsLimit, a negative value or a value above MaxReviewsLimit
+// is rejected with invalid_request. The reviews are newest first, so
+// LastReview is always the most recent review in full whenever the limit
+// is at least 1.
+//
 // The authorization is exactly that of Get (scope tasks:read plus project
 // membership, FIND-009): the reviews — and with them the findings — are
 // loaded only after Get has succeeded, so a refused read never exposes
 // findings.
 func (s *Service) GetDetail(ctx context.Context, principal *auth.Principal,
-	taskID domain.TaskID) (Detail, error) {
+	taskID domain.TaskID, reviewsLimit int) (Detail, error) {
 
 	task, err := s.Get(ctx, principal, taskID)
 	if err != nil {
 		return Detail{}, err
 	}
 
-	reviews, err := s.reviews.ByTask(ctx, taskID)
+	limit := reviewsLimit
+	if limit == 0 {
+		limit = DefaultReviewsLimit
+	}
+	if limit < 0 || limit > MaxReviewsLimit {
+		return Detail{}, domain.NewError(domain.CodeInvalidRequest,
+			"reviews_limit must be between 1 and %d", MaxReviewsLimit)
+	}
+
+	reviews, err := s.reviews.ByTaskLimited(ctx, taskID, limit)
 	if err != nil {
 		return Detail{}, err
 	}
@@ -543,7 +580,7 @@ func (s *Service) AddDependency(ctx context.Context, principal *auth.Principal,
 
 	updated := task
 	updated.Status = status
-	updated, err = s.tasks.Update(ctx, tx, taskID, task.Revision, updated)
+	updated, err = s.tasks.Update(ctx, tx, taskID, task.Revision, updated, taskstore.ContentChange)
 	if err != nil {
 		return domain.Task{}, err
 	}
@@ -553,8 +590,9 @@ func (s *Service) AddDependency(ctx context.Context, principal *auth.Principal,
 		AgentID: &principal.AgentID,
 		Type:    eventstore.TypeTaskUpdated,
 		Data: map[string]any{
-			"revision":   updated.Revision,
-			"depends_on": string(dependsOn),
+			"revision":         updated.Revision,
+			"content_revision": updated.ContentRevision,
+			"depends_on":       string(dependsOn),
 		},
 	}); err != nil {
 		return domain.Task{}, err
@@ -592,12 +630,22 @@ func (s *Service) RemoveDependency(ctx context.Context, principal *auth.Principa
 		return domain.Task{}, err
 	}
 
+	// A dependency mutation is a content change: both numbers grow,
+	// exactly like AddDependency, so a run claimed afterwards binds to
+	// the new content revision.
+	updated := task
+	updated, err = s.tasks.Update(ctx, tx, taskID, task.Revision, updated, taskstore.ContentChange)
+	if err != nil {
+		return domain.Task{}, err
+	}
+
 	if _, err := s.events.Append(ctx, tx, eventstore.Event{
-		TaskID:  &task.ID,
+		TaskID:  &updated.ID,
 		AgentID: &principal.AgentID,
 		Type:    eventstore.TypeTaskUpdated,
 		Data: map[string]any{
-			"revision":           task.Revision,
+			"revision":           updated.Revision,
+			"content_revision":   updated.ContentRevision,
 			"removed_dependency": string(dependsOn),
 		},
 	}); err != nil {
@@ -607,7 +655,7 @@ func (s *Service) RemoveDependency(ctx context.Context, principal *auth.Principa
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Task{}, fmt.Errorf("tasks: commit: %w", err)
 	}
-	return task, nil
+	return updated, nil
 }
 
 // Dependencies returns the tasks the given task depends on.
@@ -665,6 +713,8 @@ func (s *Service) Diagnostics(ctx context.Context, principal *auth.Principal,
 func (s *Service) buildTask(principal *auth.Principal, req CreateRequest) (domain.Task, error) {
 	task := domain.Task{
 		ID:                   domain.NewTaskID(),
+		Revision:             1,
+		ContentRevision:      1,
 		ProjectID:            principal.ProjectID,
 		ParentTaskID:         req.ParentTaskID,
 		Title:                strings.TrimSpace(req.Title),
@@ -741,6 +791,48 @@ func (s *Service) initialStatus(ctx context.Context, tx pgx.Tx,
 		}
 	}
 	return domain.TaskStatusReady, nil
+}
+
+// contentChanged reports whether any content field differs between two
+// versions of a task.
+//
+// Every field accepted by UpdateRequest (except the concurrency and
+// idempotency keys) is a content field: it belongs to the task brief or
+// the execution contract a run snapshot binds to. Status, current run,
+// fencing, failed attempts and lease data are lifecycle fields and never
+// count here.
+func contentChanged(before, after domain.Task) bool {
+	if before.Title != after.Title || before.Instructions != after.Instructions ||
+		before.Priority != after.Priority || before.MaxAttempts != after.MaxAttempts ||
+		before.LeaseSeconds != after.LeaseSeconds || before.BaseCommit != after.BaseCommit ||
+		before.ExecutionPolicy != after.ExecutionPolicy ||
+		before.ReviewPolicy != after.ReviewPolicy ||
+		before.WorkspaceMode != after.WorkspaceMode ||
+		before.AssignmentPolicy != after.AssignmentPolicy {
+		return true
+	}
+	if !slices.Equal(before.AcceptanceCriteria, after.AcceptanceCriteria) ||
+		!slices.Equal(before.RequiredCapabilities, after.RequiredCapabilities) ||
+		!slices.Equal(before.ExclusiveResources, after.ExclusiveResources) {
+		return true
+	}
+	if !before.AvailableAt.Equal(after.AvailableAt) {
+		return true
+	}
+	if len(before.Context) != 0 || len(after.Context) != 0 {
+		if !reflect.DeepEqual(before.Context, after.Context) {
+			return true
+		}
+	}
+	if !reflect.DeepEqual(before.GitProfileID, after.GitProfileID) ||
+		!reflect.DeepEqual(before.PreferredAgentID, after.PreferredAgentID) ||
+		!reflect.DeepEqual(before.IntegrationManifest, after.IntegrationManifest) {
+		return true
+	}
+	if !reflect.DeepEqual(before.PreferredUntil, after.PreferredUntil) {
+		return true
+	}
+	return false
 }
 
 // applyUpdate applies the changed fields of a request to a task.

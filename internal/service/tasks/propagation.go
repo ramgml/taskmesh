@@ -79,7 +79,7 @@ func (p *Propagator) propagate(ctx context.Context, tx pgx.Tx,
 		if changed {
 			updated := task
 			updated.Status = status
-			updated, err = p.tasks.Update(ctx, tx, task.ID, task.Revision, updated)
+			updated, err = p.tasks.Update(ctx, tx, task.ID, task.Revision, updated, taskstore.LifecycleOnly)
 			if err != nil {
 				return err
 			}
@@ -92,10 +92,11 @@ func (p *Propagator) propagate(ctx context.Context, tx pgx.Tx,
 				TaskID: &updated.ID,
 				Type:   eventType,
 				Data: map[string]any{
-					"revision": updated.Revision,
-					"status":   string(updated.Status),
-					"reason":   "dependency_" + string(outcome),
-					"source":   string(source),
+					"revision":         updated.Revision,
+					"content_revision": updated.ContentRevision,
+					"status":           string(updated.Status),
+					"reason":           "dependency_" + string(outcome),
+					"source":           string(source),
 				},
 			}); err != nil {
 				return err

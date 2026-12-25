@@ -23,8 +23,9 @@ func ptrString(value string) *string {
 // null without a Git handoff or a review (FIND-006, FIND-007).
 func TestReviewerHandoffJSONKeysAreLowerCase(t *testing.T) {
 	handoff := githandoff.ReviewerHandoff{
-		BaseCommit:   ptrString(jsonSHA),
-		TargetBranch: ptrString("main"),
+		ContentRevision: 7,
+		BaseCommit:      ptrString(jsonSHA),
+		TargetBranch:    ptrString("main"),
 		Findings: []domain.ReviewFinding{
 			{ID: domain.NewReviewFindingID(), Severity: "major", Body: "fix it", Required: true},
 		},
@@ -47,6 +48,7 @@ func TestReviewerHandoffJSONKeysAreLowerCase(t *testing.T) {
 		`"delivery":null`,
 		`"result_ref":null`,
 		`"verification":null`,
+		`"content_revision":7`,
 		`"review":null`,
 		`"review_id":null`,
 		`"summary":null`,

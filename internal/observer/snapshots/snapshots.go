@@ -435,14 +435,15 @@ func snapshotItem(version int64, task *source.Task, extra map[string]any) (Item,
 	// base_commit is deliberately absent: it would come from
 	// tasks.base_commit, which EVT-001a forbids as a source of Git metadata.
 	fields := map[string]any{
-		"task_id":        task.ID.String(),
-		"project_id":     task.ProjectID.String(),
-		"task_title":     task.Title,
-		"status":         task.Status,
-		"revision":       task.Revision,
-		"updated_at":     task.UpdatedAt.UTC().Format(time.RFC3339Nano),
-		"current_run_id": nullableUUID(task.CurrentRunID),
-		"review_policy":  task.ReviewPolicy,
+		"task_id":          task.ID.String(),
+		"project_id":       task.ProjectID.String(),
+		"task_title":       task.Title,
+		"status":           task.Status,
+		"revision":         task.Revision,
+		"content_revision": task.ContentRevision,
+		"updated_at":       task.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		"current_run_id":   nullableUUID(task.CurrentRunID),
+		"review_policy":    task.ReviewPolicy,
 	}
 	for key, value := range extra {
 		fields[key] = value

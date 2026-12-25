@@ -17,6 +17,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/service/githandoff"
 	"github.com/taskmesh/taskmesh/internal/store/postgres"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/eventstore"
+	"github.com/taskmesh/taskmesh/internal/store/postgres/taskstore"
 )
 
 // Backoff parameters of a retryable failure.
@@ -149,16 +150,17 @@ func (s *Service) Complete(ctx context.Context, principal *auth.Principal,
 	updated := ownership.Task
 	updated.Status = status
 	updated.CurrentRunID = nil
-	updated, err = s.tasks.Update(ctx, tx, updated.ID, ownership.Task.Revision, updated)
+	updated, err = s.tasks.Update(ctx, tx, updated.ID, ownership.Task.Revision, updated, taskstore.LifecycleOnly)
 	if err != nil {
 		return TerminalResult{}, err
 	}
 
 	data := map[string]any{
-		"outcome":  result.Outcome,
-		"summary":  result.Summary,
-		"revision": updated.Revision,
-		"status":   string(updated.Status),
+		"outcome":          result.Outcome,
+		"summary":          result.Summary,
+		"revision":         updated.Revision,
+		"content_revision": updated.ContentRevision,
+		"status":           string(updated.Status),
 	}
 	if eventType == eventstore.TypeTaskReviewed {
 		// The result is only handed over for review: there is no review
@@ -335,7 +337,7 @@ func (s *Service) Fail(ctx context.Context, principal *auth.Principal,
 
 	updated.Status = status
 	updated.CurrentRunID = nil
-	updated, err = s.tasks.Update(ctx, tx, updated.ID, ownership.Task.Revision, updated)
+	updated, err = s.tasks.Update(ctx, tx, updated.ID, ownership.Task.Revision, updated, taskstore.LifecycleOnly)
 	if err != nil {
 		return TerminalResult{}, err
 	}
@@ -350,13 +352,14 @@ func (s *Service) Fail(ctx context.Context, principal *auth.Principal,
 	}
 
 	data := map[string]any{
-		"reason":          reason,
-		"error":           runError.Code,
-		"retryable":       runError.Retryable,
-		"failed_attempts": updated.FailedAttempts,
-		"max_attempts":    updated.MaxAttempts,
-		"revision":        updated.Revision,
-		"status":          string(updated.Status),
+		"reason":           reason,
+		"error":            runError.Code,
+		"retryable":        runError.Retryable,
+		"failed_attempts":  updated.FailedAttempts,
+		"max_attempts":     updated.MaxAttempts,
+		"revision":         updated.Revision,
+		"content_revision": updated.ContentRevision,
+		"status":           string(updated.Status),
 	}
 	if run.Salvaged != nil {
 		// The failure also carries the work of the attempt. The flag is
@@ -514,7 +517,7 @@ func (s *Service) Block(ctx context.Context, principal *auth.Principal,
 	updated := ownership.Task
 	updated.Status = domain.TaskStatusBlocked
 	updated.CurrentRunID = nil
-	updated, err = s.tasks.Update(ctx, tx, updated.ID, ownership.Task.Revision, updated)
+	updated, err = s.tasks.Update(ctx, tx, updated.ID, ownership.Task.Revision, updated, taskstore.LifecycleOnly)
 	if err != nil {
 		return TerminalResult{}, err
 	}
@@ -525,9 +528,10 @@ func (s *Service) Block(ctx context.Context, principal *auth.Principal,
 		AgentID: &principal.AgentID,
 		Type:    eventstore.TypeTaskBlocked,
 		Data: map[string]any{
-			"reason":   req.Reason,
-			"revision": updated.Revision,
-			"status":   string(updated.Status),
+			"reason":           req.Reason,
+			"revision":         updated.Revision,
+			"content_revision": updated.ContentRevision,
+			"status":           string(updated.Status),
 		},
 	}); err != nil {
 		return TerminalResult{}, err
@@ -630,7 +634,7 @@ func (s *Service) Release(ctx context.Context, principal *auth.Principal,
 	updated := ownership.Task
 	updated.Status = status
 	updated.CurrentRunID = nil
-	updated, err = s.tasks.Update(ctx, tx, updated.ID, ownership.Task.Revision, updated)
+	updated, err = s.tasks.Update(ctx, tx, updated.ID, ownership.Task.Revision, updated, taskstore.LifecycleOnly)
 	if err != nil {
 		return TerminalResult{}, err
 	}
@@ -641,9 +645,10 @@ func (s *Service) Release(ctx context.Context, principal *auth.Principal,
 		AgentID: &principal.AgentID,
 		Type:    eventstore.TypeTaskReleased,
 		Data: map[string]any{
-			"reason":   req.Reason,
-			"revision": updated.Revision,
-			"status":   string(updated.Status),
+			"reason":           req.Reason,
+			"revision":         updated.Revision,
+			"content_revision": updated.ContentRevision,
+			"status":           string(updated.Status),
 		},
 	}); err != nil {
 		return TerminalResult{}, err

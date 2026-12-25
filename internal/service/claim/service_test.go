@@ -146,12 +146,8 @@ func (f *fixture) setupChangesRequested(t *testing.T,
 	}); err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
-	current, err := f.tasks.Get(ctx, f.principal, task.ID)
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
 	reviewed, err := f.commands.Review(ctx, f.principal, commands.ReviewRequest{
-		TaskID: task.ID, RunID: first.Run.ID, TaskRevision: current.Revision,
+		TaskID: task.ID, RunID: first.Run.ID, TaskRevision: first.Run.TaskRevision,
 		Decision: domain.ReviewDecisionChangesRequested,
 		Summary:  "fix it", Findings: findings,
 	})
@@ -192,6 +188,10 @@ func assertContinuation(t *testing.T, result claim.Result,
 	if block.TaskRevision != review.TaskRevision {
 		t.Fatalf("task_revision = %d, want Review.task_revision %d",
 			block.TaskRevision, review.TaskRevision)
+	}
+	if block.ContentRevision != review.TaskRevision {
+		t.Fatalf("content_revision = %d, want Review.task_revision %d",
+			block.ContentRevision, review.TaskRevision)
 	}
 	if block.HeadCommit != nil {
 		t.Fatalf("head_commit = %q, want null for a non-Git review", *block.HeadCommit)

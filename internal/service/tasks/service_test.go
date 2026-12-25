@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/taskmesh/taskmesh/internal/auth"
 	"github.com/taskmesh/taskmesh/internal/domain"
@@ -123,7 +124,7 @@ func TestGetDetailWithoutReviews(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	detail, err := f.service.GetDetail(ctx, f.principal, task.ID)
+	detail, err := f.service.GetDetail(ctx, f.principal, task.ID, 0)
 	if err != nil {
 		t.Fatalf("GetDetail: %v", err)
 	}
@@ -167,7 +168,7 @@ func TestGetDetailReviewsNewestFirst(t *testing.T) {
 	newer := f.insertReview(t, task, 2, domain.ReviewDecisionApproved,
 		"2026-01-02T00:00:00Z", nil)
 
-	detail, err := f.service.GetDetail(ctx, f.principal, task.ID)
+	detail, err := f.service.GetDetail(ctx, f.principal, task.ID, 0)
 	if err != nil {
 		t.Fatalf("GetDetail: %v", err)
 	}
@@ -201,6 +202,88 @@ func TestGetDetailReviewsNewestFirst(t *testing.T) {
 	}
 }
 
+func TestGetDetailReviewsLimit(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	task, err := f.service.Create(ctx, f.principal, tasks.CreateRequest{Title: "many reviews"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	const total = tasks.DefaultReviewsLimit + 5
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	inserted := make([]domain.Review, 0, total)
+	for i := 0; i < total; i++ {
+		inserted = append(inserted, f.insertReview(t, task, i+1,
+			domain.ReviewDecisionApproved,
+			base.Add(time.Duration(i)*time.Minute).Format(time.RFC3339), nil))
+	}
+	newest := inserted[total-1]
+	second := inserted[total-2]
+
+	// No limit: the projection is truncated to the newest DefaultReviewsLimit
+	// reviews and last_review is still the newest review in full.
+	detail, err := f.service.GetDetail(ctx, f.principal, task.ID, 0)
+	if err != nil {
+		t.Fatalf("GetDetail default: %v", err)
+	}
+	if len(detail.Reviews) != tasks.DefaultReviewsLimit {
+		t.Fatalf("default reviews = %d, want %d", len(detail.Reviews), tasks.DefaultReviewsLimit)
+	}
+	if detail.Reviews[0].ID != newest.ID {
+		t.Fatalf("default first review = %s, want newest %s", detail.Reviews[0].ID, newest.ID)
+	}
+	if want := inserted[total-tasks.DefaultReviewsLimit]; detail.Reviews[len(detail.Reviews)-1].ID != want.ID {
+		t.Fatalf("default last returned review = %s, want %s",
+			detail.Reviews[len(detail.Reviews)-1].ID, want.ID)
+	}
+	if detail.LastReview == nil || detail.LastReview != &detail.Reviews[0] ||
+		detail.LastReview.ID != newest.ID {
+		t.Fatal("last_review must be the newest review, identical to reviews[0]")
+	}
+
+	limited, err := f.service.GetDetail(ctx, f.principal, task.ID, 2)
+	if err != nil {
+		t.Fatalf("GetDetail limit=2: %v", err)
+	}
+	if len(limited.Reviews) != 2 {
+		t.Fatalf("limited reviews = %d, want 2", len(limited.Reviews))
+	}
+	if limited.Reviews[0].ID != newest.ID || limited.Reviews[1].ID != second.ID {
+		t.Fatalf("limited order = [%s %s], want [%s %s]",
+			limited.Reviews[0].ID, limited.Reviews[1].ID, newest.ID, second.ID)
+	}
+	if limited.LastReview == nil || limited.LastReview != &limited.Reviews[0] ||
+		limited.LastReview.ID != newest.ID {
+		t.Fatal("last_review must stay the newest review under an explicit limit")
+	}
+
+	all, err := f.service.GetDetail(ctx, f.principal, task.ID, tasks.MaxReviewsLimit)
+	if err != nil {
+		t.Fatalf("GetDetail limit=max: %v", err)
+	}
+	if len(all.Reviews) != total {
+		t.Fatalf("max-limit reviews = %d, want %d", len(all.Reviews), total)
+	}
+}
+
+func TestGetDetailReviewsLimitInvalid(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	task, err := f.service.Create(ctx, f.principal, tasks.CreateRequest{Title: "invalid limit"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	for _, limit := range []int{-1, -100, tasks.MaxReviewsLimit + 1} {
+		if _, err := f.service.GetDetail(ctx, f.principal, task.ID, limit); domain.CodeOf(err) != domain.CodeInvalidRequest {
+			t.Fatalf("limit %d: code = %q (%v), want invalid_request", limit, domain.CodeOf(err), err)
+		}
+	}
+}
+
 func TestGetDetailDoesNotLeakFindingsOnRefusedRead(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
@@ -219,7 +302,7 @@ func TestGetDetailDoesNotLeakFindingsOnRefusedRead(t *testing.T) {
 		ProjectID: domain.NewProjectID(),
 		Scopes:    []domain.Scope{domain.ScopeTasksRead},
 	}
-	detail, err := f.service.GetDetail(ctx, otherProject, task.ID)
+	detail, err := f.service.GetDetail(ctx, otherProject, task.ID, 0)
 	if domain.CodeOf(err) != domain.CodeProjectForbidden {
 		t.Fatalf("code = %q, want project_forbidden", domain.CodeOf(err))
 	}
@@ -232,7 +315,7 @@ func TestGetDetailDoesNotLeakFindingsOnRefusedRead(t *testing.T) {
 		ProjectID: f.principal.ProjectID,
 		Scopes:    []domain.Scope{domain.ScopeTasksCreate},
 	}
-	detail, err = f.service.GetDetail(ctx, noScope, task.ID)
+	detail, err = f.service.GetDetail(ctx, noScope, task.ID, 0)
 	if domain.CodeOf(err) != domain.CodeForbidden {
 		t.Fatalf("code = %q, want forbidden", domain.CodeOf(err))
 	}

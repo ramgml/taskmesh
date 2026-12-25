@@ -103,19 +103,24 @@ type ClaimRequest struct {
 
 // Claim is the dispatch claim response of API-020/API-022a.
 type Claim struct {
-	ClaimID             string    `json:"claim_id"`
-	DeliveryID          *string   `json:"delivery_id"`
-	EventID             uuid.UUID `json:"event_id"`
-	ConsumerID          string    `json:"consumer_id"`
-	Status              string    `json:"status"`
-	LeaseExpiresAt      time.Time `json:"lease_expires_at"`
-	ClaimToken          int64     `json:"claim_token"`
-	TaskID              uuid.UUID `json:"task_id"`
-	RunID               uuid.UUID `json:"run_id"`
-	ReviewedRunID       uuid.UUID `json:"reviewed_run_id"`
-	RunTaskRevision     int64     `json:"run_task_revision"`
-	CurrentTaskRevision *int64    `json:"current_task_revision"`
-	HeadCommit          string    `json:"head_commit"`
+	ClaimID         string    `json:"claim_id"`
+	DeliveryID      *string   `json:"delivery_id"`
+	EventID         uuid.UUID `json:"event_id"`
+	ConsumerID      string    `json:"consumer_id"`
+	Status          string    `json:"status"`
+	LeaseExpiresAt  time.Time `json:"lease_expires_at"`
+	ClaimToken      int64     `json:"claim_token"`
+	TaskID          uuid.UUID `json:"task_id"`
+	RunID           uuid.UUID `json:"run_id"`
+	ReviewedRunID   uuid.UUID `json:"reviewed_run_id"`
+	RunTaskRevision int64     `json:"run_task_revision"`
+	// CurrentTaskRevision is the task lifecycle version observed at
+	// claim time (advisory only; never compared with the run content
+	// token). CurrentContentRevision is the task content identity at
+	// the same moment.
+	CurrentTaskRevision    *int64 `json:"current_task_revision"`
+	CurrentContentRevision *int64 `json:"current_content_revision,omitempty"`
+	HeadCommit             string `json:"head_commit"`
 }
 
 // HeartbeatRequest is one POST /v1/observer/dispatches/{id}/heartbeat request.

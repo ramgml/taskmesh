@@ -162,7 +162,7 @@ func TestFindingsDeliveryContractSchemas(t *testing.T) {
 	requireFields(t, claimContinuation, "ClaimContinuation",
 		"review_id", "continuation_of", "task_revision", "summary", "findings")
 	for _, field := range []string{
-		"review_id", "continuation_of", "task_revision", "head_commit", "summary", "findings",
+		"review_id", "continuation_of", "task_revision", "content_revision", "head_commit", "summary", "findings",
 	} {
 		propertyOf(t, claimContinuation, "ClaimContinuation", field)
 	}
@@ -190,13 +190,26 @@ func TestFindingsDeliveryContractSchemas(t *testing.T) {
 	reviewView := schemaOf(t, "ReviewView")
 	requireFields(t, reviewView, "ReviewView",
 		"id", "task_id", "run_id", "task_revision", "reviewer_id",
-		"decision", "summary", "findings", "created_at")
+		"decision", "summary", "findings", "resolved_finding_ids", "created_at")
 	for _, field := range []string{
-		"id", "task_id", "run_id", "task_revision", "head_commit",
-		"reviewer_id", "decision", "summary", "findings", "created_at",
+		"id", "task_id", "run_id", "task_revision", "content_revision", "head_commit",
+		"reviewer_id", "decision", "summary", "findings", "resolved_finding_ids", "created_at",
 	} {
 		propertyOf(t, reviewView, "ReviewView", field)
 	}
+
+	taskSchema := schemaOf(t, "Task")
+	for _, field := range []string{"revision", "content_revision"} {
+		propertyOf(t, taskSchema, "Task", field)
+	}
+	runSchema := schemaOf(t, "Run")
+	propertyOf(t, runSchema, "Run", "task_lifecycle_revision")
+	runSnapshot := propertyOf(t, runSchema, "Run", "task_snapshot")
+	for _, field := range []string{"revision", "content_revision"} {
+		propertyOf(t, runSnapshot, "Run.task_snapshot", field)
+	}
+	reviewRequest := schemaOf(t, "ReviewRequest")
+	propertyOf(t, reviewRequest, "ReviewRequest", "resolved_finding_ids")
 	reviewFindings := propertyOf(t, reviewView, "ReviewView", "findings")
 	if !hasType(reviewFindings, "array") ||
 		reviewFindings.Items == nil || reviewFindings.Items.Ref != "#/components/schemas/FindingView" {
@@ -275,6 +288,9 @@ func TestFindingsDeliveryContractSchemas(t *testing.T) {
 	}
 	if eventRevision := propertyOf(t, data, "Event.data", "task_revision"); !isNullableSchema(eventRevision) {
 		t.Errorf("Event.data.task_revision must be nullable: %+v", eventRevision)
+	}
+	if eventContentRevision := propertyOf(t, data, "Event.data", "content_revision"); !isNullableSchema(eventContentRevision) {
+		t.Errorf("Event.data.content_revision must be nullable: %+v", eventContentRevision)
 	}
 	if eventHead := propertyOf(t, data, "Event.data", "head_commit"); !isNullableSchema(eventHead) {
 		t.Errorf("Event.data.head_commit must be nullable: %+v", eventHead)

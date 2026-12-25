@@ -31,9 +31,11 @@ type Continuation struct {
 	Findings []domain.ReviewFinding `json:"findings"`
 	// Summary is the summary of the review that requested the rework.
 	Summary string `json:"summary"`
-	// TaskRevision is the task revision checked by the reviewer
+	// TaskRevision is the content revision checked by the reviewer
 	// (Review.TaskRevision).
 	TaskRevision int64 `json:"task_revision"`
+	// ContentRevision is the explicit alias of TaskRevision.
+	ContentRevision int64 `json:"content_revision"`
 	// HeadCommit is the head commit recorded on the requesting review,
 	// empty for a non-Git result. Unlike BaseCommit it has no fallback
 	// to the reviewed run result.
@@ -113,6 +115,7 @@ func (s *Service) BuildContinuation(ctx context.Context, review domain.Review,
 		Findings:         findings,
 		Summary:          summary,
 		TaskRevision:     taskRevision,
+		ContentRevision:  taskRevision,
 		HeadCommit:       headCommit,
 	}, nil
 }
@@ -127,6 +130,11 @@ type ReviewerHandoff struct {
 	Task domain.Task `json:"task"`
 	// Run is the reviewed run.
 	Run domain.Run `json:"run"`
+	// ContentRevision is the content token of the reviewed result: the
+	// linked review's content revision when a review exists, otherwise
+	// the run's content token (Run.TaskRevision). Additive alias; the
+	// task JSON already carries its own current content_revision.
+	ContentRevision int64 `json:"content_revision"`
 	// GitAvailable reports whether the run has a Git handoff. Without one
 	// the Git fields stay empty or null and the review fields still
 	// describe the linked review (FIND-007).
@@ -192,12 +200,13 @@ func (s *Service) HandoffForRun(ctx context.Context, runID domain.RunID) (Review
 	}
 
 	handoff := ReviewerHandoff{
-		Task:           task,
-		Run:            run,
-		Findings:       []domain.ReviewFinding{},
-		Inputs:         []domain.GitInputResult{},
-		Checks:         []string{},
-		ContinuationOf: run.ContinuationOf,
+		Task:            task,
+		Run:             run,
+		ContentRevision: run.TaskRevision,
+		Findings:        []domain.ReviewFinding{},
+		Inputs:          []domain.GitInputResult{},
+		Checks:          []string{},
+		ContinuationOf:  run.ContinuationOf,
 	}
 
 	if run.GitHandoff == nil {
@@ -266,6 +275,11 @@ func (s *Service) applyReview(ctx context.Context, handoff *ReviewerHandoff,
 		return nil
 	}
 	handoff.Review = review
+	if review.ContentRevision != 0 {
+		handoff.ContentRevision = review.ContentRevision
+	} else {
+		handoff.ContentRevision = review.TaskRevision
+	}
 	if review.Findings != nil {
 		handoff.Findings = review.Findings
 	}

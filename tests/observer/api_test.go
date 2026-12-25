@@ -167,24 +167,68 @@ type deliveryListPayload struct {
 }
 
 type snapshotItemPayload struct {
-	EventID       string  `json:"event_id"`
-	EventKey      string  `json:"event_key"`
-	EventType     string  `json:"event_type"`
-	ProjectID     string  `json:"project_id"`
-	ProjectName   string  `json:"project_name"`
-	TaskID        string  `json:"task_id"`
-	TaskTitle     string  `json:"task_title"`
-	Status        string  `json:"status"`
-	ReviewedRunID *string `json:"reviewed_run_id"`
-	RunID         *string `json:"run_id"`
-	HeadCommit    *string `json:"head_commit"`
-	CreatedAt     string  `json:"created_at"`
+	EventID         string  `json:"event_id"`
+	EventKey        string  `json:"event_key"`
+	EventType       string  `json:"event_type"`
+	ProjectID       string  `json:"project_id"`
+	ProjectName     string  `json:"project_name"`
+	TaskID          string  `json:"task_id"`
+	TaskTitle       string  `json:"task_title"`
+	Status          string  `json:"status"`
+	ContentRevision *int64  `json:"content_revision,omitempty"`
+	RunTaskRevision *int64  `json:"run_task_revision,omitempty"`
+	ReviewedRunID   *string `json:"reviewed_run_id"`
+	RunID           *string `json:"run_id"`
+	HeadCommit      *string `json:"head_commit"`
+	CreatedAt       string  `json:"created_at"`
 }
 
 type snapshotPayload struct {
 	SnapshotVersion    int64                 `json:"snapshot_version"`
 	NextSnapshotCursor *string               `json:"next_snapshot_cursor"`
 	Tasks              []snapshotItemPayload `json:"tasks"`
+}
+
+// TestAPISnapshotCarriesContentRevision verifies the additive outward
+// content_revision field: a snapshot materialized from a task whose content
+// revision differs from its lifecycle revision exposes the content number,
+// not the lifecycle one (FIND-002, observer OpenAPI).
+func TestAPISnapshotCarriesContentRevision(t *testing.T) {
+	f := newObserverFixture(t)
+	server, store := startAPI(t, f, nil)
+	_, token := newAPIConsumer(t, store, "snapshot-content", uuid.MustParse(fixtureProject))
+
+	const taskID = "32000000-0000-4000-8000-000000000001"
+	const runID = "42000000-0000-4000-8000-000000000001"
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	f.h.SeedTask(testkit.TaskSeed{
+		ID: taskID, ProjectID: fixtureProject, Status: "review",
+		ReviewPolicy: "required", Revision: 9, ContentRevision: 4, UpdatedAt: base,
+	})
+	f.seedRunWithGit(t, runID, taskID, 1, 7, fixtureHeadA)
+	f.h.SeedEvent(testkit.EventSeed{
+		TaskID: taskID, RunID: runID, Type: "task.reviewed",
+		Data:      map[string]any{"status": "review", "revision": 9, "content_revision": 4},
+		CreatedAt: base,
+	})
+	pollOnce(f, t)
+
+	result := apiRequest(t, server, http.MethodGet, httpapi.TasksPath, token, "")
+	if result.Status != http.StatusOK {
+		t.Fatalf("GET tasks = %d: %s", result.Status, result.Body)
+	}
+	var page snapshotPayload
+	decodeJSON(t, result, &page)
+	if len(page.Tasks) != 1 || page.Tasks[0].TaskID != taskID {
+		t.Fatalf("snapshot tasks = %+v, want only %s", page.Tasks, taskID)
+	}
+	item := page.Tasks[0]
+	if item.ContentRevision == nil || *item.ContentRevision != 4 {
+		t.Fatalf("snapshot content_revision = %v, want 4", item.ContentRevision)
+	}
+	if item.RunTaskRevision == nil || *item.RunTaskRevision != 7 {
+		t.Fatalf("snapshot run_task_revision = %v, want 7", item.RunTaskRevision)
+	}
 }
 
 func seedReviewState(f *observerFixture, t *testing.T, taskID, runID, projectID, head string,
@@ -1500,5 +1544,37 @@ func TestAPIRateLimitedAndContract(t *testing.T) {
 	healthResponses, _ := healthGet["responses"].(map[string]any)
 	if _, exists := healthResponses["429"]; exists {
 		t.Fatal("healthz must not document a 429 response")
+	}
+}
+
+// TestObserverOpenAPIDocumentsContentRevisionFields verifies that the
+// observer contract documents the additive content-revision fields of the
+// snapshot item and of the dispatch claim response.
+func TestObserverOpenAPIDocumentsContentRevisionFields(t *testing.T) {
+	raw, err := os.ReadFile("../../api/observer.openapi.yaml")
+	if err != nil {
+		t.Fatalf("read the OpenAPI contract: %v", err)
+	}
+	var document struct {
+		Components struct {
+			Schemas map[string]struct {
+				Properties map[string]any `yaml:"properties"`
+			} `yaml:"schemas"`
+		} `yaml:"components"`
+	}
+	if err := yaml.Unmarshal(raw, &document); err != nil {
+		t.Fatalf("parse the OpenAPI contract: %v", err)
+	}
+	for schema, field := range map[string]string{
+		"TaskSnapshotItem": "content_revision",
+		"Claim":            "current_content_revision",
+	} {
+		entry, ok := document.Components.Schemas[schema]
+		if !ok {
+			t.Fatalf("schema %s is missing from observer.openapi.yaml", schema)
+		}
+		if _, ok := entry.Properties[field]; !ok {
+			t.Errorf("schema %s must document property %s", schema, field)
+		}
 	}
 }

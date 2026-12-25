@@ -16,11 +16,12 @@ func TestContinuationJSONShape(t *testing.T) {
 	result := claim.Result{
 		Claimed: true,
 		Continuation: &claim.Continuation{
-			ReviewID:       domain.NewReviewID(),
-			ContinuationOf: domain.NewRunID(),
-			TaskRevision:   3,
-			Summary:        "fix it",
-			Findings:       []domain.ReviewFinding{},
+			ReviewID:        domain.NewReviewID(),
+			ContinuationOf:  domain.NewRunID(),
+			TaskRevision:    3,
+			ContentRevision: 3,
+			Summary:         "fix it",
+			Findings:        []domain.ReviewFinding{},
 		},
 	}
 
@@ -36,10 +37,13 @@ func TestContinuationJSONShape(t *testing.T) {
 	if !ok {
 		t.Fatalf("continuation = %v, want an object", payload["continuation"])
 	}
-	for _, key := range []string{"review_id", "continuation_of", "task_revision", "summary", "findings"} {
+	for _, key := range []string{"review_id", "continuation_of", "task_revision", "content_revision", "summary", "findings"} {
 		if _, ok := block[key]; !ok {
 			t.Fatalf("continuation misses %q: %v", key, block)
 		}
+	}
+	if got := block["content_revision"]; got != float64(3) {
+		t.Fatalf("content_revision = %v, want 3 (alias of task_revision)", got)
 	}
 	if head, present := block["head_commit"]; !present || head != nil {
 		t.Fatalf("head_commit = %v (present=%v), want explicit null", head, present)
@@ -56,11 +60,12 @@ func TestContinuationJSONWithHeadCommit(t *testing.T) {
 	result := claim.Result{
 		Claimed: true,
 		Continuation: &claim.Continuation{
-			ReviewID:       domain.NewReviewID(),
-			ContinuationOf: domain.NewRunID(),
-			TaskRevision:   1,
-			HeadCommit:     &head,
-			Summary:        "fix it",
+			ReviewID:        domain.NewReviewID(),
+			ContinuationOf:  domain.NewRunID(),
+			TaskRevision:    1,
+			ContentRevision: 1,
+			HeadCommit:      &head,
+			Summary:         "fix it",
 			Findings: []domain.ReviewFinding{
 				{ID: domain.NewReviewFindingID(), Severity: "major", Body: "fix the bug", Required: true},
 			},

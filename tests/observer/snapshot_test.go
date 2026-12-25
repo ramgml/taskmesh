@@ -4,6 +4,7 @@ package observer_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -219,6 +220,47 @@ func snapshotItems(t *testing.T, f *observerFixture, version int64) int {
 
 func ptr[T any](value T) *T {
 	return &value
+}
+
+// TestSnapshotPayloadCarriesContentRevision verifies that a materialized
+// snapshot row keeps the lifecycle revision and the content revision as two
+// distinct numbers from observer_task_metadata (migration 00006).
+func TestSnapshotPayloadCarriesContentRevision(t *testing.T) {
+	f := newObserverFixture(t)
+	ctx := context.Background()
+	const consumer = "cns_content_revision"
+	f.h.SeedConsumer(testkit.ConsumerSeed{ID: consumer, ProjectAllowlist: []string{fixtureProject}})
+
+	const taskID = "e1000000-0000-4000-8000-000000000001"
+	base := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	f.h.SeedTask(testkit.TaskSeed{
+		ID: taskID, ProjectID: fixtureProject, Status: "review",
+		ReviewPolicy: "required", Revision: 9, ContentRevision: 4, UpdatedAt: base,
+	})
+
+	materializer := snapshots.New(f.h.Pool, snapshots.Options{TTL: time.Hour, Retention: 2})
+	version, err := materializer.Create(ctx, consumer, snapshots.Filter{Limit: 50})
+	if err != nil {
+		t.Fatalf("Create(): %v", err)
+	}
+
+	var raw []byte
+	if err := f.h.Pool.QueryRow(ctx,
+		`SELECT payload FROM observer.observer_snapshot_items
+		 WHERE snapshot_version = $1 AND task_id = $2`,
+		version.SnapshotVersion, taskID).Scan(&raw); err != nil {
+		t.Fatalf("read snapshot payload: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("decode snapshot payload: %v", err)
+	}
+	if payload["revision"] != float64(9) {
+		t.Fatalf("payload revision = %v, want lifecycle 9", payload["revision"])
+	}
+	if payload["content_revision"] != float64(4) {
+		t.Fatalf("payload content_revision = %v, want 4", payload["content_revision"])
+	}
 }
 
 // TestSnapshotAllowlistIsEnforced: STORE-022 requires the consumer allowlist

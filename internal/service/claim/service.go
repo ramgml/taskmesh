@@ -93,14 +93,17 @@ type Request struct {
 // run reviewed with changes requested; an ordinary claim omits it. The
 // fields mirror the requesting review: TaskRevision is
 // Review.TaskRevision and HeadCommit is Review.HeadCommit, or null for
-// a review without a Git head commit.
+// a review without a Git head commit. ContentRevision is the explicit
+// alias of TaskRevision (the content token that review checked).
 type Continuation struct {
 	// ReviewID is the review that requested the rework.
 	ReviewID domain.ReviewID `json:"review_id"`
 	// ContinuationOf is the reviewed run continued by this claim.
 	ContinuationOf domain.RunID `json:"continuation_of"`
-	// TaskRevision is the revision checked by the reviewer.
+	// TaskRevision is the content revision checked by the reviewer.
 	TaskRevision int64 `json:"task_revision"`
+	// ContentRevision is the explicit alias of TaskRevision.
+	ContentRevision int64 `json:"content_revision"`
 	// HeadCommit is the reviewed head commit, or null without one.
 	HeadCommit *string `json:"head_commit"`
 	// Summary is the summary of the requesting review.
@@ -465,7 +468,7 @@ func (s *Service) claimTask(ctx context.Context, tx pgx.Tx, principal *auth.Prin
 	updated.CurrentRunID = &run.ID
 	updated.FencingSeq = task.FencingSeq + 1
 
-	updated, err = s.tasks.Update(ctx, tx, task.ID, task.Revision, updated)
+	updated, err = s.tasks.Update(ctx, tx, task.ID, task.Revision, updated, taskstore.LifecycleOnly)
 	if err != nil {
 		return Result{}, err
 	}
@@ -476,11 +479,12 @@ func (s *Service) claimTask(ctx context.Context, tx pgx.Tx, principal *auth.Prin
 		AgentID: &principal.AgentID,
 		Type:    eventstore.TypeTaskClaimed,
 		Data: map[string]any{
-			"run_id":      string(run.ID),
-			"fencing_seq": int64(updated.FencingSeq),
-			"attempt":     run.Attempt,
-			"lease_until": run.LeaseExpiresAt,
-			"result_ref":  resultRefOf(handoff),
+			"run_id":           string(run.ID),
+			"fencing_seq":      int64(updated.FencingSeq),
+			"attempt":          run.Attempt,
+			"lease_until":      run.LeaseExpiresAt,
+			"result_ref":       resultRefOf(handoff),
+			"content_revision": updated.ContentRevision,
 		},
 	}); err != nil {
 		return Result{}, err
@@ -707,7 +711,7 @@ func (s *Service) checkBudget(ctx context.Context, tx pgx.Tx,
 	failed := *task
 	failed.Status = domain.TaskStatusFailed
 	failed.CurrentRunID = nil
-	if _, err := s.tasks.Update(ctx, tx, failed.ID, failed.Revision, failed); err != nil {
+	if _, err := s.tasks.Update(ctx, tx, failed.ID, failed.Revision, failed, taskstore.LifecycleOnly); err != nil {
 		return err
 	}
 	if _, err := s.events.Append(ctx, tx, eventstore.Event{
@@ -802,20 +806,21 @@ func (s *Service) allocate(ctx context.Context, tx pgx.Tx, principal *auth.Princ
 	block := continuationBlock(reviewed)
 
 	run := domain.Run{
-		ID:                runID,
-		TaskID:            task.ID,
-		TaskRevision:      task.Revision,
-		TaskSnapshot:      snapshotOf(task),
-		AgentID:           principal.AgentID,
-		ClientInstanceID:  req.ClientInstanceID,
-		Attempt:           attempt,
-		FencingToken:      domain.FencingToken(fencing),
-		Status:            domain.RunStatusActive,
-		LeaseExpiresAt:    lease,
-		Workspace:         req.Workspace,
-		ContinuationOf:    continuation,
-		ReviewID:          review,
-		VerificationLevel: domain.VerificationSelfReported,
+		ID:                    runID,
+		TaskID:                task.ID,
+		TaskRevision:          task.ContentRevision,
+		TaskLifecycleRevision: &task.Revision,
+		TaskSnapshot:          snapshotOf(task),
+		AgentID:               principal.AgentID,
+		ClientInstanceID:      req.ClientInstanceID,
+		Attempt:               attempt,
+		FencingToken:          domain.FencingToken(fencing),
+		Status:                domain.RunStatusActive,
+		LeaseExpiresAt:        lease,
+		Workspace:             req.Workspace,
+		ContinuationOf:        continuation,
+		ReviewID:              review,
+		VerificationLevel:     domain.VerificationSelfReported,
 	}
 	if principal.HasCapability(domain.CapabilityManagedExecution) {
 		run.VerificationLevel = domain.VerificationRunnerAttested
@@ -870,6 +875,11 @@ func (s *Service) continuation(ctx context.Context, tx pgx.Tx,
 		if review.Decision != domain.ReviewDecisionChangesRequested {
 			continue
 		}
+		// The review's content token is historical: a content PATCH
+		// between the review and this claim does not block the
+		// continuation. The block reports the token the reviewer
+		// checked, while the new run's snapshot carries the task's
+		// current content revision (see allocate/snapshotOf).
 		runID := review.RunID
 		reviewID := review.ID
 		return &runID, &reviewID, &review, nil
@@ -900,13 +910,19 @@ func continuationBlock(review *domain.Review) *Continuation {
 		*headCommit = review.HeadCommit
 	}
 
+	contentRevision := review.ContentRevision
+	if contentRevision == 0 {
+		contentRevision = review.TaskRevision
+	}
+
 	return &Continuation{
-		ReviewID:       review.ID,
-		ContinuationOf: review.RunID,
-		TaskRevision:   review.TaskRevision,
-		HeadCommit:     headCommit,
-		Summary:        review.Summary,
-		Findings:       findings,
+		ReviewID:        review.ID,
+		ContinuationOf:  review.RunID,
+		TaskRevision:    review.TaskRevision,
+		ContentRevision: contentRevision,
+		HeadCommit:      headCommit,
+		Summary:         review.Summary,
+		Findings:        findings,
 	}
 }
 
@@ -926,6 +942,7 @@ func (s *Service) leaseDeadline(ctx context.Context, tx pgx.Tx,
 func snapshotOf(task domain.Task) domain.TaskSnapshot {
 	return domain.TaskSnapshot{
 		Revision:             task.Revision,
+		ContentRevision:      task.ContentRevision,
 		Title:                task.Title,
 		Instructions:         task.Instructions,
 		AcceptanceCriteria:   task.AcceptanceCriteria,

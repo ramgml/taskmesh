@@ -119,6 +119,19 @@ paths:
     get:
       tags: [tasks]
       summary: Get a task with its scheduling diagnostics
+      parameters:
+        - name: reviews_limit
+          in: query
+          description: |
+            Maximum number of reviews returned in `reviews`, newest
+            first. `last_review` is always the most recent review in
+            full. An absent value defaults to 100; values outside
+            1..500 are rejected as invalid.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
       responses:
         "200":
           description: The task.
@@ -799,6 +812,21 @@ components:
         revision:
           type: integer
           format: int64
+          description: |
+            Lifecycle version of the task: it grows on every successful
+            change and is the optimistic concurrency token
+            (`expected_revision` on PATCH / `task_update`). It is not a
+            content identity.
+        content_revision:
+          type: integer
+          format: int64
+          description: |
+            Content identity of the task: it grows only when a content
+            field changes (title, instructions, criteria, policies,
+            workspace, resources, attempts budget, scheduling/assignment
+            contract and similar PATCH fields) and is unchanged by
+            state-only transitions. A run snapshot and a review bind to
+            this number under the legacy `task_revision` name.
         project_id:
           type: string
           format: uuid
@@ -894,8 +922,9 @@ components:
         reviews:
           type: array
           description: |
-            All reviews of the task, newest first (`created_at` DESC, then
-            `id` DESC). Empty when the task has never been reviewed.
+            Up to `reviews_limit` reviews of the task (default 100,
+            maximum 500), newest first (`created_at` DESC, then `id`
+            DESC). Empty when the task has never been reviewed.
           items:
             $ref: "#/components/schemas/ReviewView"
         last_review:
@@ -1005,6 +1034,10 @@ components:
         expected_revision:
           type: integer
           format: int64
+          description: |
+            Lifecycle version (`Task.revision`) the update is based on.
+            A content-changing PATCH grows both `revision` and
+            `content_revision`; a no-op PATCH grows only `revision`.
         title:
           type: string
         instructions:
@@ -1159,7 +1192,16 @@ components:
         task_revision:
           type: integer
           format: int64
-          description: The revision checked by the reviewer; matches `Review.task_revision`.
+          description: |
+            The content revision checked by the reviewer; matches
+            `Review.task_revision` and its additive `content_revision`.
+            Not the lifecycle revision.
+        content_revision:
+          type: integer
+          format: int64
+          description: |
+            Explicit alias of `task_revision`: the content revision the
+            reviewer checked (additive).
         head_commit:
           type: [string, "null"]
           description: The reviewed head commit, or `null` for a non-Git result.
@@ -1185,9 +1227,32 @@ components:
         task_revision:
           type: integer
           format: int64
+          description: |
+            Legacy wire name of the content revision captured at claim
+            time (`task_snapshot.content_revision`), not the lifecycle
+            revision.
+        task_lifecycle_revision:
+          type: integer
+          format: int64
+          description: |
+            Lifecycle version of the task at claim time
+            (`task_snapshot.revision`); absent on runs recorded before
+            the split.
         task_snapshot:
           type: object
+          additionalProperties: true
           description: Immutable task revision captured at claim time.
+          properties:
+            revision:
+              type: integer
+              format: int64
+              description: Lifecycle version of the task at claim time.
+            content_revision:
+              type: integer
+              format: int64
+              description: |
+                Immutable content identity of the run; equals the run's
+                `task_revision` content token.
         agent_id:
           type: string
           format: uuid
@@ -1336,6 +1401,13 @@ components:
             - $ref: "#/components/schemas/ReviewView"
             - type: "null"
           description: The review of the run, or `null` when the run has not been reviewed.
+        content_revision:
+          type: integer
+          format: int64
+          description: |
+            Content token of the reviewed result: the linked review's
+            content revision when a review exists, otherwise the run's
+            content token (`run.task_revision`). Additive.
         findings:
           type: array
           description: |
@@ -1550,7 +1622,11 @@ components:
             task_revision:
               type: [integer, "null"]
               format: int64
-              description: The revision checked by the reviewer (`Review.task_revision`); `null` on the submitted phase.
+              description: The content revision checked by the reviewer (`Review.task_revision`); `null` on the submitted phase.
+            content_revision:
+              type: [integer, "null"]
+              format: int64
+              description: Explicit alias of `task_revision` on the decision phase; `null` on the submitted phase.
             summary:
               type: string
               description: The review summary on the decision phase; the result summary on the submitted phase.
@@ -1588,7 +1664,7 @@ components:
     ReviewView:
       type: object
       description: A stored immutable task review with its findings.
-      required: [id, task_id, run_id, task_revision, reviewer_id, decision, summary, findings, created_at]
+      required: [id, task_id, run_id, task_revision, reviewer_id, decision, summary, findings, resolved_finding_ids, created_at]
       properties:
         id:
           type: string
@@ -1602,6 +1678,17 @@ components:
         task_revision:
           type: integer
           format: int64
+          description: |
+            Content revision checked by the reviewer
+            (`Run.task_revision` / `TaskSnapshot.content_revision`)
+            under the legacy wire name; always equal to the additive
+            `content_revision` of the same review.
+        content_revision:
+          type: integer
+          format: int64
+          description: |
+            Explicit alias of `task_revision`: the content revision
+            bound to this immutable review (additive).
         head_commit:
           type: [string, "null"]
           description: The reviewed head commit, or `null` for a non-Git result.
@@ -1618,6 +1705,15 @@ components:
           description: The findings of the review; empty for an approval.
           items:
             $ref: "#/components/schemas/FindingView"
+        resolved_finding_ids:
+          type: array
+          description: |
+            Ids of findings of the latest previous `changes_requested`
+            review of the same task that this review closes; empty when
+            the review closes none or there is no such previous review.
+          items:
+            type: string
+            format: uuid
         created_at:
           type: string
           format: date-time
@@ -1654,6 +1750,12 @@ components:
         task_revision:
           type: integer
           format: int64
+          description: |
+            Checked content token: it must equal the reviewed run's
+            `task_revision` (its `content_revision`) and the task's
+            current `content_revision`. The lifecycle `revision` is
+            not accepted here; it remains the `expected_revision`
+            token of PATCH / `task_update`.
         head_commit:
           type: string
         decision:
@@ -1665,6 +1767,16 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ReviewFinding"
+        resolved_finding_ids:
+          type: array
+          description: |
+            Ids of findings of the latest previous `changes_requested`
+            review of the same task that this review closes. A non-empty
+            list requires such a previous review and every id must belong
+            to it; duplicates are rejected.
+          items:
+            type: string
+            format: uuid
         request_key:
           type: string
 

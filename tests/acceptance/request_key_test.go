@@ -283,7 +283,7 @@ func TestRequestKeyMatrix(t *testing.T) {
 			},
 			run: func(t *testing.T, s *scenario, key domain.RequestKey, item target, marker string) error {
 				_, err := s.commands.Review(context.Background(), s.principal, commands.ReviewRequest{
-					TaskID: item.task.ID, RunID: item.run.ID, TaskRevision: item.task.Revision,
+					TaskID: item.task.ID, RunID: item.run.ID, TaskRevision: item.task.ContentRevision,
 					Decision: domain.ReviewDecisionApproved, Summary: marker,
 					RequestKey: key,
 				})

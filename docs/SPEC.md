@@ -634,7 +634,7 @@ Review доступен через REST и MCP identity со scope `review`. Rev
 
 ### FIND-003. Findings в `task_get`
 
-REST `GET /v1/tasks/{id}` и MCP `task_get` MUST возвращать `reviews` и `last_review`. `reviews` содержит все Review задачи любого `decision` в порядке `created_at DESC, id DESC` без пагинации в первой версии. `last_review` — тот же объект, что и соответствующий элемент `reviews`, либо `null`, если Review отсутствует. Каждый объект сохраняет `id`, `task_id`, `run_id`, `task_revision`, `head_commit`, `reviewer_id`, `decision`, `summary`, `findings` и `created_at`; для `approved` `findings` обязательно является массивом, обычно пустым.
+REST `GET /v1/tasks/{id}` и MCP `task_get` MUST возвращать `reviews` и `last_review`. `reviews` содержит Review задачи любого `decision` в порядке `created_at DESC, id DESC`, обрезанные до необязательного параметра `reviews_limit` (целое `1..500`, по умолчанию `100`): без параметра возвращаются не более 100 новейших Review, а `last_review` всегда остаётся последним Review целиком и при лимите не ниже 1 совпадает с первым элементом `reviews`. Невалидный `reviews_limit` отклоняется с `invalid_request`. `last_review` — тот же объект, что и соответствующий элемент `reviews`, либо `null`, если Review отсутствует. Каждый объект сохраняет `id`, `task_id`, `run_id`, `task_revision`, `head_commit`, `reviewer_id`, `decision`, `summary`, `findings` и `created_at`; для `approved` `findings` обязательно является массивом, обычно пустым.
 
 ### FIND-010. Запрет дублирования findings в требования
 
@@ -1154,6 +1154,7 @@ Salvage **не является принятым результатом**:
 | `decision` | `approved` или `changes_requested` |
 | `summary` | Итог review |
 | `findings` | Список структурированных замечаний |
+| `resolved_finding_ids` | Id findings предыдущего `changes_requested` Review, закрываемых этим Review (FIND-014) |
 | `created_at` | Server timestamp |
 
 Finding содержит stable `id`, severity, optional path/line, body и required flag. Review использует request key и task-row transaction.
@@ -1183,19 +1184,25 @@ Finding содержит stable `id`, severity, optional path/line, body и requ
 - новый fencing token;
 - новый уникальный result ref для Git-результата.
 
-`Review.task_revision` — ревизия требований, проверенная reviewer. При `changes_requested` и доставке findings содержание `instructions`, `acceptance_criteria`, `context` и содержательный `task_snapshot` MUST оставаться неизменным. Новый Run получает тот же содержательный snapshot, что и проверенный Run; run-specific поля (`run_id`, lease, fencing, `continuation_of`, `review_id`, новый `result_ref`) исключением не являются. Числовая `Task.revision` растёт на state-переходах по существующим правилам и не является частью этого содержательного инварианта. Изменение требований выполняется отдельным revisioned PATCH до claim.
+`Review.task_revision` — content revision требований, проверенная reviewer (legacy wire-имя content token; аддитивный алиас `content_revision` равен ему). При `changes_requested` и доставке findings содержание `instructions`, `acceptance_criteria`, `context` и содержательный `task_snapshot` MUST оставаться неизменным. Новый Run получает тот же содержательный snapshot, что и проверенный Run; run-specific поля (`run_id`, lease, fencing, `continuation_of`, `review_id`, новый `result_ref`) исключением не являются. Это выражено численно: `Task.ContentRevision` не меняется на state-переходах, а новый Run получает `TaskRevision = TaskSnapshot.ContentRevision = Task.ContentRevision`. Числовая `Task.revision` — отдельная lifecycle version (token `expected_revision`): она растёт на каждом успешном изменении строки, включая state-переходы, и не является частью содержательного инварианта. Изменение требований выполняется отдельным content PATCH до claim (см. FIND-002).
 
 ### FIND-002. Ревизия требований при rework
 
-`Review.task_revision` неизменяема и указывает требования, по которым выполнен Review. Новый Run при rework сохраняет это значение и тот же содержательный `task_snapshot`; findings не изменяют числовую lifecycle revision и не копируются в Task.
+У Task два разных монотонных номера. `Task.revision` — lifecycle version: растёт на каждом успешном изменении строки и является единственным optimistic-concurrency token (`expected_revision` в PATCH / `task_update`). `Task.content_revision` — content identity: растёт только на содержательном PATCH. Content fields — все поля `UpdateRequest`, кроме `RequestKey` и `ExpectedRevision` (включая `priority`, `max_attempts`, зависимости add/remove dependency и поля execution/assignment contract); `status`, `current_run_id`, fencing, `failed_attempts` и lease/lock данные content revision не меняют. `additional_attempts` в requeue меняет `max_attempts` и потому является content change.
+
+`Review.task_revision` неизменяема и равна content revision проверенного Run (`Run.task_revision` / `TaskSnapshot.content_revision`); аддитивный `Review.content_revision` — её явный алиас, отдельная колонка не заводится. Проверка `task_review.task_revision` сверяется с content token, а не с lifecycle revision. Новый Run при rework получает актуальный `Task.content_revision` в snapshot и `Run.task_revision`; блок continuation при этом сохраняет исторический token Review (`task_revision`/`content_revision`). Findings не изменяют ни один из двух номеров и не копируются в Task.
 
 ### FIND-004. Findings в continuation claim
 
-Если claim создаёт Run как continuation после `changes_requested`, ответ MUST содержать блок `continuation` с `review_id`, `continuation_of`, `task_revision`, `head_commit`, `summary` и полным `findings` исходного Review. `continuation.task_revision` совпадает с `Review.task_revision`; `head_commit` совпадает с проверенным head либо равен `null` для non-Git результата. Для обычного claim блок отсутствует или `null`; replay с тем же `request_key` возвращает идентичный сохранённый ответ.
+Если claim создаёт Run как continuation после `changes_requested`, ответ MUST содержать блок `continuation` с `review_id`, `continuation_of`, `task_revision`, `content_revision`, `head_commit`, `summary` и полным `findings` исходного Review. `continuation.task_revision` совпадает с `Review.task_revision`, а `continuation.content_revision` равен тому же content token; `head_commit` совпадает с проверенным head либо равен `null` для non-Git результата. Для обычного claim блок отсутствует или `null`; replay с тем же `request_key` возвращает идентичный сохранённый ответ.
 
 ### FIND-013. Паритет `finding.id`
 
 REST и MCP `task_review` одинаково обрабатывают `finding.id`: переданный клиентом id сохраняется, а отсутствующий генерируется сервером. Уникальность id внутри одного Review и ошибки валидации одинаковы на обоих транспортах.
+
+### FIND-014. Закрытие findings повторным Review
+
+Review содержит поле `resolved_finding_ids` — список id findings, которые этот Review закрывает по отношению к предыдущему `changes_requested` Review той же задачи; для исторических Review и Review без закрытых findings поле пусто. Непустой список допустим только если такой предыдущий Review существует до текущего, и каждый id обязан принадлежать findings именно последнего такого Review. Дубли id в запросе и чужой или несуществующий id отклоняются с `invalid_request` (для чужого/несуществующего id — с detail). Пустой список не меняет поведение. Только reviewer закрывает findings новым Review; прежний Review не редактируется.
 
 ### REWORK-003. Assignment policy
 
@@ -1217,7 +1224,7 @@ Preference относится к agent identity, а не к старому proce
 
 ### REWORK-005. Повторный review
 
-Worker возвращает новый `head_commit` и MAY связать summary с resolved finding IDs. Reviewer независимо проверяет:
+Worker возвращает новый `head_commit` и MAY связать summary с resolved finding IDs (поле `resolved_finding_ids` Review, FIND-014). Reviewer независимо проверяет:
 
 - новый head является потомком прежнего reviewed head;
 - замечания исправлены;

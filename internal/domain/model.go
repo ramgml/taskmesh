@@ -4,8 +4,14 @@ import "time"
 
 // Task is the description of work and its aggregated state (SPEC §9).
 type Task struct {
-	ID                   TaskID               `json:"id"`
-	Revision             int64                `json:"revision"`
+	ID TaskID `json:"id"`
+	// Revision is the lifecycle version: it grows on every successful
+	// row change and is the optimistic concurrency token (expected_revision).
+	Revision int64 `json:"revision"`
+	// ContentRevision is the content identity: it grows only when a
+	// content field changes and is the version a run snapshot / review
+	// binds to. State-only transitions leave it unchanged.
+	ContentRevision      int64                `json:"content_revision"`
 	ProjectID            ProjectID            `json:"project_id"`
 	ParentTaskID         *TaskID              `json:"parent_task_id,omitempty"`
 	Title                string               `json:"title"`
@@ -38,31 +44,41 @@ type Task struct {
 
 // Run is a concrete attempt of a task (SPEC §10).
 type Run struct {
-	ID                RunID             `json:"id"`
-	TaskID            TaskID            `json:"task_id"`
-	TaskRevision      int64             `json:"task_revision"`
-	TaskSnapshot      TaskSnapshot      `json:"task_snapshot"`
-	AgentID           AgentID           `json:"agent_id"`
-	ClientInstanceID  string            `json:"client_instance_id,omitempty"`
-	Attempt           int               `json:"attempt"`
-	FencingToken      FencingToken      `json:"fencing_token"`
-	Status            RunStatus         `json:"status"`
-	LeaseExpiresAt    time.Time         `json:"lease_expires_at"`
-	Workspace         *WorkspaceBinding `json:"workspace,omitempty"`
-	ContinuationOf    *RunID            `json:"continuation_of,omitempty"`
-	ReviewID          *ReviewID         `json:"review_id,omitempty"`
-	GitHandoff        *GitHandoff       `json:"git_handoff,omitempty"`
-	VerificationLevel VerificationLevel `json:"verification_level"`
-	Result            *RunResult        `json:"result,omitempty"`
-	Error             *RunError         `json:"error,omitempty"`
-	Salvaged          *RunSalvaged      `json:"salvaged,omitempty"`
-	StartedAt         time.Time         `json:"started_at"`
-	FinishedAt        *time.Time        `json:"finished_at,omitempty"`
+	ID     RunID  `json:"id"`
+	TaskID TaskID `json:"task_id"`
+	// TaskRevision is the legacy wire name of the content revision of the
+	// task at claim time (TaskSnapshot.ContentRevision), not the lifecycle
+	// version.
+	TaskRevision int64 `json:"task_revision"`
+	// TaskLifecycleRevision is the lifecycle version of the task at claim
+	// time (TaskSnapshot.Revision); nil for runs recorded before it was
+	// stored.
+	TaskLifecycleRevision *int64            `json:"task_lifecycle_revision,omitempty"`
+	TaskSnapshot          TaskSnapshot      `json:"task_snapshot"`
+	AgentID               AgentID           `json:"agent_id"`
+	ClientInstanceID      string            `json:"client_instance_id,omitempty"`
+	Attempt               int               `json:"attempt"`
+	FencingToken          FencingToken      `json:"fencing_token"`
+	Status                RunStatus         `json:"status"`
+	LeaseExpiresAt        time.Time         `json:"lease_expires_at"`
+	Workspace             *WorkspaceBinding `json:"workspace,omitempty"`
+	ContinuationOf        *RunID            `json:"continuation_of,omitempty"`
+	ReviewID              *ReviewID         `json:"review_id,omitempty"`
+	GitHandoff            *GitHandoff       `json:"git_handoff,omitempty"`
+	VerificationLevel     VerificationLevel `json:"verification_level"`
+	Result                *RunResult        `json:"result,omitempty"`
+	Error                 *RunError         `json:"error,omitempty"`
+	Salvaged              *RunSalvaged      `json:"salvaged,omitempty"`
+	StartedAt             time.Time         `json:"started_at"`
+	FinishedAt            *time.Time        `json:"finished_at,omitempty"`
 }
 
 // TaskSnapshot is the immutable revision content captured at claim time.
 type TaskSnapshot struct {
-	Revision             int64           `json:"revision"`
+	// Revision is the lifecycle version of the task at claim time.
+	Revision int64 `json:"revision"`
+	// ContentRevision is the immutable content identity of the run.
+	ContentRevision      int64           `json:"content_revision"`
 	Title                string          `json:"title"`
 	Instructions         string          `json:"instructions"`
 	AcceptanceCriteria   []string        `json:"acceptance_criteria"`
@@ -217,16 +233,27 @@ type IntegrationManifest struct {
 
 // Review is an immutable review record (SPEC §26.2).
 type Review struct {
-	ID           ReviewID        `json:"id"`
-	TaskID       TaskID          `json:"task_id"`
-	RunID        RunID           `json:"run_id"`
-	TaskRevision int64           `json:"task_revision"`
-	HeadCommit   string          `json:"head_commit,omitempty"`
-	ReviewerID   AgentID         `json:"reviewer_id"`
-	Decision     ReviewDecision  `json:"decision"`
-	Summary      string          `json:"summary"`
-	Findings     []ReviewFinding `json:"findings"`
-	CreatedAt    time.Time       `json:"created_at"`
+	ID     ReviewID `json:"id"`
+	TaskID TaskID   `json:"task_id"`
+	RunID  RunID    `json:"run_id"`
+	// TaskRevision is the content revision checked by the reviewer
+	// (Run.TaskRevision / TaskSnapshot.ContentRevision) under the legacy
+	// wire name.
+	TaskRevision int64 `json:"task_revision"`
+	// ContentRevision is the explicit alias of TaskRevision: the same
+	// content token, always equal to it. There is no separate column;
+	// it is set from TaskRevision on every read and save.
+	ContentRevision int64           `json:"content_revision"`
+	HeadCommit      string          `json:"head_commit,omitempty"`
+	ReviewerID      AgentID         `json:"reviewer_id"`
+	Decision        ReviewDecision  `json:"decision"`
+	Summary         string          `json:"summary"`
+	Findings        []ReviewFinding `json:"findings"`
+	// ResolvedFindingIDs lists the findings of the latest previous
+	// changes_requested review of the same task that this review closes
+	// (SPEC §26.2 FIND-014). It is always present as an array.
+	ResolvedFindingIDs []ReviewFindingID `json:"resolved_finding_ids"`
+	CreatedAt          time.Time         `json:"created_at"`
 }
 
 // ReviewDecision is the outcome of a review.

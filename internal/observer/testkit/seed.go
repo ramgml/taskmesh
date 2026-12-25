@@ -77,9 +77,12 @@ type TaskSeed struct {
 	Status       string
 	ReviewPolicy string
 	Revision     int64
-	UpdatedAt    time.Time
-	CurrentRunID string
-	BaseCommit   string
+	// ContentRevision defaults to Revision when zero (the pre-split
+	// legacy mapping of migration 00005).
+	ContentRevision int64
+	UpdatedAt       time.Time
+	CurrentRunID    string
+	BaseCommit      string
 }
 
 // SeedTask inserts a task.
@@ -94,6 +97,9 @@ func (h *Harness) SeedTask(seed TaskSeed) {
 	if seed.Revision == 0 {
 		seed.Revision = 1
 	}
+	if seed.ContentRevision == 0 {
+		seed.ContentRevision = seed.Revision
+	}
 	if seed.UpdatedAt.IsZero() {
 		seed.UpdatedAt = time.Now().UTC()
 	}
@@ -105,10 +111,10 @@ func (h *Harness) SeedTask(seed TaskSeed) {
 		baseCommit = seed.BaseCommit
 	}
 	h.Exec(`INSERT INTO tasks
-		(id, project_id, title, status, review_policy, revision, updated_at, current_run_id, base_commit)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		(id, project_id, title, status, review_policy, revision, content_revision, updated_at, current_run_id, base_commit)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 		seed.ID, seed.ProjectID, seed.Title, seed.Status, seed.ReviewPolicy, seed.Revision,
-		seed.UpdatedAt, currentRunID, baseCommit)
+		seed.ContentRevision, seed.UpdatedAt, currentRunID, baseCommit)
 }
 
 // RunSeed describes a TaskMesh run.

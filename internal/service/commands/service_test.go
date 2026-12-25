@@ -5,6 +5,7 @@ package commands_test
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -183,12 +184,8 @@ func TestApproveMovesTheTaskToDone(t *testing.T) {
 		t.Fatalf("Complete: %v", err)
 	}
 
-	current, err := f.tasks.Get(ctx, f.principal, task.ID)
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
 	result, err := f.commands.Review(ctx, f.principal, commands.ReviewRequest{
-		TaskID: task.ID, RunID: run.ID, TaskRevision: current.Revision,
+		TaskID: task.ID, RunID: run.ID, TaskRevision: run.TaskRevision,
 		Decision: domain.ReviewDecisionApproved, Summary: "looks good",
 	})
 	if err != nil {
@@ -217,13 +214,9 @@ func TestChangesRequestedMovesTheTaskToReady(t *testing.T) {
 		t.Fatalf("Complete: %v", err)
 	}
 
-	current, err := f.tasks.Get(ctx, f.principal, task.ID)
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
 	findingID := domain.NewReviewFindingID()
 	result, err := f.commands.Review(ctx, f.principal, commands.ReviewRequest{
-		TaskID: task.ID, RunID: run.ID, TaskRevision: current.Revision,
+		TaskID: task.ID, RunID: run.ID, TaskRevision: run.TaskRevision,
 		Decision: domain.ReviewDecisionChangesRequested, Summary: "fix the bug",
 		Findings: []domain.ReviewFinding{{
 			ID: findingID, Severity: "major",
@@ -302,12 +295,8 @@ func TestChangesRequestedAllowsTheNextClaim(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
-	current, err := f.tasks.Get(ctx, f.principal, task.ID)
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
 	if _, err := f.commands.Review(ctx, f.principal, commands.ReviewRequest{
-		TaskID: task.ID, RunID: run.ID, TaskRevision: current.Revision,
+		TaskID: task.ID, RunID: run.ID, TaskRevision: run.TaskRevision,
 		Decision: domain.ReviewDecisionChangesRequested,
 	}); err != nil {
 		t.Fatalf("Review: %v", err)
@@ -631,4 +620,210 @@ func TestRejectedReviewLeavesTheTaskUntouched(t *testing.T) {
 		t.Fatalf("revision = %d, want %d", refreshed.Revision, task.Revision)
 	}
 	_ = before
+}
+
+// driveToSecondReview runs a task through a first changes_requested review
+// with three findings and a second completed run, so the task waits in
+// review with a previous changes_requested review to resolve against
+// (SPEC FIND-014).
+func (f *fixture) driveToSecondReview(t *testing.T) (domain.Task, domain.Run, []domain.ReviewFindingID) {
+	t.Helper()
+	ctx := context.Background()
+
+	task := f.createTask(t, tasks.CreateRequest{
+		Title: "reviewed twice", ReviewPolicy: domain.ReviewPolicyRequired,
+	})
+	run := f.claimTask(t, task.ID)
+	if _, err := f.runs.Complete(ctx, f.principal, runs.CompleteRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Result: domain.RunResult{Outcome: "success"},
+	}); err != nil {
+		t.Fatalf("Complete first run: %v", err)
+	}
+
+	findingIDs := []domain.ReviewFindingID{
+		domain.NewReviewFindingID(), domain.NewReviewFindingID(), domain.NewReviewFindingID(),
+	}
+	findings := make([]domain.ReviewFinding, 0, len(findingIDs))
+	for _, id := range findingIDs {
+		findings = append(findings, domain.ReviewFinding{
+			ID: id, Severity: "major", Body: "finding " + string(id), Required: true,
+		})
+	}
+	if _, err := f.commands.Review(ctx, f.principal, commands.ReviewRequest{
+		TaskID: task.ID, RunID: run.ID, TaskRevision: run.TaskRevision,
+		Decision: domain.ReviewDecisionChangesRequested, Summary: "fix",
+		Findings: findings,
+	}); err != nil {
+		t.Fatalf("first Review: %v", err)
+	}
+
+	second := f.claimTask(t, task.ID)
+	if _, err := f.runs.Complete(ctx, f.principal, runs.CompleteRequest{
+		RunID: second.ID, FencingToken: second.FencingToken,
+		Result: domain.RunResult{Outcome: "success"},
+	}); err != nil {
+		t.Fatalf("Complete second run: %v", err)
+	}
+	return task, second, findingIDs
+}
+
+func TestReviewResolvesSubsetOfPreviousFindings(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	task, run, findingIDs := f.driveToSecondReview(t)
+
+	resolved := []domain.ReviewFindingID{findingIDs[1], findingIDs[0]}
+	req := commands.ReviewRequest{
+		TaskID: task.ID, RunID: run.ID, TaskRevision: run.TaskRevision,
+		Decision: domain.ReviewDecisionApproved, Summary: "fixed",
+		ResolvedFindingIDs: resolved, RequestKey: "approve-resolved-1",
+	}
+	result, err := f.commands.Review(ctx, f.principal, req)
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	if result.Task.Status != domain.TaskStatusDone {
+		t.Fatalf("status = %q, want done", result.Task.Status)
+	}
+	if len(result.Review.ResolvedFindingIDs) != len(resolved) ||
+		result.Review.ResolvedFindingIDs[0] != resolved[0] ||
+		result.Review.ResolvedFindingIDs[1] != resolved[1] {
+		t.Fatalf("resolved = %v, want %v", result.Review.ResolvedFindingIDs, resolved)
+	}
+
+	// task_get exposes the same ids on the new review and an empty array
+	// (not null) on the previous one (SPEC FIND-014).
+	detail, err := f.tasks.GetDetail(ctx, f.principal, task.ID, 0)
+	if err != nil {
+		t.Fatalf("GetDetail: %v", err)
+	}
+	if detail.LastReview == nil || len(detail.LastReview.ResolvedFindingIDs) != 2 {
+		t.Fatalf("last review resolved = %+v", detail.LastReview)
+	}
+	encoded, err := json.Marshal(detail.LastReview)
+	if err != nil {
+		t.Fatalf("marshal last review: %v", err)
+	}
+	if !json.Valid(encoded) || len(detail.Reviews) != 2 {
+		t.Fatalf("reviews = %d", len(detail.Reviews))
+	}
+	previous := detail.Reviews[1]
+	if previous.ResolvedFindingIDs == nil || len(previous.ResolvedFindingIDs) != 0 {
+		t.Fatalf("previous resolved = %v, want empty non-nil", previous.ResolvedFindingIDs)
+	}
+	previousJSON, err := json.Marshal(previous)
+	if err != nil {
+		t.Fatalf("marshal previous review: %v", err)
+	}
+	if !strings.Contains(string(previousJSON), `"resolved_finding_ids":[]`) {
+		t.Fatalf("previous review JSON = %s", previousJSON)
+	}
+
+	// An exact replay returns the stored review; the same key with
+	// different resolved ids is an idempotency conflict, which proves
+	// the ids are part of the request fingerprint.
+	replayed, err := f.commands.Review(ctx, f.principal, req)
+	if err != nil {
+		t.Fatalf("Review replay: %v", err)
+	}
+	if replayed.Review.ID != result.Review.ID ||
+		len(replayed.Review.ResolvedFindingIDs) != 2 {
+		t.Fatalf("replayed review = %+v", replayed.Review)
+	}
+	conflicting := req
+	conflicting.ResolvedFindingIDs = []domain.ReviewFindingID{findingIDs[2]}
+	if _, err := f.commands.Review(ctx, f.principal, conflicting); domain.CodeOf(err) != domain.CodeIdempotencyConflict {
+		t.Fatalf("conflicting replay code = %q, want idempotency_conflict (err=%v)", domain.CodeOf(err), err)
+	}
+}
+
+func TestReviewRejectsUnknownResolvedFindingID(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	task, run, _ := f.driveToSecondReview(t)
+
+	unknown := domain.NewReviewFindingID()
+	_, err := f.commands.Review(ctx, f.principal, commands.ReviewRequest{
+		TaskID: task.ID, RunID: run.ID, TaskRevision: run.TaskRevision,
+		Decision: domain.ReviewDecisionApproved, Summary: "fixed",
+		ResolvedFindingIDs: []domain.ReviewFindingID{unknown},
+	})
+	if domain.CodeOf(err) != domain.CodeInvalidRequest {
+		t.Fatalf("code = %q, want invalid_request (err=%v)", domain.CodeOf(err), err)
+	}
+	if detail, ok := domain.DetailOf(err, "finding_id"); !ok || detail != string(unknown) {
+		t.Fatalf("finding_id detail = %v, want %s", detail, unknown)
+	}
+}
+
+func TestReviewRejectsDuplicateResolvedFindingID(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	task, run, findingIDs := f.driveToSecondReview(t)
+
+	_, err := f.commands.Review(ctx, f.principal, commands.ReviewRequest{
+		TaskID: task.ID, RunID: run.ID, TaskRevision: run.TaskRevision,
+		Decision: domain.ReviewDecisionApproved, Summary: "fixed",
+		ResolvedFindingIDs: []domain.ReviewFindingID{findingIDs[0], findingIDs[0]},
+	})
+	if domain.CodeOf(err) != domain.CodeInvalidRequest {
+		t.Fatalf("code = %q, want invalid_request (err=%v)", domain.CodeOf(err), err)
+	}
+}
+
+func TestReviewRejectsResolvedIDsWithoutPreviousChangesRequested(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	task := f.createTask(t, tasks.CreateRequest{
+		Title: "first review", ReviewPolicy: domain.ReviewPolicyRequired,
+	})
+	run := f.claimTask(t, task.ID)
+	if _, err := f.runs.Complete(ctx, f.principal, runs.CompleteRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Result: domain.RunResult{Outcome: "success"},
+	}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+
+	_, err := f.commands.Review(ctx, f.principal, commands.ReviewRequest{
+		TaskID: task.ID, RunID: run.ID, TaskRevision: run.TaskRevision,
+		Decision: domain.ReviewDecisionApproved, Summary: "fixed",
+		ResolvedFindingIDs: []domain.ReviewFindingID{domain.NewReviewFindingID()},
+	})
+	if domain.CodeOf(err) != domain.CodeInvalidRequest {
+		t.Fatalf("code = %q, want invalid_request (err=%v)", domain.CodeOf(err), err)
+	}
+}
+
+func TestReviewWithEmptyResolvedIDsKeepsPreviousBehaviour(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	task := f.createTask(t, tasks.CreateRequest{
+		Title: "first review", ReviewPolicy: domain.ReviewPolicyRequired,
+	})
+	run := f.claimTask(t, task.ID)
+	if _, err := f.runs.Complete(ctx, f.principal, runs.CompleteRequest{
+		RunID: run.ID, FencingToken: run.FencingToken,
+		Result: domain.RunResult{Outcome: "success"},
+	}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+
+	result, err := f.commands.Review(ctx, f.principal, commands.ReviewRequest{
+		TaskID: task.ID, RunID: run.ID, TaskRevision: run.TaskRevision,
+		Decision: domain.ReviewDecisionApproved, Summary: "looks good",
+		ResolvedFindingIDs: []domain.ReviewFindingID{},
+	})
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	if result.Task.Status != domain.TaskStatusDone {
+		t.Fatalf("status = %q, want done", result.Task.Status)
+	}
+	if result.Review.ResolvedFindingIDs == nil || len(result.Review.ResolvedFindingIDs) != 0 {
+		t.Fatalf("resolved = %v, want empty non-nil", result.Review.ResolvedFindingIDs)
+	}
 }

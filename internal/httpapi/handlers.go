@@ -384,7 +384,18 @@ func (h *handler) getTask(w http.ResponseWriter, r *http.Request, principal *aut
 		return
 	}
 
-	detail, err := h.deps.Tasks.GetDetail(r.Context(), principal, domain.TaskID(id))
+	reviewsLimit := 0
+	if r.URL.Query().Has("reviews_limit") {
+		parsed, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("reviews_limit")))
+		if err != nil || parsed < 1 || parsed > tasks.MaxReviewsLimit {
+			writeError(w, errorf(domain.CodeInvalidRequest,
+				"reviews_limit must be an integer between 1 and %d", tasks.MaxReviewsLimit))
+			return
+		}
+		reviewsLimit = parsed
+	}
+
+	detail, err := h.deps.Tasks.GetDetail(r.Context(), principal, domain.TaskID(id), reviewsLimit)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -704,13 +715,14 @@ func (h *handler) requeueTask(w http.ResponseWriter, r *http.Request, principal 
 
 // reviewBody is the body of a review command.
 type reviewBody struct {
-	RunID        string        `json:"run_id"`
-	TaskRevision int64         `json:"task_revision"`
-	HeadCommit   string        `json:"head_commit"`
-	Decision     string        `json:"decision"`
-	Summary      string        `json:"summary"`
-	Findings     []findingBody `json:"findings"`
-	RequestKey   string        `json:"request_key"`
+	RunID              string        `json:"run_id"`
+	TaskRevision       int64         `json:"task_revision"`
+	HeadCommit         string        `json:"head_commit"`
+	Decision           string        `json:"decision"`
+	Summary            string        `json:"summary"`
+	Findings           []findingBody `json:"findings"`
+	ResolvedFindingIDs []string      `json:"resolved_finding_ids"`
+	RequestKey         string        `json:"request_key"`
 }
 
 // findingBody is a finding of a review.
@@ -723,7 +735,10 @@ type findingBody struct {
 	Required bool   `json:"required"`
 }
 
-// reviewTask answers POST /v1/tasks/{id}/review.
+// reviewTask answers POST /v1/tasks/{id}/review. The body's
+// task_revision is the content token checked by the reviewer
+// (Run.task_revision / task content_revision), not the lifecycle
+// revision; expected_revision semantics stay on PATCH/task_update.
 func (h *handler) reviewTask(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
 	id, err := pathID(r, "id")
 	if err != nil {
@@ -756,6 +771,11 @@ func (h *handler) reviewTask(w http.ResponseWriter, r *http.Request, principal *
 		})
 	}
 
+	resolvedFindingIDs := make([]domain.ReviewFindingID, 0, len(body.ResolvedFindingIDs))
+	for _, id := range body.ResolvedFindingIDs {
+		resolvedFindingIDs = append(resolvedFindingIDs, domain.ReviewFindingID(id))
+	}
+
 	result, err := h.deps.Commands.Review(r.Context(), principal, commands.ReviewRequest{
 		TaskID:       domain.TaskID(id),
 		RunID:        domain.RunID(body.RunID),
@@ -764,7 +784,10 @@ func (h *handler) reviewTask(w http.ResponseWriter, r *http.Request, principal *
 		Decision:     domain.ReviewDecision(body.Decision),
 		Summary:      body.Summary,
 		Findings:     findings,
-		RequestKey:   requestKey(r, body.RequestKey),
+		// ResolvedFindingIDs is validated in the command transaction
+		// against the latest previous changes_requested review (FIND-014).
+		ResolvedFindingIDs: resolvedFindingIDs,
+		RequestKey:         requestKey(r, body.RequestKey),
 	})
 	if err != nil {
 		writeError(w, err)

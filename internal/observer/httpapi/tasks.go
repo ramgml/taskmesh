@@ -35,14 +35,15 @@ var snapshotQueryParams = map[string]bool{
 // canonical EVT-001 metadata is materialized with the version, so a page never
 // reads live sources and every page of one version returns the same values.
 type snapshotPayload struct {
-	TaskID       string  `json:"task_id"`
-	ProjectID    string  `json:"project_id"`
-	TaskTitle    string  `json:"task_title"`
-	Status       string  `json:"status"`
-	Revision     int64   `json:"revision"`
-	UpdatedAt    string  `json:"updated_at"`
-	CurrentRunID *string `json:"current_run_id"`
-	ReviewPolicy string  `json:"review_policy"`
+	TaskID          string  `json:"task_id"`
+	ProjectID       string  `json:"project_id"`
+	TaskTitle       string  `json:"task_title"`
+	Status          string  `json:"status"`
+	Revision        int64   `json:"revision"`
+	ContentRevision int64   `json:"content_revision"`
+	UpdatedAt       string  `json:"updated_at"`
+	CurrentRunID    *string `json:"current_run_id"`
+	ReviewPolicy    string  `json:"review_policy"`
 
 	EventID         string  `json:"event_id"`
 	EventCursor     *int64  `json:"event_cursor"`
@@ -63,15 +64,18 @@ type snapshotPayload struct {
 
 // taskSnapshotItem is one TaskSnapshotItem of the OpenAPI contract.
 type taskSnapshotItem struct {
-	EventID         string  `json:"event_id"`
-	EventCursor     string  `json:"event_cursor,omitempty"`
-	EventKey        string  `json:"event_key"`
-	EventType       string  `json:"event_type"`
-	ProjectID       string  `json:"project_id"`
-	ProjectName     string  `json:"project_name"`
-	TaskID          string  `json:"task_id"`
-	TaskTitle       string  `json:"task_title"`
-	Status          string  `json:"status"`
+	EventID     string `json:"event_id"`
+	EventCursor string `json:"event_cursor,omitempty"`
+	EventKey    string `json:"event_key"`
+	EventType   string `json:"event_type"`
+	ProjectID   string `json:"project_id"`
+	ProjectName string `json:"project_name"`
+	TaskID      string `json:"task_id"`
+	TaskTitle   string `json:"task_title"`
+	Status      string `json:"status"`
+	// ContentRevision is the task content identity at snapshot time
+	// (additive; absent in payloads materialized before the split).
+	ContentRevision *int64  `json:"content_revision,omitempty"`
 	RunTaskRevision *int64  `json:"run_task_revision"`
 	RunID           *string `json:"run_id"`
 	ReviewedRunID   *string `json:"reviewed_run_id"`
@@ -254,6 +258,10 @@ func snapshotItem(item *snapshots.Item) (taskSnapshotItem, error) {
 		ResultRef:       payload.ResultRef,
 		CreatedAt:       payload.CreatedAt,
 		TaskUpdatedAt:   payload.TaskUpdatedAt,
+	}
+	if payload.ContentRevision > 0 {
+		contentRevision := payload.ContentRevision
+		result.ContentRevision = &contentRevision
 	}
 	if payload.EventCursor != nil {
 		result.EventCursor = encodeEventCursor(*payload.EventCursor)
