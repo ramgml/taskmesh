@@ -257,6 +257,18 @@ Finalized-артефакт повтор возвращает только есл
 активен или принадлежит другому агенту, повтор завершается `invalid_state` или
 `forbidden`.
 
+## 9.1. Комментарии задачи
+
+Комментарии — короткие неизменяемые сообщения по задаче (`task_comment_create`, REST `POST /v1/tasks/{id}/comments`). Они не меняют статус задачи, run или review и не заменяют `task_progress`, результат run или findings.
+
+- Создание требует scope `tasks:comment` и членства в проекте задачи; `tasks:create` и `review` сами по себе писать комментарии не могут. Чтение требует `tasks:read`.
+- `request_key` обязателен. Повтор с тем же ключом и payload — через REST или MCP — возвращает тот же комментарий и не создаёт второй; другой payload с тем же ключом — `idempotency_conflict`.
+- Автор всегда серверный. Аргументы `author_id`, `id` и `created_at` при создании запрещены и отклоняются с `invalid_request`.
+- `run_id`, `review_id`, `finding_id` необязательны. Любой project commenter может сослаться на run/review/finding той же задачи; `finding_id` требует `review_id` и finding именно этого review. Ссылка на чужую задачу отклоняется с `invalid_request`.
+- `body` — до 16 KiB UTF-8 и не пустой/whitespace-only. На задачу — не более 10 000 комментариев (`comments_limit_reached`). Редактирования и удаления нет. Не помещайте секреты в комментарии.
+- Событие `task.commented` приходит через `event_list`, но содержит только id и ссылки, без тела. Тело читайте `task_comments_list` (REST `GET /v1/tasks/{id}/comments`) с opaque cursor, newest first.
+- `task_get` содержит bounded preview `comments` и `comments_next_cursor`: по умолчанию 50, `comments_limit` от 0 до 100 (`0` подавляет preview). Полная история — отдельный list выше.
+
 ## 10. Что делать при ошибке
 
 | Код | Что делать |
@@ -271,6 +283,7 @@ Finalized-артефакт повтор возвращает только есл
 | `workspace_busy`, `resource_busy` | Ресурс занят: попробуйте позже |
 | `attempts_exhausted` | Бюджет попыток исчерпан: нужен `requeue` оператора |
 | `payload_too_large`, `artifact_too_large` | Уменьшите размер: MCP имеет меньший лимит |
+| `comments_limit_reached` | На задаче уже 10 000 комментариев: новые отклоняются |
 
 Потеря ответа не означает потерю работы: повторите команду с тем же
 `request_key` и проверьте владение через `task_heartbeat`.

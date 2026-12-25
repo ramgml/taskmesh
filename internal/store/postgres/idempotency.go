@@ -26,6 +26,7 @@ const (
 	OpTaskResolve    = "task.resolve"
 	OpTaskRequeue    = "task.requeue"
 	OpTaskReview     = "task.review"
+	OpTaskComment    = "task.comment.create"
 	OpTaskSubtask    = "task.subtask"
 	OpArtifactCreate = "artifact.create"
 	OpEventProgress  = "event.progress"

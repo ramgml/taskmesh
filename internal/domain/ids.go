@@ -28,6 +28,8 @@ type (
 	ReviewID string
 	// ReviewFindingID identifies a finding inside a review.
 	ReviewFindingID string
+	// CommentID identifies a task comment.
+	CommentID string
 	// GitProfileID identifies a registered Git remote profile of a project.
 	GitProfileID string
 	// RequestKey is a client supplied idempotency key.
@@ -58,6 +60,9 @@ func NewReviewID() ReviewID { return ReviewID(newUUID()) }
 // NewReviewFindingID generates a new random review finding identifier.
 func NewReviewFindingID() ReviewFindingID { return ReviewFindingID(newUUID()) }
 
+// NewCommentID generates a new random task comment identifier.
+func NewCommentID() CommentID { return CommentID(newUUID()) }
+
 func newUUID() string { return uuid.NewString() }
 
 // ParseProjectID validates and normalizes a project identifier.
@@ -79,6 +84,14 @@ func ParseArtifactID(s string) (ArtifactID, error) {
 
 // ParseReviewID validates and normalizes a review identifier.
 func ParseReviewID(s string) (ReviewID, error) { return parseID[ReviewID]("review", s) }
+
+// ParseCommentID validates and normalizes a task comment identifier.
+func ParseCommentID(s string) (CommentID, error) { return parseID[CommentID]("comment", s) }
+
+// ParseReviewFindingID validates and normalizes a review finding identifier.
+func ParseReviewFindingID(s string) (ReviewFindingID, error) {
+	return parseID[ReviewFindingID]("finding", s)
+}
 
 // NewGitProfileID generates a new random Git profile identifier.
 func NewGitProfileID() GitProfileID { return GitProfileID(newUUID()) }
@@ -138,6 +151,9 @@ func (id ReviewID) String() string { return string(id) }
 func (id ReviewFindingID) String() string { return string(id) }
 
 // String renders the raw identifier value.
+func (id CommentID) String() string { return string(id) }
+
+// String renders the raw identifier value.
 func (id GitProfileID) String() string { return string(id) }
 
 // String renders the raw identifier value.
@@ -157,3 +173,6 @@ func (id RunID) Zero() bool { return id == "" }
 
 // Zero reports whether the identifier is empty.
 func (id ArtifactID) Zero() bool { return id == "" }
+
+// Zero reports whether the identifier is empty.
+func (id CommentID) Zero() bool { return id == "" }

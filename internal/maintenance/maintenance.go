@@ -34,6 +34,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/taskmesh/taskmesh/internal/artifacts"
 )
 
 const (
@@ -48,8 +50,14 @@ const (
 
 // Config configures the staged artifact cleanup.
 type Config struct {
-	// Root is the artifact volume. Maintenance removes content only below it.
+	// Backend is "filesystem" (default) or "s3".
+	Backend string
+	// Root is the artifact volume for the filesystem backend. Maintenance
+	// removes content only below it.
 	Root string
+	// S3 is the S3 storage for the s3 backend; required when Backend is
+	// "s3".
+	S3 *artifacts.S3Storage
 	// TTL is the retention of a staged artifact.
 	TTL time.Duration
 	// BatchSize bounds the number of artifacts and orphans of one run.
@@ -83,6 +91,8 @@ type Stats struct {
 type Service struct {
 	pool       *pgxpool.Pool
 	root       string
+	backend    string
+	s3         *artifacts.S3Storage
 	ttl        time.Duration
 	batch      int
 	dryRun     bool
@@ -95,6 +105,8 @@ type candidate struct {
 	id string
 	// runID is the owner of the artifact.
 	runID string
+	// backend is the storage_backend recorded in the row.
+	backend string
 	// storedPath is the storage path recorded in the database. It is never
 	// trusted: the removal path is rebuilt from the identifiers.
 	storedPath *string
@@ -105,12 +117,26 @@ func New(pool *pgxpool.Pool, cfg Config) (*Service, error) {
 	if pool == nil {
 		return nil, errors.New("maintenance: the database pool must not be nil")
 	}
-	if strings.TrimSpace(cfg.Root) == "" {
-		return nil, errors.New("maintenance: the artifact root must not be empty")
+	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
+	if backend == "" {
+		backend = artifacts.BackendFilesystem
 	}
-	root, err := filepath.Abs(cfg.Root)
-	if err != nil {
-		return nil, fmt.Errorf("maintenance: resolve the artifact root: %w", err)
+	if backend != artifacts.BackendFilesystem && backend != artifacts.BackendS3 {
+		return nil, fmt.Errorf("maintenance: unknown backend %q", cfg.Backend)
+	}
+	if backend == artifacts.BackendS3 && cfg.S3 == nil {
+		return nil, errors.New("maintenance: the s3 storage must not be nil for the s3 backend")
+	}
+	root := ""
+	if backend == artifacts.BackendFilesystem {
+		if strings.TrimSpace(cfg.Root) == "" {
+			return nil, errors.New("maintenance: the artifact root must not be empty")
+		}
+		absRoot, err := filepath.Abs(cfg.Root)
+		if err != nil {
+			return nil, fmt.Errorf("maintenance: resolve the artifact root: %w", err)
+		}
+		root = filepath.Clean(absRoot)
 	}
 	if cfg.TTL <= 0 {
 		return nil, errors.New("maintenance: the staged TTL must be positive")
@@ -124,7 +150,9 @@ func New(pool *pgxpool.Pool, cfg Config) (*Service, error) {
 	}
 	return &Service{
 		pool:       pool,
-		root:       filepath.Clean(root),
+		root:       root,
+		backend:    backend,
+		s3:         cfg.S3,
 		ttl:        cfg.TTL,
 		batch:      batch,
 		dryRun:     cfg.DryRun,
@@ -138,7 +166,7 @@ func New(pool *pgxpool.Pool, cfg Config) (*Service, error) {
 // still be taken over and finish its operation, so its artifacts are kept
 // even after the lease expires.
 const candidateSelect = `
-	SELECT a.id::text, a.run_id::text, a.storage_path
+	SELECT a.id::text, a.run_id::text, a.storage_path, a.storage_backend
 	FROM artifacts a
 	JOIN task_runs r ON r.id = a.run_id
 	JOIN tasks t ON t.id = r.task_id
@@ -190,7 +218,7 @@ func (s *Service) cleanupArtifacts(ctx context.Context, stats *Stats, errs *[]er
 	var candidates []candidate
 	for rows.Next() {
 		var item candidate
-		if err := rows.Scan(&item.id, &item.runID, &item.storedPath); err != nil {
+		if err := rows.Scan(&item.id, &item.runID, &item.storedPath, &item.backend); err != nil {
 			rows.Close()
 			return fmt.Errorf("maintenance: scan staged artifact: %w", err)
 		}
@@ -204,8 +232,9 @@ func (s *Service) cleanupArtifacts(ctx context.Context, stats *Stats, errs *[]er
 	// The cursor of the selection is closed before the rows are deleted:
 	// the connection of a transaction executes one statement at a time.
 	type removal struct {
-		id   string
-		path string
+		id      string
+		path    string
+		backend string
 	}
 	var pending []removal
 	for _, item := range candidates {
@@ -231,7 +260,7 @@ func (s *Service) cleanupArtifacts(ctx context.Context, stats *Stats, errs *[]er
 		}
 		stats.Deleted++
 		if remove != "" {
-			pending = append(pending, removal{id: item.id, path: remove})
+			pending = append(pending, removal{id: item.id, path: remove, backend: item.backend})
 		}
 	}
 
@@ -242,7 +271,17 @@ func (s *Service) cleanupArtifacts(ctx context.Context, stats *Stats, errs *[]er
 	// The content is removed only after the metadata is committed: a failed
 	// removal leaves an orphan, never a visible artifact without content.
 	for _, item := range pending {
-		size, err := s.removeContent(ctx, item.path, item.id)
+		var size int64
+		var err error
+		if item.backend == artifacts.BackendS3 {
+			if s.s3 == nil {
+				*errs = append(*errs, fmt.Errorf("remove content %s: s3 storage is not configured", item.path))
+				continue
+			}
+			size, err = s.removeS3Content(ctx, item.path, item.id)
+		} else {
+			size, err = s.removeContent(ctx, item.path, item.id)
+		}
 		if err != nil {
 			*errs = append(*errs, fmt.Errorf("remove content %s: %w", item.path, err))
 			continue
@@ -264,7 +303,7 @@ func (s *Service) cleanupArtifactsDryRun(ctx context.Context, stats *Stats, errs
 	var candidates []candidate
 	for rows.Next() {
 		var item candidate
-		if err := rows.Scan(&item.id, &item.runID, &item.storedPath); err != nil {
+		if err := rows.Scan(&item.id, &item.runID, &item.storedPath, &item.backend); err != nil {
 			return fmt.Errorf("maintenance: scan staged artifact: %w", err)
 		}
 		candidates = append(candidates, item)
@@ -361,6 +400,9 @@ func (s *Service) confirmCandidateDryRun(ctx context.Context,
 // from the identifiers below the configured root. A path that does not match
 // the scheme of the storage, or that is a symlink, keeps the whole candidate.
 func (s *Service) resolveContent(item candidate) (keep bool, remove string, err error) {
+	if item.backend == artifacts.BackendS3 {
+		return s.resolveS3Content(item)
+	}
 	if item.storedPath == nil {
 		// The metadata was written but the content never was: removing the
 		// row is safe and there is nothing to delete on disk.
@@ -384,6 +426,29 @@ func (s *Service) resolveContent(item candidate) (keep bool, remove string, err 
 	return false, expected, nil
 }
 
+// resolveS3Content validates the stored object reference of a candidate.
+// The key must be the canonical key of this artifact; anything else keeps
+// the candidate conservatively.
+func (s *Service) resolveS3Content(item candidate) (keep bool, remove string, err error) {
+	if item.storedPath == nil {
+		return false, "", nil
+	}
+	key := *item.storedPath
+	if strings.HasPrefix(key, "s3://") {
+		rest := strings.TrimPrefix(key, "s3://")
+		idx := strings.Index(rest, "/")
+		if idx < 0 {
+			return true, "", nil
+		}
+		key = rest[idx+1:]
+	}
+	id, ok := artifacts.ArtifactIDFromS3Key(key)
+	if !ok || string(id) != item.id {
+		return true, "", nil
+	}
+	return false, *item.storedPath, nil
+}
+
 // cleanupOrphans removes the content that has no metadata row.
 //
 // The pass handles two shapes only: temporary files of an interrupted upload
@@ -392,6 +457,9 @@ func (s *Service) resolveContent(item candidate) (keep bool, remove string, err 
 // refers to the path or to the artifact identifier. Every other file below
 // the root is ignored: the artifact volume may hold unrelated data.
 func (s *Service) cleanupOrphans(ctx context.Context, stats *Stats, errs *[]error) error {
+	if s.backend == artifacts.BackendS3 {
+		return s.cleanupS3Orphans(ctx, stats, errs)
+	}
 	now, err := s.databaseNow(ctx)
 	if err != nil {
 		return err
@@ -492,8 +560,103 @@ func (s *Service) referenced(ctx context.Context, path, artifactID string) (bool
 	return exists, nil
 }
 
+// cleanupS3Orphans removes unreferenced S3 objects older than the TTL.
+//
+// Listing is best effort: only canonical keys older than the TTL are
+// considered, a database row always wins, and the reference is re-checked
+// immediately before the delete. Invalid keys and young objects are left
+// for manual inspection or the bucket lifecycle.
+func (s *Service) cleanupS3Orphans(ctx context.Context, stats *Stats, errs *[]error) error {
+	now, err := s.databaseNow(ctx)
+	if err != nil {
+		return err
+	}
+	cutoff := now.Add(-s.ttl)
+	objects, err := s.s3.List(ctx, "artifacts/v1/")
+	if err != nil {
+		return fmt.Errorf("maintenance: list s3 objects: %w", err)
+	}
+	removed := 0
+	for _, object := range objects {
+		if removed >= s.batch {
+			break
+		}
+		if object.LastModified.IsZero() || !object.LastModified.Before(cutoff) {
+			continue
+		}
+		artifactID, ok := artifacts.ArtifactIDFromS3Key(object.Key)
+		if !ok {
+			continue
+		}
+		referenced, err := s.referencedS3(ctx, object.Key, string(artifactID))
+		if err != nil {
+			*errs = append(*errs, fmt.Errorf("s3 object %s: %w", object.Key, err))
+			continue
+		}
+		if referenced {
+			continue
+		}
+		if s.dryRun {
+			removed++
+			stats.OrphansRemoved++
+			stats.BytesFreed += object.Size
+			continue
+		}
+		if _, err := s.removeS3Content(ctx, object.Key, string(artifactID)); err != nil {
+			*errs = append(*errs, fmt.Errorf("remove s3 orphan %s: %w", object.Key, err))
+			continue
+		}
+		removed++
+		stats.OrphansRemoved++
+		stats.BytesFreed += object.Size
+	}
+	return nil
+}
+
+// referencedS3 reports whether a row refers to the object by id, plain key
+// or s3://bucket/key reference.
+func (s *Service) referencedS3(ctx context.Context, key, artifactID string) (bool, error) {
+	var exists bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM artifacts
+		 WHERE id = $1 OR storage_path = $2 OR storage_path = $3)`,
+		artifactID, key, "s3://"+s.s3.Bucket()+"/"+key).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("check the metadata: %w", err)
+	}
+	return exists, nil
+}
+
+// removeS3Content deletes an S3 object after a final reference check.
+func (s *Service) removeS3Content(ctx context.Context, ref, artifactID string) (int64, error) {
+	key := ref
+	if strings.HasPrefix(key, "s3://") {
+		rest := strings.TrimPrefix(key, "s3://")
+		if idx := strings.Index(rest, "/"); idx >= 0 {
+			key = rest[idx+1:]
+		}
+	}
+	if id, ok := artifacts.ArtifactIDFromS3Key(key); ok {
+		artifactID = string(id)
+	}
+	referenced, err := s.referencedS3(ctx, key, artifactID)
+	if err != nil {
+		return 0, err
+	}
+	if referenced {
+		return 0, errors.New("the object is still referenced by an artifact")
+	}
+	if err := s.s3.Remove(ctx, ref); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
 // removeContent removes a validated content file below the root.
 func (s *Service) removeContent(ctx context.Context, path, artifactID string) (int64, error) {
+	if s.backend == artifacts.BackendS3 {
+		return s.removeS3Content(ctx, path, artifactID)
+	}
 	rel, ok := s.relativePath(path)
 	if !ok {
 		return 0, errors.New("the path is outside of the artifact root")

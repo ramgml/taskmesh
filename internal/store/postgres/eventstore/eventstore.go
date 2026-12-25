@@ -54,6 +54,7 @@ const (
 	TypeTaskResolved  = "task.resolved"
 	TypeTaskRequeued  = "task.requeued"
 	TypeTaskReviewed  = "task.reviewed"
+	TypeTaskCommented = "task.commented"
 	TypeRunProgress   = "run.progress"
 )
 

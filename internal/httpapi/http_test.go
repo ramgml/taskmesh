@@ -25,6 +25,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/ratelimit"
 	"github.com/taskmesh/taskmesh/internal/service/claim"
 	"github.com/taskmesh/taskmesh/internal/service/commands"
+	"github.com/taskmesh/taskmesh/internal/service/comments"
 	"github.com/taskmesh/taskmesh/internal/service/runs"
 	"github.com/taskmesh/taskmesh/internal/service/tasks"
 	pgauth "github.com/taskmesh/taskmesh/internal/store/postgres/auth"
@@ -94,6 +95,7 @@ func newFixtureWithLimits(t *testing.T, rate, burst int) *fixture {
 		Scopes: []domain.Scope{
 			domain.ScopeTasksRead, domain.ScopeTasksCreate,
 			domain.ScopeTasksExecute, domain.ScopeReview, domain.ScopeAdministration,
+			domain.ScopeTasksComment,
 		},
 		TokenHash: hash,
 	}); err != nil {
@@ -128,6 +130,7 @@ func (f *fixture) start(t *testing.T) {
 		Claims:    claim.NewService(f.harness.Pool),
 		Runs:      runs.NewService(f.harness.Pool, runs.DefaultLimits()),
 		Commands:  commands.NewService(f.harness.Pool),
+		Comments:  comments.NewService(f.harness.Pool),
 		Artifacts: artifacts.NewService(f.harness.Pool, storage),
 		Auth:      &auth.Authenticator{Store: pgauth.NewStore(f.harness.Pool)},
 		Health:    app.NewHealthHandler(f.harness.Pool, 0, "test"),

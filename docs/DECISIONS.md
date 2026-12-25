@@ -199,3 +199,36 @@ rework проверялось только сравнением JSON. Разде
 `content_revision`/`run_content_revision` (миграция `00006`), схему observer
 и outbox-семантику это не меняет. Точная историческая lineage до миграции
 не восстанавливается: backfill детерминирован, но консервативен.
+
+## D22. Комментарии — отдельная immutable conversation-сущность
+
+**Решение.** Короткие обсуждения по задаче хранятся в отдельной таблице
+`task_comments` (миграция `00008`), а не в `Task.context`, не в findings и не
+в `task_events.data` (SPEC §9.4 CMT-001..CMT-006). Комментарий неизменяем:
+нет `PATCH`/`DELETE`/`edited_at`/soft delete в MVP. Автор — серверный
+`principal.AgentID`, запись требует нового scope `tasks:comment`;
+`tasks:create` и `review` write сами по себе не дают. Любой project
+commenter может ссылаться на run/review/finding той же задачи (finding —
+только со своим review); чужую ссылку сервис отклоняет `invalid_request`
+без раскрытия. При административном удалении run/review ссылки
+обнуляются (`SET NULL`, тело сохраняется), `author_id` — `RESTRICT` по
+аналогии с run/review, задача удаляет комментарии каскадом. Событие
+`task.commented` — metadata-only в той же транзакции; observer v1 тело не
+получает и тип игнорирует. Preview в `task_get` ограничен
+(`comments_limit` 0..100, по умолчанию 50, курсор по `(created_at, id)`
+DESC); канонический полный доступ — отдельный cursor list. Один
+`request_key` с тем же payload replay-ится между REST и MCP одним
+canonical fingerprint, как у Review. Лимиты: body 16 KiB, cap 10 000 на
+задачу (`comments_limit_reached`).
+
+**Причина.** `ReviewFinding` описывает структурированное решение reviewer
+по конкретному head и не подходит для произвольных сообщений до/between/
+after review с авторством и хронологией. `Task.context` мутабелен и входит
+в snapshot; тело в событиях смешивает audit с conversation и отдаёт
+свободный текст observer. Отдельная таблица даёт append-only историю,
+FK-ссылки и keyset pagination, не меняя канонический источник findings.
+
+**Цена.** Новая таблица, scope и read-модель; команды-комментарий не
+является lifecycle transition и не запускает review. Редактирование/
+удаление (модерация) потребует отдельного решения с новой семантикой
+событий и observer, а не добавления полей «на запас».

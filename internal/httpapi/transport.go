@@ -100,6 +100,7 @@ func statusOf(code domain.ErrorCode) int {
 		domain.CodeAttemptsExhausted, domain.CodeNoActiveRun,
 		domain.CodeLeaseLost, domain.CodeStaleFencingToken,
 		domain.CodeIdempotencyConflict, domain.CodeRevisionConflict,
+		domain.CodeCommentsLimitReached,
 		domain.CodeArtifactChecksum, domain.CodeArtifactNotFinalized,
 		domain.CodeDependencyUnresolved:
 		return http.StatusConflict

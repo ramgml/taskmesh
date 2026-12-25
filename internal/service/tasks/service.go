@@ -30,6 +30,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/domain"
 	"github.com/taskmesh/taskmesh/internal/service/githandoff"
 	"github.com/taskmesh/taskmesh/internal/store/postgres"
+	"github.com/taskmesh/taskmesh/internal/store/postgres/commentstore"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/eventstore"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/reviewstore"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/taskstore"
@@ -37,23 +38,25 @@ import (
 
 // Service is the task application service.
 type Service struct {
-	pool    *pgxpool.Pool
-	tasks   *taskstore.Repository
-	events  *eventstore.Repository
-	idem    *postgres.Store
-	git     *githandoff.Service
-	reviews *reviewstore.Repository
+	pool     *pgxpool.Pool
+	tasks    *taskstore.Repository
+	events   *eventstore.Repository
+	idem     *postgres.Store
+	git      *githandoff.Service
+	reviews  *reviewstore.Repository
+	comments *commentstore.Repository
 }
 
 // NewService creates a task service.
 func NewService(pool *pgxpool.Pool) *Service {
 	return &Service{
-		pool:    pool,
-		tasks:   taskstore.NewRepository(pool),
-		events:  eventstore.NewRepository(pool),
-		idem:    postgres.NewStore(pool),
-		git:     githandoff.NewService(pool),
-		reviews: reviewstore.NewRepository(pool),
+		pool:     pool,
+		tasks:    taskstore.NewRepository(pool),
+		events:   eventstore.NewRepository(pool),
+		idem:     postgres.NewStore(pool),
+		git:      githandoff.NewService(pool),
+		reviews:  reviewstore.NewRepository(pool),
+		comments: commentstore.NewRepository(pool),
 	}
 }
 
@@ -434,6 +437,13 @@ const DefaultReviewsLimit = 100
 // MaxReviewsLimit is the largest number of reviews GetDetail may return.
 const MaxReviewsLimit = 500
 
+// DefaultCommentsLimit is the number of comments GetDetail previews when
+// the caller does not set a limit (SPEC §9.4 CMT-003).
+const DefaultCommentsLimit = 50
+
+// MaxCommentsLimit is the largest comments preview GetDetail may return.
+const MaxCommentsLimit = 100
+
 // Detail is the task read projection shared by the REST and MCP task_get
 // tools (FIND-003, FIND-008): the task together with its reviews, newest
 // first and bounded by the requested reviews limit.
@@ -452,9 +462,31 @@ type Detail struct {
 	// LastReview is the most recent review of the task (any decision), or
 	// nil when the task has never been reviewed.
 	LastReview *domain.Review `json:"last_review"`
+	// Comments holds the bounded newest-first preview of the task comments
+	// (SPEC §9.4 CMT-003). It is never nil: a suppressed or empty preview
+	// projects to an empty array. It is independent of Reviews.
+	Comments []domain.TaskComment `json:"comments"`
+	// CommentsNextCursor continues the comments preview, or nil when the
+	// preview is suppressed or exhausted.
+	CommentsNextCursor *string `json:"comments_next_cursor"`
 }
 
-// GetDetail returns a task together with its review projection.
+// DetailOptions bounds the projections of GetDetailWithOptions.
+type DetailOptions struct {
+	// ReviewsLimit bounds Reviews; zero selects DefaultReviewsLimit.
+	ReviewsLimit int
+	// CommentsLimit bounds the comments preview: nil selects
+	// DefaultCommentsLimit, 0 suppresses the preview (empty comments and a
+	// null cursor), any other value must be within 1..MaxCommentsLimit.
+	CommentsLimit *int
+	// CommentsCursor continues a previous comments preview; empty reads
+	// from the newest comment. It must not be set when the preview is
+	// suppressed.
+	CommentsCursor string
+}
+
+// GetDetail returns a task together with its review projection and the
+// default comments preview.
 //
 // reviewsLimit bounds the returned reviews: zero selects
 // DefaultReviewsLimit, a negative value or a value above MaxReviewsLimit
@@ -469,18 +501,46 @@ type Detail struct {
 func (s *Service) GetDetail(ctx context.Context, principal *auth.Principal,
 	taskID domain.TaskID, reviewsLimit int) (Detail, error) {
 
+	return s.GetDetailWithOptions(ctx, principal, taskID, DetailOptions{
+		ReviewsLimit: reviewsLimit,
+	})
+}
+
+// GetDetailWithOptions returns a task together with its review projection
+// and a bounded comments preview (SPEC §9.4 CMT-003).
+//
+// The comments limit is independent of the reviews limit: nil selects
+// DefaultCommentsLimit, 0 suppresses the preview, and values outside
+// 0..MaxCommentsLimit are rejected with invalid_request. Comments are
+// newest first; CommentsNextCursor continues the preview.
+func (s *Service) GetDetailWithOptions(ctx context.Context, principal *auth.Principal,
+	taskID domain.TaskID, opts DetailOptions) (Detail, error) {
+
 	task, err := s.Get(ctx, principal, taskID)
 	if err != nil {
 		return Detail{}, err
 	}
 
-	limit := reviewsLimit
+	limit := opts.ReviewsLimit
 	if limit == 0 {
 		limit = DefaultReviewsLimit
 	}
 	if limit < 0 || limit > MaxReviewsLimit {
 		return Detail{}, domain.NewError(domain.CodeInvalidRequest,
 			"reviews_limit must be between 1 and %d", MaxReviewsLimit)
+	}
+
+	commentsLimit := DefaultCommentsLimit
+	if opts.CommentsLimit != nil {
+		commentsLimit = *opts.CommentsLimit
+	}
+	if commentsLimit < 0 || commentsLimit > MaxCommentsLimit {
+		return Detail{}, domain.NewError(domain.CodeInvalidRequest,
+			"comments_limit must be between 0 and %d", MaxCommentsLimit)
+	}
+	if commentsLimit == 0 && strings.TrimSpace(opts.CommentsCursor) != "" {
+		return Detail{}, domain.NewError(domain.CodeInvalidRequest,
+			"comments_cursor must not be set when comments_limit is 0")
 	}
 
 	reviews, err := s.reviews.ByTaskLimited(ctx, taskID, limit)
@@ -496,9 +556,37 @@ func (s *Service) GetDetail(ctx context.Context, principal *auth.Principal,
 		}
 	}
 
-	detail := Detail{Task: task, Reviews: reviews}
+	detail := Detail{
+		Task:     task,
+		Reviews:  reviews,
+		Comments: []domain.TaskComment{},
+	}
 	if len(reviews) > 0 {
 		detail.LastReview = &reviews[0]
+	}
+
+	if commentsLimit == 0 {
+		return detail, nil
+	}
+	var cursor *postgres.Cursor
+	if strings.TrimSpace(opts.CommentsCursor) != "" {
+		parsed, err := postgres.ParseCursor(opts.CommentsCursor)
+		if err != nil {
+			return Detail{}, domain.NewError(domain.CodeInvalidRequest,
+				"comments_cursor is invalid")
+		}
+		cursor = &parsed
+	}
+	page, err := s.comments.List(ctx, taskID, cursor, commentsLimit)
+	if err != nil {
+		return Detail{}, err
+	}
+	if page.Comments != nil {
+		detail.Comments = page.Comments
+	}
+	if page.NextCursor != nil {
+		next := page.NextCursor.String()
+		detail.CommentsNextCursor = &next
 	}
 	return detail, nil
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/ratelimit"
 	"github.com/taskmesh/taskmesh/internal/service/claim"
 	"github.com/taskmesh/taskmesh/internal/service/commands"
+	"github.com/taskmesh/taskmesh/internal/service/comments"
 	"github.com/taskmesh/taskmesh/internal/service/runs"
 	"github.com/taskmesh/taskmesh/internal/service/tasks"
 	"github.com/taskmesh/taskmesh/internal/store/postgres"
@@ -61,6 +62,10 @@ type Dependencies struct {
 	Runs *runs.Service
 	// Commands is the command service.
 	Commands *commands.Service
+	// Comments is the task comment service. It may be nil only in wiring
+	// that predates comments; the comment endpoints then refuse with
+	// internal_error instead of panicking.
+	Comments *comments.Service
 	// Artifacts is the artifact service.
 	Artifacts *artifacts.Service
 	// Auth authenticates the requests.
@@ -113,6 +118,8 @@ func newMux(deps Dependencies) (*http.ServeMux, []string) {
 	register("POST /v1/tasks/{id}/resolve", handler.authenticated(handler.resolveTask))
 	register("POST /v1/tasks/{id}/requeue", handler.authenticated(handler.requeueTask))
 	register("POST /v1/tasks/{id}/review", handler.authenticated(handler.reviewTask))
+	register("POST /v1/tasks/{id}/comments", handler.authenticated(handler.createComment))
+	register("GET /v1/tasks/{id}/comments", handler.authenticated(handler.listComments))
 	register("POST /v1/claims", handler.authenticated(handler.claim))
 	register("POST /v1/runs/{id}/heartbeat", handler.authenticated(handler.heartbeat))
 	register("POST /v1/runs/{id}/events", handler.authenticated(handler.progress))
@@ -395,7 +402,24 @@ func (h *handler) getTask(w http.ResponseWriter, r *http.Request, principal *aut
 		reviewsLimit = parsed
 	}
 
-	detail, err := h.deps.Tasks.GetDetail(r.Context(), principal, domain.TaskID(id), reviewsLimit)
+	// The comments preview is bounded independently of reviews (SPEC §9.4
+	// CMT-003): absent selects the default, 0 suppresses the preview.
+	var commentsLimit *int
+	if r.URL.Query().Has("comments_limit") {
+		parsed, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("comments_limit")))
+		if err != nil || parsed < 0 || parsed > tasks.MaxCommentsLimit {
+			writeError(w, errorf(domain.CodeInvalidRequest,
+				"comments_limit must be an integer between 0 and %d", tasks.MaxCommentsLimit))
+			return
+		}
+		commentsLimit = &parsed
+	}
+
+	detail, err := h.deps.Tasks.GetDetailWithOptions(r.Context(), principal, domain.TaskID(id), tasks.DetailOptions{
+		ReviewsLimit:   reviewsLimit,
+		CommentsLimit:  commentsLimit,
+		CommentsCursor: strings.TrimSpace(r.URL.Query().Get("comments_cursor")),
+	})
 	if err != nil {
 		writeError(w, err)
 		return
@@ -419,12 +443,14 @@ func (h *handler) getTask(w http.ResponseWriter, r *http.Request, principal *aut
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"task":         task,
-		"diagnostics":  diagnostics,
-		"dependencies": dependencies,
-		"runs":         runs,
-		"reviews":      detail.Reviews,
-		"last_review":  detail.LastReview,
+		"task":                 task,
+		"diagnostics":          diagnostics,
+		"dependencies":         dependencies,
+		"runs":                 runs,
+		"reviews":              detail.Reviews,
+		"last_review":          detail.LastReview,
+		"comments":             detail.Comments,
+		"comments_next_cursor": detail.CommentsNextCursor,
 	})
 }
 
@@ -794,6 +820,101 @@ func (h *handler) reviewTask(w http.ResponseWriter, r *http.Request, principal *
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+// commentCreateBody is the body of a comment creation.
+//
+// author_id, id and created_at are deliberately absent: the decoder
+// rejects unknown fields, so a spoofing attempt is invalid_request rather
+// than silently ignored (SPEC §9.4 CMT-001).
+type commentCreateBody struct {
+	Body       string  `json:"body"`
+	RunID      *string `json:"run_id"`
+	ReviewID   *string `json:"review_id"`
+	FindingID  *string `json:"finding_id"`
+	RequestKey string  `json:"request_key"`
+}
+
+// createComment answers POST /v1/tasks/{id}/comments.
+func (h *handler) createComment(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if h.deps.Comments == nil {
+		writeError(w, errorf(domain.CodeInternal, "the comments service is not configured"))
+		return
+	}
+	var body commentCreateBody
+	if err := decodeJSONLimit(r, &body, h.maxBodyBytes); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	request := comments.CreateRequest{
+		TaskID:     domain.TaskID(id),
+		Body:       body.Body,
+		RequestKey: requestKey(r, body.RequestKey),
+	}
+	if body.RunID != nil {
+		value := domain.RunID(*body.RunID)
+		request.RunID = &value
+	}
+	if body.ReviewID != nil {
+		value := domain.ReviewID(*body.ReviewID)
+		request.ReviewID = &value
+	}
+	if body.FindingID != nil {
+		value := domain.ReviewFindingID(*body.FindingID)
+		request.FindingID = &value
+	}
+
+	comment, err := h.deps.Comments.Create(r.Context(), principal, request)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"comment": comment})
+}
+
+// listComments answers GET /v1/tasks/{id}/comments.
+func (h *handler) listComments(w http.ResponseWriter, r *http.Request, principal *auth.Principal) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if h.deps.Comments == nil {
+		writeError(w, errorf(domain.CodeInternal, "the comments service is not configured"))
+		return
+	}
+
+	limit := 0
+	if r.URL.Query().Has("limit") {
+		parsed, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
+		if err != nil || parsed < 1 || parsed > comments.MaxPageLimit {
+			writeError(w, errorf(domain.CodeInvalidRequest,
+				"limit must be an integer between 1 and %d", comments.MaxPageLimit))
+			return
+		}
+		limit = parsed
+	}
+
+	page, err := h.deps.Comments.List(r.Context(), principal, domain.TaskID(id),
+		strings.TrimSpace(r.URL.Query().Get("cursor")), limit)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var next any
+	if page.NextCursor != nil {
+		next = page.NextCursor.String()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"comments":    page.Comments,
+		"next_cursor": next,
+	})
 }
 
 // claimBody is the body of a claim.
@@ -1475,6 +1596,7 @@ func RequestBodies() map[string][]string {
 		"POST /v1/tasks/{id}/resolve":        resolveBody{},
 		"POST /v1/tasks/{id}/requeue":        requeueBody{},
 		"POST /v1/tasks/{id}/review":         reviewBody{},
+		"POST /v1/tasks/{id}/comments":       commentCreateBody{},
 		"POST /v1/claims":                    claimBody{},
 		"POST /v1/runs/{id}/heartbeat":       runCommandBody{},
 		"POST /v1/runs/{id}/events":          progressBody{},

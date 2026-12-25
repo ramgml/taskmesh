@@ -6,6 +6,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -63,10 +65,45 @@ type DatabaseConfig struct {
 	MaxConnLifetime time.Duration
 }
 
+// Artifact backends.
+const (
+	// ArtifactBackendFilesystem stores content on a local volume (default).
+	ArtifactBackendFilesystem = "filesystem"
+	// ArtifactBackendS3 stores content in an S3-compatible bucket.
+	ArtifactBackendS3 = "s3"
+)
+
 // ArtifactConfig configures artifact storage.
 type ArtifactConfig struct {
-	// RootDir is the directory holding artifact content.
+	// Backend selects the content storage: "filesystem" (default) or "s3".
+	Backend string
+	// RootDir is the directory holding artifact content. Required for the
+	// filesystem backend.
 	RootDir string
+	// S3Endpoint is the S3 endpoint URL. Required for the s3 backend; HTTPS
+	// is required except for loopback (local MinIO) endpoints.
+	S3Endpoint string
+	// S3Bucket is the bucket of the artifact objects. Required for s3.
+	S3Bucket string
+	// S3Region is the signing region. Required for s3.
+	S3Region string
+	// S3AccessKeyID and S3SecretAccessKey are the env-only static
+	// credentials. Required for s3; never printed.
+	S3AccessKeyID     string
+	S3SecretAccessKey string
+	// S3SessionToken is an optional env-only temporary credential.
+	S3SessionToken string
+	// S3ForcePathStyle addresses buckets in the path (MinIO-compatible
+	// endpoints).
+	S3ForcePathStyle bool
+	// S3MultipartThresholdBytes is the size above which a multipart upload
+	// is used instead of a single PutObject.
+	S3MultipartThresholdBytes int64
+	// S3PartSizeBytes is the multipart part size (at least the 5 MiB
+	// provider minimum).
+	S3PartSizeBytes int64
+	// S3Concurrency bounds the parallel multipart part uploads.
+	S3Concurrency int
 	// MaxRequestBytes bounds a single upload request.
 	MaxRequestBytes int64
 	// MaxArtifactBytes bounds a single artifact.
@@ -123,13 +160,17 @@ func Default() Config {
 			MaxConnLifetime:   time.Hour,
 		},
 		Artifacts: ArtifactConfig{
-			RootDir:          "/var/lib/taskmesh/artifacts",
-			MaxRequestBytes:  32 << 20,
-			MaxArtifactBytes: 16 << 20,
-			MaxRunBytes:      64 << 20,
-			MaxProjectBytes:  1024 << 20,
-			MaxDownloadBytes: 4 << 20,
-			StagedTTL:        24 * time.Hour,
+			Backend:                   ArtifactBackendFilesystem,
+			RootDir:                   "/var/lib/taskmesh/artifacts",
+			S3MultipartThresholdBytes: 16 << 20,
+			S3PartSizeBytes:           8 << 20,
+			S3Concurrency:             4,
+			MaxRequestBytes:           32 << 20,
+			MaxArtifactBytes:          16 << 20,
+			MaxRunBytes:               64 << 20,
+			MaxProjectBytes:           1024 << 20,
+			MaxDownloadBytes:          4 << 20,
+			StagedTTL:                 24 * time.Hour,
 		},
 		Limits: LimitsConfig{
 			MaxRequestBytes:    1 << 20,
@@ -238,7 +279,18 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 	dur("DATABASE_HEALTH_CHECK_PERIOD", &cfg.Database.HealthCheckPeriod)
 	dur("DATABASE_MAX_CONN_LIFETIME", &cfg.Database.MaxConnLifetime)
 
+	str("ARTIFACTS_BACKEND", &cfg.Artifacts.Backend)
 	str("ARTIFACTS_ROOT_DIR", &cfg.Artifacts.RootDir)
+	str("ARTIFACTS_S3_ENDPOINT", &cfg.Artifacts.S3Endpoint)
+	str("ARTIFACTS_S3_BUCKET", &cfg.Artifacts.S3Bucket)
+	str("ARTIFACTS_S3_REGION", &cfg.Artifacts.S3Region)
+	str("ARTIFACTS_S3_ACCESS_KEY_ID", &cfg.Artifacts.S3AccessKeyID)
+	str("ARTIFACTS_S3_SECRET_ACCESS_KEY", &cfg.Artifacts.S3SecretAccessKey)
+	str("ARTIFACTS_S3_SESSION_TOKEN", &cfg.Artifacts.S3SessionToken)
+	flag("ARTIFACTS_S3_FORCE_PATH_STYLE", &cfg.Artifacts.S3ForcePathStyle)
+	num64("ARTIFACTS_S3_MULTIPART_THRESHOLD_BYTES", &cfg.Artifacts.S3MultipartThresholdBytes)
+	num64("ARTIFACTS_S3_PART_SIZE_BYTES", &cfg.Artifacts.S3PartSizeBytes)
+	num("ARTIFACTS_S3_CONCURRENCY", &cfg.Artifacts.S3Concurrency)
 	num64("ARTIFACTS_MAX_REQUEST_BYTES", &cfg.Artifacts.MaxRequestBytes)
 	num64("ARTIFACTS_MAX_ARTIFACT_BYTES", &cfg.Artifacts.MaxArtifactBytes)
 	num64("ARTIFACTS_MAX_RUN_BYTES", &cfg.Artifacts.MaxRunBytes)
@@ -278,8 +330,19 @@ func (c Config) Validate() error {
 	if c.Database.MinConns < 0 || c.Database.MinConns > c.Database.MaxConns {
 		errs = append(errs, errors.New("DATABASE_MIN_CONNS must be between 0 and DATABASE_MAX_CONNS"))
 	}
-	if strings.TrimSpace(c.Artifacts.RootDir) == "" {
-		errs = append(errs, errors.New("ARTIFACTS_ROOT_DIR must not be empty"))
+	backend := strings.ToLower(strings.TrimSpace(c.Artifacts.Backend))
+	if backend != ArtifactBackendFilesystem && backend != ArtifactBackendS3 {
+		// The value is not a secret, but validation errors never carry
+		// credential values either way.
+		errs = append(errs, errors.New("ARTIFACTS_BACKEND must be \"filesystem\" or \"s3\""))
+	}
+	if backend == ArtifactBackendFilesystem {
+		if strings.TrimSpace(c.Artifacts.RootDir) == "" {
+			errs = append(errs, errors.New("ARTIFACTS_ROOT_DIR must not be empty"))
+		}
+	}
+	if backend == ArtifactBackendS3 {
+		errs = append(errs, validateS3Artifacts(c.Artifacts)...)
 	}
 	if c.Artifacts.MaxArtifactBytes > c.Artifacts.MaxRequestBytes {
 		errs = append(errs, errors.New("ARTIFACTS_MAX_ARTIFACT_BYTES must not exceed ARTIFACTS_MAX_REQUEST_BYTES"))
@@ -313,6 +376,55 @@ func (c Config) Validate() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// validateS3Artifacts checks the S3 fields required by the s3 backend.
+// No credential value is ever included in an error.
+func validateS3Artifacts(a ArtifactConfig) []error {
+	var errs []error
+	required := []struct{ name, value string }{
+		{"ARTIFACTS_S3_ENDPOINT", a.S3Endpoint},
+		{"ARTIFACTS_S3_BUCKET", a.S3Bucket},
+		{"ARTIFACTS_S3_REGION", a.S3Region},
+		{"ARTIFACTS_S3_ACCESS_KEY_ID", a.S3AccessKeyID},
+		{"ARTIFACTS_S3_SECRET_ACCESS_KEY", a.S3SecretAccessKey},
+	}
+	for _, item := range required {
+		if strings.TrimSpace(item.value) == "" {
+			errs = append(errs, fmt.Errorf("%s must not be empty", item.name))
+		}
+	}
+	if endpoint := strings.TrimSpace(a.S3Endpoint); endpoint != "" {
+		parsed, err := url.Parse(endpoint)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+			errs = append(errs, errors.New("ARTIFACTS_S3_ENDPOINT must be an http(s) URL with a host"))
+		} else if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) {
+			// Plain HTTP is only for a local MinIO in a test/dev profile;
+			// a remote endpoint must use TLS.
+			errs = append(errs, errors.New("ARTIFACTS_S3_ENDPOINT must use https for a non-loopback host"))
+		}
+	}
+	if a.S3MultipartThresholdBytes < 1 {
+		errs = append(errs, errors.New("ARTIFACTS_S3_MULTIPART_THRESHOLD_BYTES must be positive"))
+	}
+	const minPartSize = 5 << 20
+	if a.S3PartSizeBytes < minPartSize {
+		errs = append(errs, errors.New("ARTIFACTS_S3_PART_SIZE_BYTES must be at least 5 MiB (provider minimum)"))
+	} else if a.MaxArtifactBytes > 0 && a.MaxArtifactBytes/a.S3PartSizeBytes > 10000 {
+		errs = append(errs, errors.New("ARTIFACTS_S3_PART_SIZE_BYTES is too small for ARTIFACTS_MAX_ARTIFACT_BYTES (more than 10000 parts)"))
+	}
+	if a.S3Concurrency < 1 || a.S3Concurrency > 32 {
+		errs = append(errs, errors.New("ARTIFACTS_S3_CONCURRENCY must be between 1 and 32"))
+	}
+	return errs
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func validLogLevel(level string) bool {

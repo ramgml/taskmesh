@@ -390,7 +390,7 @@ func TestObserverRolesProvisioning(t *testing.T) {
 	// missing rather than the schema.
 	for _, table := range []string{
 		"projects", "project_git_profiles", "agents", "tasks", "task_dependencies",
-		"task_runs", "run_git_results", "task_reviews", "review_findings",
+		"task_runs", "run_git_results", "task_reviews", "review_findings", "task_comments",
 		"workspace_locks", "resource_locks", "task_events", "artifacts",
 		"idempotency_records",
 	} {

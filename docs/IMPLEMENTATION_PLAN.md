@@ -1305,4 +1305,4 @@ REST/domain acceptance: IMP-701 + IMP-702 ────┘
 | Side-effect executor с fencing-aware authorization | Не реализован (в MVP сознательно исключён) | Отдельная спецификация безопасности до любого кода |
 | Merge queue для coding workflows | Не реализован как продукт; слияния идут через GitHub PR вручную | Спецификация очереди и её связи с review-гейтами |
 | Observer + OpenCode интеграция | Ядро observer реализовано и влито (OBS-IMP-001…009); observer-служба на стенде hermes-orenda отсутствует | Решение владельца о деплое observer и OpenCode-интеграции |
-| `task_comments` | Спецификация готова (`docs/TASK_COMMENTS_PROPOSAL.md`), реализация отложена | Подтверждение conversation-сценариев, scope `tasks:comment`, observer-политики |
+| `task_comments` | Реализовано: SPEC §9.4 CMT-001..CMT-006, миграция `00008`, REST+MCP (scope `tasks:comment`, immutable, metadata-only `task.commented`) | Observer-уведомления о комментариях — только отдельным решением |

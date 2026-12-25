@@ -25,6 +25,7 @@ import (
 	"github.com/taskmesh/taskmesh/internal/ratelimit"
 	"github.com/taskmesh/taskmesh/internal/service/claim"
 	"github.com/taskmesh/taskmesh/internal/service/commands"
+	"github.com/taskmesh/taskmesh/internal/service/comments"
 	"github.com/taskmesh/taskmesh/internal/service/runs"
 	"github.com/taskmesh/taskmesh/internal/service/tasks"
 	"github.com/taskmesh/taskmesh/internal/store/postgres"
@@ -41,6 +42,10 @@ type Dependencies struct {
 	Runs *runs.Service
 	// Commands is the command service.
 	Commands *commands.Service
+	// Comments is the task comment service. It may be nil only in wiring
+	// that predates comments; the comment tools then refuse with
+	// internal_error instead of panicking.
+	Comments *comments.Service
 	// Artifacts is the artifact service.
 	Artifacts *artifacts.Service
 	// Auth authenticates the requests.
@@ -189,7 +194,15 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 							"reviews_limit must be an integer between 1 and %d", tasks.MaxReviewsLimit)
 					}
 				}
-				detail, err := deps.Tasks.GetDetail(ctx, principal, domain.TaskID(id), reviewsLimit)
+				commentsLimit, err := optionalIntArg(args, "comments_limit", 0, tasks.MaxCommentsLimit)
+				if err != nil {
+					return nil, err
+				}
+				detail, err := deps.Tasks.GetDetailWithOptions(ctx, principal, domain.TaskID(id), tasks.DetailOptions{
+					ReviewsLimit:   reviewsLimit,
+					CommentsLimit:  commentsLimit,
+					CommentsCursor: textArg(args, "comments_cursor"),
+				})
 				if err != nil {
 					return nil, err
 				}
@@ -210,6 +223,8 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 					"task": task, "diagnostics": diagnostics,
 					"dependencies": dependencies, "runs": runs,
 					"reviews": detail.Reviews, "last_review": detail.LastReview,
+					"comments":             detail.Comments,
+					"comments_next_cursor": detail.CommentsNextCursor,
 				}, nil
 			},
 		},
@@ -574,6 +589,88 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 					ResolvedFindingIDs: resolvedFindingIDs,
 					RequestKey:         domain.RequestKey(textArg(args, "request_key")),
 				})
+			},
+		},
+		{
+			name:        "task_comment_create",
+			description: "Add an immutable comment to a task. Requires the tasks:comment scope; author_id, id and created_at are server-set and must not be passed.",
+			handler: func(ctx context.Context, principal *auth.Principal,
+				args map[string]any) (any, error) {
+				if deps.Comments == nil {
+					return nil, domain.NewError(domain.CodeInternal,
+						"the comments service is not configured")
+				}
+				// Server-set fields are rejected, never silently ignored
+				// (SPEC §9.4 CMT-001).
+				for _, name := range []string{"author_id", "id", "created_at"} {
+					if _, present := args[name]; present {
+						return nil, domain.NewError(domain.CodeInvalidRequest,
+							"the argument %q must not be set", name)
+					}
+				}
+				id, err := idArg(args, "task_id")
+				if err != nil {
+					return nil, err
+				}
+				// The body is passed exactly as sent: leading and trailing
+				// whitespace is content, not transport trimming.
+				request := comments.CreateRequest{
+					TaskID:     domain.TaskID(id),
+					Body:       asString(args["body"]),
+					RequestKey: domain.RequestKey(textArg(args, "request_key")),
+				}
+				if raw, present := args["run_id"]; present {
+					value := domain.RunID(asString(raw))
+					request.RunID = &value
+				}
+				if raw, present := args["review_id"]; present {
+					value := domain.ReviewID(asString(raw))
+					request.ReviewID = &value
+				}
+				if raw, present := args["finding_id"]; present {
+					value := domain.ReviewFindingID(asString(raw))
+					request.FindingID = &value
+				}
+				comment, err := deps.Comments.Create(ctx, principal, request)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"comment": comment}, nil
+			},
+		},
+		{
+			name:        "task_comments_list",
+			description: "List the comments of a task, newest first, with an opaque keyset cursor.",
+			handler: func(ctx context.Context, principal *auth.Principal,
+				args map[string]any) (any, error) {
+				if deps.Comments == nil {
+					return nil, domain.NewError(domain.CodeInternal,
+						"the comments service is not configured")
+				}
+				id, err := idArg(args, "task_id")
+				if err != nil {
+					return nil, err
+				}
+				limit, err := optionalIntArg(args, "limit", 1, comments.MaxPageLimit)
+				if err != nil {
+					return nil, err
+				}
+				pageLimit := comments.DefaultPageLimit
+				if limit != nil {
+					pageLimit = *limit
+				}
+				page, err := deps.Comments.List(ctx, principal, domain.TaskID(id),
+					textArg(args, "cursor"), pageLimit)
+				if err != nil {
+					return nil, err
+				}
+				var next any
+				if page.NextCursor != nil {
+					next = page.NextCursor.String()
+				}
+				return map[string]any{
+					"comments": page.Comments, "next_cursor": next,
+				}, nil
 			},
 		},
 		{
@@ -987,6 +1084,36 @@ func executionPolicyArgs(args map[string]any) []domain.ExecutionPolicy {
 func mapArg(args map[string]any, name string) map[string]any {
 	value, _ := args[name].(map[string]any)
 	return value
+}
+
+// optionalIntArg validates an optional integer argument within
+// [minimum, maximum] and returns nil when the argument is absent.
+func optionalIntArg(args map[string]any, name string, minimum, maximum int) (*int, error) {
+	raw, present := args[name]
+	if !present {
+		return nil, nil
+	}
+	var value int
+	switch typed := raw.(type) {
+	case float64:
+		if typed != float64(int64(typed)) {
+			return nil, domain.NewError(domain.CodeInvalidRequest,
+				"%s must be an integer between %d and %d", name, minimum, maximum)
+		}
+		value = int(typed)
+	case int:
+		value = typed
+	case int64:
+		value = int(typed)
+	default:
+		return nil, domain.NewError(domain.CodeInvalidRequest,
+			"%s must be an integer between %d and %d", name, minimum, maximum)
+	}
+	if value < minimum || value > maximum {
+		return nil, domain.NewError(domain.CodeInvalidRequest,
+			"%s must be an integer between %d and %d", name, minimum, maximum)
+	}
+	return &value, nil
 }
 
 // intArg returns an integer argument.
