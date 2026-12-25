@@ -6,6 +6,7 @@
   "heartbeat_interval": "20s",
   "lease_seconds": 300,
   "poll_interval": "5s",
+  "claim_capabilities": ["managed_execution", "worker"],
   "timeout": "1800s",
   "report_timeout": "120s",
   "sandbox_mount_root": "/taskmesh-workspace",

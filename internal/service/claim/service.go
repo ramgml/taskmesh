@@ -87,6 +87,29 @@ type Request struct {
 	RequestKey domain.RequestKey
 }
 
+// Continuation is the rework block of a claim result (FIND-004).
+//
+// It is present only when the claim allocates a run that continues a
+// run reviewed with changes requested; an ordinary claim omits it. The
+// fields mirror the requesting review: TaskRevision is
+// Review.TaskRevision and HeadCommit is Review.HeadCommit, or null for
+// a review without a Git head commit.
+type Continuation struct {
+	// ReviewID is the review that requested the rework.
+	ReviewID domain.ReviewID `json:"review_id"`
+	// ContinuationOf is the reviewed run continued by this claim.
+	ContinuationOf domain.RunID `json:"continuation_of"`
+	// TaskRevision is the revision checked by the reviewer.
+	TaskRevision int64 `json:"task_revision"`
+	// HeadCommit is the reviewed head commit, or null without one.
+	HeadCommit *string `json:"head_commit"`
+	// Summary is the summary of the requesting review.
+	Summary string `json:"summary"`
+	// Findings are the full findings of the requesting review. The
+	// slice is never nil when the block is present.
+	Findings []domain.ReviewFinding `json:"findings"`
+}
+
 // Result is the outcome of a claim.
 type Result struct {
 	// Claimed reports whether a run was allocated.
@@ -97,6 +120,9 @@ type Result struct {
 	Run *domain.Run `json:"run,omitempty"`
 	// Handoff is the Git snapshot of the run, if the task has a profile.
 	Handoff *domain.GitHandoff `json:"handoff,omitempty"`
+	// Continuation is the rework block of the allocated run, if the
+	// claim continues a changes-requested review (FIND-004).
+	Continuation *Continuation `json:"continuation,omitempty"`
 	// Reason is the machine readable reason of a failed claim.
 	Reason string `json:"reason,omitempty"`
 }
@@ -123,6 +149,9 @@ func decodeRecord(record *postgres.Record) (Result, error) {
 	var replayed Result
 	if err := json.Unmarshal(record.Response, &replayed); err != nil {
 		return Result{}, fmt.Errorf("claim: decode replayed claim: %w", err)
+	}
+	if replayed.Continuation != nil && replayed.Continuation.Findings == nil {
+		replayed.Continuation.Findings = []domain.ReviewFinding{}
 	}
 	return replayed, nil
 }
@@ -415,7 +444,7 @@ func (s *Service) claimTask(ctx context.Context, tx pgx.Tx, principal *auth.Prin
 		return Result{}, err
 	}
 
-	run, handoff, err := s.allocate(ctx, tx, principal, task, req)
+	run, handoff, block, err := s.allocate(ctx, tx, principal, task, req)
 	if err != nil {
 		return Result{}, err
 	}
@@ -457,11 +486,23 @@ func (s *Service) claimTask(ctx context.Context, tx pgx.Tx, principal *auth.Prin
 		return Result{}, err
 	}
 
+	// Reading the findings of a rework requires tasks:read (FINDINGS_DELIVERY
+	// spec §2). A principal without the scope still claims the task and the
+	// run still continues the reviewed run, but the continuation block with
+	// the summary and findings is not disclosed. The stored idempotency
+	// response is keyed by agent, so a replay returns exactly the block (or
+	// its absence) the original principal received.
+	continuation := block
+	if principal.RequireScope(domain.ScopeTasksRead) != nil {
+		continuation = nil
+	}
+
 	return Result{
-		Claimed: true,
-		Task:    &updated,
-		Run:     &run,
-		Handoff: handoff,
+		Claimed:      true,
+		Task:         &updated,
+		Run:          &run,
+		Handoff:      handoff,
+		Continuation: continuation,
 	}, nil
 }
 
@@ -743,7 +784,7 @@ func (s *Service) checkWorkspace(task domain.Task, req Request) error {
 // The run id, the fencing token and the result ref are allocated here and
 // nowhere else (SPEC §26 GIT-002).
 func (s *Service) allocate(ctx context.Context, tx pgx.Tx, principal *auth.Principal,
-	task domain.Task, req Request) (domain.Run, *domain.GitHandoff, error) {
+	task domain.Task, req Request) (domain.Run, *domain.GitHandoff, *Continuation, error) {
 
 	runID := domain.NewRunID()
 	fencing := task.FencingSeq + 1
@@ -751,13 +792,14 @@ func (s *Service) allocate(ctx context.Context, tx pgx.Tx, principal *auth.Princ
 
 	lease, err := s.leaseDeadline(ctx, tx, task.LeaseSeconds)
 	if err != nil {
-		return domain.Run{}, nil, err
+		return domain.Run{}, nil, nil, err
 	}
 
-	continuation, review, err := s.continuation(ctx, tx, task)
+	continuation, review, reviewed, err := s.continuation(ctx, tx, task)
 	if err != nil {
-		return domain.Run{}, nil, err
+		return domain.Run{}, nil, nil, err
 	}
+	block := continuationBlock(reviewed)
 
 	run := domain.Run{
 		ID:                runID,
@@ -787,40 +829,41 @@ func (s *Service) allocate(ctx context.Context, tx pgx.Tx, principal *auth.Princ
 		ReviewID:       review,
 	})
 	if err != nil {
-		return domain.Run{}, nil, err
+		return domain.Run{}, nil, nil, err
 	}
 
 	created, err := s.runs.Create(ctx, tx, run)
 	if err != nil {
-		return domain.Run{}, nil, err
+		return domain.Run{}, nil, nil, err
 	}
 
 	if prepared.Handoff != nil {
 		updated, err := s.runs.SetGitHandoff(ctx, tx, created.ID, *prepared.Handoff)
 		if err != nil {
-			return domain.Run{}, nil, err
+			return domain.Run{}, nil, nil, err
 		}
 		created = updated
 	}
 
-	return created, prepared.Handoff, nil
+	return created, prepared.Handoff, block, nil
 }
 
-// continuation returns the reviewed run of a rework and its review.
+// continuation returns the reviewed run of a rework, its review and the
+// requesting review record itself.
 //
 // The continuation is derived from the last changes requested review of the
 // task: the new run continues the reviewed one (SPEC §26 REWORK-002).
 func (s *Service) continuation(ctx context.Context, tx pgx.Tx,
-	task domain.Task) (*domain.RunID, *domain.ReviewID, error) {
+	task domain.Task) (*domain.RunID, *domain.ReviewID, *domain.Review, error) {
 
 	if task.AssignmentPolicy != domain.AssignmentPolicyPreferOriginal &&
 		task.AssignmentPolicy != domain.AssignmentPolicyOriginalOnly {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	reviews, err := s.reviews.ByTaskTx(ctx, tx, task.ID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	for i := range reviews {
 		review := reviews[i]
@@ -829,9 +872,42 @@ func (s *Service) continuation(ctx context.Context, tx pgx.Tx,
 		}
 		runID := review.RunID
 		reviewID := review.ID
-		return &runID, &reviewID, nil
+		return &runID, &reviewID, &review, nil
 	}
-	return nil, nil, nil
+	return nil, nil, nil, nil
+}
+
+// continuationBlock builds the FIND-004 block of a claim result from the
+// requesting review.
+//
+// The review is the record already loaded inside the claim transaction,
+// so the block needs no second read: unlike
+// githandoff.BuildContinuation, which re-reads the findings through the
+// pool, this builder never takes another pool connection while the claim
+// transaction holds one. The fields are the same ones BuildContinuation
+// exposes: the review summary, its task revision and its head commit
+// (null when the review recorded none, e.g. a non-Git result).
+func continuationBlock(review *domain.Review) *Continuation {
+	if review == nil {
+		return nil
+	}
+	findings := make([]domain.ReviewFinding, len(review.Findings))
+	copy(findings, review.Findings)
+
+	var headCommit *string
+	if review.HeadCommit != "" {
+		headCommit = new(string)
+		*headCommit = review.HeadCommit
+	}
+
+	return &Continuation{
+		ReviewID:       review.ID,
+		ContinuationOf: review.RunID,
+		TaskRevision:   review.TaskRevision,
+		HeadCommit:     headCommit,
+		Summary:        review.Summary,
+		Findings:       findings,
+	}
 }
 
 // leaseDeadline computes the lease deadline with the database clock.

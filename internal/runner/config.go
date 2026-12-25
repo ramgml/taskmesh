@@ -42,6 +42,14 @@ type Config struct {
 	LeaseSeconds int `json:"lease_seconds"`
 	// PollInterval is the pause between two claims.
 	PollInterval Duration `json:"poll_interval"`
+	// ClaimCapabilities are the capabilities this runner holds and asks the
+	// server to match against the task.
+	//
+	// They narrow which tasks the runner may claim: a task that requires a
+	// capability outside this list does not match. The server still checks
+	// them against the identity, so a runner cannot claim a role it does
+	// not hold.
+	ClaimCapabilities []string `json:"claim_capabilities"`
 	// Timeout bounds the execution of a single task.
 	Timeout Duration `json:"timeout"`
 	// ReportTimeout bounds the report of the outcome of a task. The report
@@ -162,6 +170,13 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if cfg.WorkspaceRoot == "" {
 		cfg.WorkspaceRoot = "/var/lib/taskmesh/workspaces"
+	}
+	// Claim capabilities are optional; a runner without them keeps the old
+	// behaviour (claim any managed task its identity may take).
+	for _, capability := range cfg.ClaimCapabilities {
+		if strings.TrimSpace(capability) == "" {
+			return Config{}, errors.New("runner: claim_capabilities must not contain empty values")
+		}
 	}
 	return cfg, nil
 }
@@ -336,13 +351,18 @@ type handoffPayload struct {
 
 // claimNext asks the server for the next managed task.
 func (c *client) claimNext(ctx context.Context, requestKey string,
-	policies []string) (claimResult, error) {
+	policies []string, capabilities []string) (claimResult, error) {
 
-	var result claimResult
-	status, err := c.do(ctx, http.MethodPost, "/v1/claims", map[string]any{
+	body := map[string]any{
 		"request_key":        requestKey,
 		"execution_policies": policies,
-	}, &result)
+	}
+	if len(capabilities) > 0 {
+		body["required_capabilities"] = capabilities
+	}
+
+	var result claimResult
+	status, err := c.do(ctx, http.MethodPost, "/v1/claims", body, &result)
 	if err != nil {
 		return result, err
 	}

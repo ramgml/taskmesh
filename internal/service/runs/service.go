@@ -420,6 +420,10 @@ func (s *Service) Events(ctx context.Context, principal *auth.Principal,
 			return nil, err
 		}
 	}
+	// Project isolation is unconditional: even an unfiltered list returns
+	// only events of the principal's project. The TaskID/RunID checks above
+	// stay in place so a foreign task or run still fails explicitly.
+	filter.ProjectID = &principal.ProjectID
 	return s.events.List(ctx, filter)
 }
 

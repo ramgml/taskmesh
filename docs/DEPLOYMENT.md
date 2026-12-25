@@ -97,6 +97,230 @@ taskmesh-admin agent --dsn "$DSN" --project alpha --name managed-runner \
   --scope tasks:read,tasks:execute --capability managed_execution
 ```
 
+### 4.1. Роли PostgreSQL для observer
+
+Полный эксплуатационный runbook observer'а: установка, служба, Caddy, metrics,
+backup и restore — в [docs/OBSERVER.md](OBSERVER.md).
+
+Если на стенде работает `taskmesh-observer`, сначала провижинятся роли БД.
+Порядок: роли → миграция views TaskMesh → миграция схемы observer → запуск
+службы.
+
+Загрузите параметры подключения из файла с правами `0600` по
+[docs/OBSERVER.md](OBSERVER.md), §2.1. Не передавайте пароль аргументом
+командной строки.
+
+```bash
+sudo bash -c '
+set -a
+. /etc/taskmesh/taskmesh-pg-admin.env
+set +a
+exec psql -v ON_ERROR_STOP=1 -f deploy/observer/provision_roles.sql
+'
+```
+
+Скрипт создаёт роли `taskmesh_observer_migrator` и `taskmesh_observer`, если их
+нет, в состоянии `NOLOGIN`. Роль `taskmesh_observer_migrator` получает
+`CREATE` на базу: схему `observer` создаёт observer-миграция от её имени,
+владелец схемы — она же. Сам скрипт схему `observer` не создаёт.
+Если views контракта observer уже существуют в текущей схеме, скрипт выдаёт
+`taskmesh_observer` право `USAGE` на схему и `SELECT` на пять views.
+Прав на таблицы TaskMesh он не выдаёт.
+
+Запускайте скрипт с тем же `search_path`/схемой, что и TaskMesh-миграцию.
+Иначе скрипт выдаст предупреждение `observer views not found in schema ...`
+и не выдаст гранты.
+
+Скрипт выполняется ролью с `CREATEROLE` и правом выдать `CREATE ON DATABASE`
+(владелец базы или superuser).
+
+Повторный запуск безопасен в любом порядке относительно views: недостающие
+роли досоздаются, права перевыдаются.
+
+Роли не создаёт goose-миграция. `LOGIN` и пароль оператор включает отдельно
+через `ALTER ROLE ... LOGIN PASSWORD ...`. При восстановлении из бэкапа роли
+провижинятся заново: `pg_dump` их не содержит.
+
+Views используют `security_invoker` и требуют PostgreSQL 15+; проект
+развёрнут на PostgreSQL 17.
+
+### 4.2. Миграции схемы observer
+
+`taskmesh-observer migrate` применяет миграции схемы `observer`. Команду
+запускают от роли `taskmesh_observer_migrator`. Строку подключения передают в
+`TASKMESH_OBSERVER_MIGRATE_DSN`.
+
+`TASKMESH_OBSERVER_MIGRATE_DSN` должен указывать на роль
+`taskmesh_observer_migrator` с включённым `LOGIN` и паролем: скрипт
+провижининга создаёт роль в состоянии `NOLOGIN`, а без `LOGIN` подключение не
+откроется и `CREATE SCHEMA observer` не пройдёт.
+
+Храните строку подключения в отдельном файле с правами `0600`/`0640` (см.
+[docs/OBSERVER.md](OBSERVER.md), §2.1 и §4). Файл должен принадлежать
+`root:taskmesh-observer` с правами `0640` или
+`taskmesh-observer:taskmesh-observer` с правами `0600`. Иначе пользователь
+`taskmesh-observer` его не прочитает. Загрузите файл в окружение до запуска
+команды.
+
+```bash
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer-migrate.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer migrate
+'
+```
+
+Runtime (`taskmesh-observer serve`) миграции не применяет. Runtime открывает
+один pool с `TASKMESH_OBSERVER_DATABASE_DSN` от роли `taskmesh_observer`.
+Runtime читает views TaskMesh и пишет таблицы observer через этот pool.
+Runtime проверяет версию схемы observer при старте. При несовпадении версии
+runtime завершается с ошибкой. Сообщение об ошибке требует выполнить
+`taskmesh-observer migrate`.
+
+Порядок провижининга: роли → views TaskMesh → `taskmesh-observer migrate` →
+`taskmesh-observer serve`.
+
+### 4.3. Локальный admin CLI observer
+
+`taskmesh-observer admin` управляет consumer'ами observer'а: создаёт их,
+выдаёт и отзывает токены, меняет project allowlist и subscriptions.
+Команда работает только локально на хосте observer'а. Она подключается к БД
+строкой `TASKMESH_OBSERVER_DATABASE_DSN` от runtime-роли
+`taskmesh_observer`. Consumer bearer token для admin-команд не принимается.
+
+Для admin-команд нужна переменная `TASKMESH_OBSERVER_ADMIN_SECRET` длиной не
+менее 32 символов. Это маркер и подтверждение того, что команду запускает
+локальный оператор: значение проверяется только на длину и ни с чем не
+сверяется, сетевой аутентификацией оно не является. Реальная граница
+admin-доступа — локальный CLI на хосте observer'а и доступ к DSN от
+runtime-роли. Секрет задают только через окружение, не через аргумент
+командной строки. Необязательный `TASKMESH_OBSERVER_ADMIN_SOCKET` задаёт
+абсолютный путь локального Unix socket.
+
+Bootstrap создаёт consumer, project allowlist и subscriptions и один раз
+печатает сырой токен:
+
+Храните admin-секрет в отдельном файле с правами `0600`/`0640`. Файл должен
+принадлежать `root:taskmesh-observer` с правами `0640` или
+`taskmesh-observer:taskmesh-observer` с правами `0600`. Иначе пользователь
+`taskmesh-observer` его не прочитает. Загрузите runtime-файл и файл секрета в
+окружение до запуска команды (см. [docs/OBSERVER.md](OBSERVER.md), §2.1 и
+§6).
+
+```bash
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin bootstrap \
+  --name opencode-plugin \
+  --project "$1" \
+  --subscription "$1:review_ready,failed,blocked,cancelled"
+' -- "$PROJECT_ID"
+```
+
+Токен сохраняют в файл с правами `0600`. Повторно CLI его не покажет.
+
+Остальные команды используйте в полном виде с тем же префиксом загрузки
+runtime-файла и файла admin-секрета. Позиционные аргументы передаются после
+`--`, а внутри `bash -c` используются `"$1"` и `"$2"`.
+
+```bash
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin rotate-token --consumer-id "$1"
+' -- "$CONSUMER_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin revoke --consumer-id "$1"
+' -- "$CONSUMER_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin allowlist add \
+  --consumer-id "$1" --project "$2"
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin allowlist remove \
+  --consumer-id "$1" --project "$2"
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin subscription add \
+  --consumer-id "$1" --project "$2" --event-types review_ready,done
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+sudo -u taskmesh-observer bash -c '
+set -a
+. /etc/taskmesh/taskmesh-observer.env
+. /etc/taskmesh/taskmesh-observer-admin.env
+set +a
+exec /opt/taskmesh/bin/taskmesh-observer admin subscription remove \
+  --consumer-id "$1" --project "$2"
+' -- "$CONSUMER_ID" "$PROJECT_ID"
+```
+
+`rotate-token` выдаёт новый токен и сразу инвалидирует старый. `revoke`
+выключает consumer и переводит его deliveries в статусе `pending` или
+`delivered` в `expired` в одной транзакции. Снятие subscription и удаление
+проекта из allowlist так же истекают deliveries этого проекта.
+
+По умолчанию команда печатает plain text. Флаг `--json` включает стабильный
+JSON. Токен печатают только `bootstrap` и `rotate-token`, ровно один раз.
+Каждая admin-операция пишет строку в `observer.observer_audit` в той же
+транзакции, что и сама операция. Строка содержит `consumer_id`, операцию,
+результат и hash канонических параметров; сырые токены и пароли в аудит не
+попадают. Дополнительно команда пишет redacted structured log.
+
+### 4.4. Настройки runtime observer'а
+
+`taskmesh-observer serve` читает настройки из окружения. Некорректное значение
+останавливает запуск до открытия listener'ов.
+
+| Переменная | По умолчанию | Допустимый диапазон | Назначение |
+|---|---|---|---|
+| `TASKMESH_OBSERVER_POLL_INTERVAL` | `5s` | больше нуля | Пауза между прогонами reconcile-loop |
+| `TASKMESH_OBSERVER_POLL_BATCH` | `100` | 1…1000 | Максимум audit-записей и задач в одной транзакции poll |
+| `TASKMESH_OBSERVER_BODY_LIMIT_BYTES` | `65536` (64 KiB) | 1024…262144 (256 KiB) | Лимит размера тела запроса consumer API |
+| `TASKMESH_OBSERVER_RATE_LIMIT_PER_MINUTE` | `600` | больше нуля | Лимит запросов на consumer, token bucket |
+| `TASKMESH_OBSERVER_IP_RATE_LIMIT_PER_MINUTE` | `120` | 0 или больше | Лимит запросов на IP до аутентификации; `0` выключает IP-лимит |
+| `TASKMESH_OBSERVER_CLAIM_TTL` | `30m` | больше нуля, не больше `2h` | Lease dispatch claim по умолчанию |
+
+`TASKMESH_OBSERVER_CLAIM_TTL` задаёт срок lease нового dispatch claim. Heartbeat
+продлевает lease, но не дальше `created_at + 2h`. Нулевое или отрицательное
+значение останавливает запуск observer'а.
+
+При старте reconcile-loop выполняет один прогон: он восстанавливает потерянный
+`observer_state.read_cursor`, если это нужно, и продолжает опрос с интервалом
+`TASKMESH_OBSERVER_POLL_INTERVAL`. Ошибка poll пишется в structured log и не
+останавливает сервис.
+
+IP-лимит считается по `RemoteAddr` и не доверяет `X-Forwarded-For`. Лимит
+применяется до проверки bearer token, поэтому перебор токенов не создаёт
+нагрузку на БД. `GET /v1/observer/healthz` IP-лимитом не покрыт.
+
+Readiness `/readyz` и metrics `/metrics` отдаются только на loopback admin
+listener `TASKMESH_OBSERVER_ADMIN_ADDR`. Публичный listener возвращает `404` на
+эти пути. Отдельный Caddy vhost находится в `deploy/Caddyfile.observer`, unit
+службы — в `deploy/taskmesh-observer.service`, пример окружения — в
+`deploy/observer/taskmesh-observer.env.example`.
+
 ## 5. Обратный прокси
 
 ```caddy

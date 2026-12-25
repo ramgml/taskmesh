@@ -87,6 +87,12 @@ const (
 	CapabilityManagedExecution Capability = "managed_execution"
 	// CapabilityHTTP marks an identity able to use large artifacts over HTTP.
 	CapabilityHTTP Capability = "http"
+	// CapabilityWorker marks an identity that implements tasks.
+	// A task may require it so a tester runner does not claim worker work.
+	CapabilityWorker Capability = "worker"
+	// CapabilityTester marks an identity that independently verifies tasks.
+	// A task may require it so a worker runner does not claim test work.
+	CapabilityTester Capability = "tester"
 )
 
 // AllExecutionPolicies returns every execution policy.
@@ -134,7 +140,12 @@ func AllScopes() []Scope {
 
 // AllCapabilities returns every known capability.
 func AllCapabilities() []Capability {
-	return []Capability{CapabilityManagedExecution, CapabilityHTTP}
+	return []Capability{
+		CapabilityManagedExecution,
+		CapabilityHTTP,
+		CapabilityWorker,
+		CapabilityTester,
+	}
 }
 
 // Valid reports whether the execution policy is known.

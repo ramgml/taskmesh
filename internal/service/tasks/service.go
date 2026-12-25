@@ -29,26 +29,29 @@ import (
 	"github.com/taskmesh/taskmesh/internal/service/githandoff"
 	"github.com/taskmesh/taskmesh/internal/store/postgres"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/eventstore"
+	"github.com/taskmesh/taskmesh/internal/store/postgres/reviewstore"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/taskstore"
 )
 
 // Service is the task application service.
 type Service struct {
-	pool   *pgxpool.Pool
-	tasks  *taskstore.Repository
-	events *eventstore.Repository
-	idem   *postgres.Store
-	git    *githandoff.Service
+	pool    *pgxpool.Pool
+	tasks   *taskstore.Repository
+	events  *eventstore.Repository
+	idem    *postgres.Store
+	git     *githandoff.Service
+	reviews *reviewstore.Repository
 }
 
 // NewService creates a task service.
 func NewService(pool *pgxpool.Pool) *Service {
 	return &Service{
-		pool:   pool,
-		tasks:  taskstore.NewRepository(pool),
-		events: eventstore.NewRepository(pool),
-		idem:   postgres.NewStore(pool),
-		git:    githandoff.NewService(pool),
+		pool:    pool,
+		tasks:   taskstore.NewRepository(pool),
+		events:  eventstore.NewRepository(pool),
+		idem:    postgres.NewStore(pool),
+		git:     githandoff.NewService(pool),
+		reviews: reviewstore.NewRepository(pool),
 	}
 }
 
@@ -409,6 +412,58 @@ func (s *Service) Get(ctx context.Context, principal *auth.Principal,
 		return domain.Task{}, err
 	}
 	return task, nil
+}
+
+// Detail is the task read projection shared by the REST and MCP task_get
+// tools (FIND-003, FIND-008): the task together with every review of it.
+//
+// Reviews are newest-first (created_at DESC, id DESC, as ordered by the
+// store); LastReview is the first element of Reviews, or nil when the task
+// has never been reviewed. The findings order inside a review is the
+// existing store order and is not changed here.
+type Detail struct {
+	// Task is the task itself.
+	Task domain.Task `json:"task"`
+	// Reviews holds every review of the task, newest first. It is never
+	// nil: an unreviewed task projects to an empty array.
+	Reviews []domain.Review `json:"reviews"`
+	// LastReview is the most recent review of the task (any decision), or
+	// nil when the task has never been reviewed.
+	LastReview *domain.Review `json:"last_review"`
+}
+
+// GetDetail returns a task together with its review projection.
+//
+// The authorization is exactly that of Get (scope tasks:read plus project
+// membership, FIND-009): the reviews — and with them the findings — are
+// loaded only after Get has succeeded, so a refused read never exposes
+// findings.
+func (s *Service) GetDetail(ctx context.Context, principal *auth.Principal,
+	taskID domain.TaskID) (Detail, error) {
+
+	task, err := s.Get(ctx, principal, taskID)
+	if err != nil {
+		return Detail{}, err
+	}
+
+	reviews, err := s.reviews.ByTask(ctx, taskID)
+	if err != nil {
+		return Detail{}, err
+	}
+	if reviews == nil {
+		reviews = []domain.Review{}
+	}
+	for i := range reviews {
+		if reviews[i].Findings == nil {
+			reviews[i].Findings = []domain.ReviewFinding{}
+		}
+	}
+
+	detail := Detail{Task: task, Reviews: reviews}
+	if len(reviews) > 0 {
+		detail.LastReview = &reviews[0]
+	}
+	return detail, nil
 }
 
 // ListFilter selects the tasks returned by List.

@@ -3,7 +3,9 @@
 package tasks_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/taskmesh/taskmesh/internal/auth"
@@ -62,6 +64,180 @@ func newFixture(t *testing.T) *fixture {
 		propagator: tasks.NewPropagator(h.Pool),
 		principal:  principal,
 		pool:       h,
+	}
+}
+
+// insertReview stores a review with findings for a task directly,
+// bypassing the review command: the projection under test only reads.
+// Findings are inserted in the given order; the read order is the store
+// order (finding_id), which the projection must not change.
+func (f *fixture) insertReview(t *testing.T, task domain.Task, attempt int,
+	decision domain.ReviewDecision, createdAt string,
+	findings []domain.ReviewFinding) domain.Review {
+
+	t.Helper()
+	ctx := context.Background()
+
+	runID := f.pool.InsertRow("task_runs",
+		[]string{"task_id", "task_revision", "task_snapshot", "agent_id", "attempt",
+			"fencing_token", "status", "lease_expires_at", "finished_at"},
+		[]any{string(task.ID), task.Revision, `{}`, f.principal.AgentID, attempt,
+			attempt, "succeeded", f.pool.DBTime().Add(300000000000), f.pool.DBTime()})
+
+	review := domain.Review{
+		ID:           domain.NewReviewID(),
+		TaskID:       task.ID,
+		RunID:        domain.RunID(runID),
+		TaskRevision: task.Revision,
+		ReviewerID:   f.principal.AgentID,
+		Decision:     decision,
+		Summary:      "review summary",
+	}
+	if _, err := f.pool.Pool.Exec(ctx,
+		`INSERT INTO task_reviews (id, task_id, run_id, task_revision,
+		    reviewer_id, decision, summary, created_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		review.ID, review.TaskID, review.RunID, review.TaskRevision,
+		review.ReviewerID, string(decision), review.Summary, createdAt); err != nil {
+		t.Fatalf("insert review: %v", err)
+	}
+	for _, finding := range findings {
+		if _, err := f.pool.Pool.Exec(ctx,
+			`INSERT INTO review_findings (review_id, finding_id, severity,
+			    path, line, body, required)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			review.ID, finding.ID, finding.Severity, finding.Path, finding.Line,
+			finding.Body, finding.Required); err != nil {
+			t.Fatalf("insert finding: %v", err)
+		}
+	}
+	return review
+}
+
+func TestGetDetailWithoutReviews(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	task, err := f.service.Create(ctx, f.principal, tasks.CreateRequest{Title: "unreviewed"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	detail, err := f.service.GetDetail(ctx, f.principal, task.ID)
+	if err != nil {
+		t.Fatalf("GetDetail: %v", err)
+	}
+	if detail.Task.ID != task.ID {
+		t.Fatalf("task = %s, want %s", detail.Task.ID, task.ID)
+	}
+	if detail.Reviews == nil || len(detail.Reviews) != 0 {
+		t.Fatalf("reviews = %#v, want empty non-nil slice", detail.Reviews)
+	}
+	if detail.LastReview != nil {
+		t.Fatalf("last_review = %#v, want nil", detail.LastReview)
+	}
+
+	encoded, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	for _, fragment := range []string{`"reviews":[]`, `"last_review":null`} {
+		if !bytes.Contains(encoded, []byte(fragment)) {
+			t.Fatalf("detail JSON %s does not contain %s", encoded, fragment)
+		}
+	}
+}
+
+func TestGetDetailReviewsNewestFirst(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	task, err := f.service.Create(ctx, f.principal, tasks.CreateRequest{Title: "reviewed twice"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Inserted in reverse finding_id order on purpose: the store returns
+	// findings ordered by finding_id and the projection keeps that order.
+	older := f.insertReview(t, task, 1, domain.ReviewDecisionChangesRequested,
+		"2026-01-01T00:00:00Z", []domain.ReviewFinding{
+			{ID: "00000000-0000-0000-0000-000000000002", Severity: "minor", Body: "second by id", Required: false},
+			{ID: "00000000-0000-0000-0000-000000000001", Severity: "major", Path: "main.go", Line: 42, Body: "first by id", Required: true},
+		})
+	newer := f.insertReview(t, task, 2, domain.ReviewDecisionApproved,
+		"2026-01-02T00:00:00Z", nil)
+
+	detail, err := f.service.GetDetail(ctx, f.principal, task.ID)
+	if err != nil {
+		t.Fatalf("GetDetail: %v", err)
+	}
+	if len(detail.Reviews) != 2 {
+		t.Fatalf("reviews = %d, want 2", len(detail.Reviews))
+	}
+	if detail.Reviews[0].ID != newer.ID || detail.Reviews[1].ID != older.ID {
+		t.Fatalf("reviews order = [%s %s], want newest-first [%s %s]",
+			detail.Reviews[0].ID, detail.Reviews[1].ID, newer.ID, older.ID)
+	}
+	if detail.LastReview == nil || detail.LastReview != &detail.Reviews[0] {
+		t.Fatal("last_review must be the first element of reviews")
+	}
+	if detail.LastReview.Decision != domain.ReviewDecisionApproved {
+		t.Fatalf("last_review decision = %q, want approved", detail.LastReview.Decision)
+	}
+	if detail.LastReview.Findings == nil || len(detail.LastReview.Findings) != 0 {
+		t.Fatalf("approved findings = %#v, want empty non-nil slice", detail.LastReview.Findings)
+	}
+
+	changes := detail.Reviews[1]
+	if len(changes.Findings) != 2 {
+		t.Fatalf("older findings = %d, want 2", len(changes.Findings))
+	}
+	if changes.Findings[0].Body != "first by id" || changes.Findings[1].Body != "second by id" {
+		t.Fatalf("findings order = [%q %q], want store order [first by id second by id]",
+			changes.Findings[0].Body, changes.Findings[1].Body)
+	}
+	if !changes.Findings[0].Required || changes.Findings[0].Path != "main.go" || changes.Findings[0].Line != 42 {
+		t.Fatalf("first finding lost fields: %#v", changes.Findings[0])
+	}
+}
+
+func TestGetDetailDoesNotLeakFindingsOnRefusedRead(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	task, err := f.service.Create(ctx, f.principal, tasks.CreateRequest{Title: "secret review"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	f.insertReview(t, task, 1, domain.ReviewDecisionChangesRequested,
+		"2026-01-01T00:00:00Z", []domain.ReviewFinding{
+			{ID: domain.NewReviewFindingID(), Severity: "major", Body: "hidden body"},
+		})
+
+	otherProject := &auth.Principal{
+		AgentID:   domain.NewAgentID(),
+		ProjectID: domain.NewProjectID(),
+		Scopes:    []domain.Scope{domain.ScopeTasksRead},
+	}
+	detail, err := f.service.GetDetail(ctx, otherProject, task.ID)
+	if domain.CodeOf(err) != domain.CodeProjectForbidden {
+		t.Fatalf("code = %q, want project_forbidden", domain.CodeOf(err))
+	}
+	if detail.Reviews != nil || detail.LastReview != nil {
+		t.Fatalf("refused read leaked a projection: %#v", detail)
+	}
+
+	noScope := &auth.Principal{
+		AgentID:   domain.NewAgentID(),
+		ProjectID: f.principal.ProjectID,
+		Scopes:    []domain.Scope{domain.ScopeTasksCreate},
+	}
+	detail, err = f.service.GetDetail(ctx, noScope, task.ID)
+	if domain.CodeOf(err) != domain.CodeForbidden {
+		t.Fatalf("code = %q, want forbidden", domain.CodeOf(err))
+	}
+	if detail.Reviews != nil || detail.LastReview != nil {
+		t.Fatalf("refused read leaked a projection: %#v", detail)
 	}
 }
 

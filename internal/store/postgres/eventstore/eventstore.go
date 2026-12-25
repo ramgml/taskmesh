@@ -125,6 +125,10 @@ func (r *Repository) Append(ctx context.Context, tx pgx.Tx, event Event) (Event,
 
 // Filter selects the events returned by List.
 type Filter struct {
+	// ProjectID restricts the result to events of tasks of one project.
+	// When set, events without a task are excluded: they belong to no
+	// project (project isolation by default).
+	ProjectID *domain.ProjectID
 	// TaskID restricts the result to the events of a task.
 	TaskID *domain.TaskID
 	// RunID restricts the result to the events of a run.
@@ -167,18 +171,24 @@ func (r *Repository) List(ctx context.Context, filter Filter) ([]Event, error) {
 	}
 
 	if filter.TaskID != nil {
-		add("task_id = $%d", *filter.TaskID)
+		add("task_events.task_id = $%d", *filter.TaskID)
 	}
 	if filter.RunID != nil {
-		add("run_id = $%d", *filter.RunID)
+		add("task_events.run_id = $%d", *filter.RunID)
 	}
 	if len(filter.Types) > 0 {
-		add("type = ANY($%d::text[])", filter.Types)
+		add("task_events.type = ANY($%d::text[])", filter.Types)
+	}
+	from := "FROM task_events"
+	if filter.ProjectID != nil {
+		add("tasks.project_id = $%d", *filter.ProjectID)
+		from = "FROM task_events JOIN tasks ON tasks.id = task_events.task_id"
 	}
 
-	query := `SELECT cursor, task_id, run_id, agent_id, type, data, created_at
-		FROM task_events WHERE ` + joinClauses(where, " AND ") +
-		` ORDER BY cursor ASC LIMIT $` + fmt.Sprint(len(args)+1)
+	query := `SELECT task_events.cursor, task_events.task_id, task_events.run_id,
+		task_events.agent_id, task_events.type, task_events.data, task_events.created_at
+		` + from + ` WHERE ` + joinClauses(where, " AND ") +
+		` ORDER BY task_events.cursor ASC LIMIT $` + fmt.Sprint(len(args)+1)
 	args = append(args, limit)
 
 	rows, err := r.pool.Query(ctx, query, args...)

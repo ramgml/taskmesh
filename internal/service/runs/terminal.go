@@ -154,17 +154,30 @@ func (s *Service) Complete(ctx context.Context, principal *auth.Principal,
 		return TerminalResult{}, err
 	}
 
+	data := map[string]any{
+		"outcome":  result.Outcome,
+		"summary":  result.Summary,
+		"revision": updated.Revision,
+		"status":   string(updated.Status),
+	}
+	if eventType == eventstore.TypeTaskReviewed {
+		// The result is only handed over for review: there is no review
+		// decision yet (SPEC FIND-005).
+		data["phase"] = "submitted"
+		data["task_id"] = string(updated.ID)
+		data["task_revision"] = nil
+		data["head_commit"] = nil
+		data["review_id"] = nil
+		data["decision"] = nil
+		data["findings"] = []domain.ReviewFinding{}
+	}
+
 	if _, err := s.events.Append(ctx, tx, eventstore.Event{
 		TaskID:  &updated.ID,
 		RunID:   &run.ID,
 		AgentID: &principal.AgentID,
 		Type:    eventType,
-		Data: map[string]any{
-			"outcome":  result.Outcome,
-			"summary":  result.Summary,
-			"revision": updated.Revision,
-			"status":   string(updated.Status),
-		},
+		Data:    data,
 	}); err != nil {
 		return TerminalResult{}, err
 	}

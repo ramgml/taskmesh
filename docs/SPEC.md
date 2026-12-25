@@ -201,7 +201,7 @@ Runner MAY запускать headless harness и получать `managed`-з�
 | Поле | Назначение |
 |---|---|
 | `id` | Стабильный UUID задачи |
-| `revision` | Номер immutable revision содержимого |
+| `revision` | Числовая версия конкурентности жизненного цикла; растёт при state-переходах |
 | `project_id` | Проектная область и authorization boundary |
 | `parent_task_id` | Необязательная иерархическая связь с родительской задачей |
 | `title` | Краткое название |
@@ -234,9 +234,11 @@ Secrets MUST NOT помещаться в `instructions`, `context`, acceptance c
 
 ### 9.1. Изменение Task
 
-Изменение брифа, критериев или execution parameters создаёт новую `revision`.
+Изменение брифа, критериев или execution parameters создаёт новую содержательную версию Task и увеличивает числовую `revision`.
 
-Claim сохраняет snapshot revision в Run. Изменение Task MUST NOT незаметно менять содержание уже выполняемого Run.
+Числовая `Task.revision` является версией конкурентности жизненного цикла и также растёт при state-переходах по существующим правилам. Она не является частью инварианта неизменности содержимого при review rework.
+
+Claim сохраняет snapshot содержательной версии в Run. Изменение Task MUST NOT незаметно менять содержание уже выполняемого Run.
 
 MVP-политика изменения задачи:
 
@@ -291,7 +293,7 @@ Operator `requeue` MAY увеличить `max_attempts` на явно пере�
 
 Run MUST создаваться в той же транзакции, что и переход Task в `running`.
 
-Read model `task_get` (REST `GET /v1/tasks/{id}`, MCP `task_get`) возвращает Task вместе с массивом `runs` — попытками задачи, новейшая первой. Каждый элемент массива — Run с полями §10, включая `result`, `error`, `task_snapshot` и `salvaged`.
+Read model `task_get` (REST `GET /v1/tasks/{id}`, MCP `task_get`) возвращает Task вместе с массивом `runs` — попытками задачи, новейшая первой. Каждый элемент массива — Run с полями §10, включая `result`, `error`, `task_snapshot` и `salvaged`. Read model также возвращает read-only массив `reviews` и `last_review`; их формат и инварианты определены в разделе review. Findings читаются из immutable Review и MUST NOT выводиться из `Task.instructions`.
 
 ## 11. Статусы
 
@@ -628,7 +630,23 @@ Workspace, commit и artifacts SHOULD сохраняться до окончан
 
 ### RESULT-006
 
-Review доступен через REST и MCP identity со scope `review`. Review использует request key, `expected_revision`, `run_id`, `task_revision` и `head_commit` для Git-результата, а также task-row transaction; повтор request возвращает сохранённый ответ. `changes_requested` дополнительно принимает findings и assignment policy из §26.
+Review доступен через REST и MCP identity со scope `review`. Review использует request key, `expected_revision`, `run_id`, `task_revision` и `head_commit` для Git-результата, а также task-row transaction; повтор request возвращает сохранённый ответ. `changes_requested` дополнительно принимает findings и assignment policy из §26; findings сохраняются только в immutable Review и публикуются через read-модели review, claim, events и Git handoff.
+
+### FIND-003. Findings в `task_get`
+
+REST `GET /v1/tasks/{id}` и MCP `task_get` MUST возвращать `reviews` и `last_review`. `reviews` содержит все Review задачи любого `decision` в порядке `created_at DESC, id DESC` без пагинации в первой версии. `last_review` — тот же объект, что и соответствующий элемент `reviews`, либо `null`, если Review отсутствует. Каждый объект сохраняет `id`, `task_id`, `run_id`, `task_revision`, `head_commit`, `reviewer_id`, `decision`, `summary`, `findings` и `created_at`; для `approved` `findings` обязательно является массивом, обычно пустым.
+
+### FIND-010. Запрет дублирования findings в требования
+
+Review action и доставка findings MUST NOT копировать текст findings в `Task.instructions`, `acceptance_criteria`, `context` или содержательный `task_snapshot`. `reviews`, `last_review`, continuation, events и Git handoff являются проекциями одного Review и не считаются дополнительным хранилищем.
+
+### FIND-011. Обратная совместимость
+
+Новые `reviews`, `last_review`, `continuation`, `phase`, `git_available` и findings в событиях являются additive response fields. Существующие request fields, fingerprint идемпотентности, cursor, коды ошибок и переходы состояний не меняются; старый клиент продолжает работать, но не получает findings. Единственное поведенческое изменение — успешный ответ handoff без Git, определённый ниже, вместо `git_result_required`.
+
+### FIND-012. Идемпотентность
+
+Повтор `task_review` с тем же `request_key` и payload MUST возвращать тот же Review, те же finding IDs и тот же event result, не создавая второй Review или события. Другой payload с тем же ключом возвращает `idempotency_conflict`. Повтор claim с тем же ключом возвращает сохранённый ответ, включая continuation и findings. Эти ответы сохраняются в task-row transaction и остаются доступными после рестарта API.
 
 ## 19. Идемпотентность и повторное выполнение
 
@@ -684,7 +702,7 @@ Retryable failure использует exponential backoff с jitter и `failed_
 |---|---|
 | `POST /v1/tasks` | Создать задачу |
 | `GET /v1/tasks` | Список с фильтрами, scheduling diagnostics и cursor pagination |
-| `GET /v1/tasks/{id}` | Получить задачу |
+| `GET /v1/tasks/{id}` | Получить задачу, включая `reviews` и `last_review` |
 | `PATCH /v1/tasks/{id}` | Создать новую revision с `expected_revision` |
 | `POST /v1/tasks/{id}/subtasks` | Создать Task с `parent_task_id` |
 | `POST /v1/tasks/{id}/cancel` | Отменить |
@@ -702,13 +720,13 @@ Retryable failure использует exponential backoff с jitter и `failed_
 | `POST /v1/runs/{id}/artifacts` | Создать finalized artifact multipart upload |
 | `GET /v1/artifacts/{id}` | Получить metadata/checksum |
 | `GET /v1/artifacts/{id}/content` | Скачать immutable content |
-| `GET /v1/events?after=cursor` | Инкрементально читать события |
+| `GET /v1/events?after=cursor` | Инкрементально читать события, включая payload `task.reviewed` с фазой и findings |
 | `GET /healthz` | Liveness |
 | `GET /readyz` | Readiness |
 
 Bootstrap projects/agents выполняется через `taskmesh-admin`, а не через необязательный `agentctl` и не через прямой SQL.
 
-API MUST быть versioned. Ошибки содержат стабильный `code`, человекочитаемое `message` и optional structured `details`.
+API MUST быть versioned. Ошибки содержат стабильный `code`, человекочитаемое `message` и optional structured `details`. `GET /v1/tasks/{id}` включает `reviews` и `last_review`; `GET /v1/events` отдаёт payload `task.reviewed` с фазой и findings; `GET /v1/runs/{id}/git-handoff` возвращает Review projection и при отсутствии Git handoff успешный ответ с `git_available: false`.
 
 Минимальные error codes:
 
@@ -802,9 +820,21 @@ MCP instructions описывают безопасный lifecycle, но не з
 
 ### MCP-008. Git handoff read model
 
-REST `GET /v1/runs/{id}/git-handoff` и MCP `run_git_handoff_get` возвращают один read model: source/result remote profile, base/head SHA, unique result ref, delivery/bundle artifact, continuation_of/review_id, findings и input results/integration manifest.
+REST `GET /v1/runs/{id}/git-handoff` и MCP `run_git_handoff_get` возвращают один read model: source/result remote profile, base/head SHA, unique result ref, delivery/bundle artifact, continuation_of/review_id, findings и input results/integration manifest. Read model всегда содержит `git_available`; при отсутствии Git handoff он равен `false`, Git-поля равны `null`, но Review projection не теряется.
 
 Доступ требует project read authorization. Credentials не возвращаются. Worker и reviewer MUST использовать этот публичный интерфейс, а не SQL/internal service fixtures.
+
+### FIND-006. Findings в Git handoff
+
+REST `GET /v1/runs/{id}/git-handoff` и MCP `run_git_handoff_get` MUST возвращать одну read model: Git-поля по §26 без credentials, `review` (или `null`), top-level `findings` в нижнем регистре, `review_id`, `summary` и `continuation_of`.
+
+### FIND-007. Отсутствие Git handoff не теряет findings
+
+Если Run существует и caller имеет scope `tasks:read` и membership в проекте задачи, REST и MCP handoff endpoints MUST возвращать HTTP 200 и успешный envelope с `git_available: false`, Git-полями `null`, а также `review`/`findings` по связанному Review. При отсутствии Review ответ содержит `findings: []`, `review_id: null` и `summary: null`. Ошибка `git_result_required` для этого read endpoint не применяется.
+
+### FIND-008. REST/MCP parity
+
+REST и MCP MUST использовать один domain service и одну read-model projection для `task_get`, `task_claim`, `event_list`/`GET /v1/events` и Git handoff. Транспорт MUST NOT добавлять, скрывать или пересчитывать findings; различия JSON-обёртки, HTTP status и MCP envelope не меняют domain payload или authorization result.
 
 ## 22. Модель данных PostgreSQL
 
@@ -852,10 +882,10 @@ Heartbeat не обязан создавать постоянную audit event 
 
 Scopes как минимум разделяют:
 
-- чтение задач;
+- `tasks:read` — чтение задач, Run, Review projections, events и read-only Git handoff в разрешённых проектах;
 - создание;
 - claim/execution;
-- review;
+- `review` — review action;
 - administration.
 
 ### SEC-003
@@ -864,7 +894,11 @@ Project allowlist ограничивает доступные identity прое�
 
 ### SEC-004
 
-MCP и REST используют одну authorization policy. Harness name не является auth identity.
+MCP и REST используют одну authorization policy. Harness name не является auth identity. Чтение findings требует одновременно scope `tasks:read` и членства в проекте задачи; scope `review` сам по себе право чтения не даёт.
+
+### FIND-009. Авторизация чтения findings
+
+Каждое чтение findings через `task_get`, continuation в claim, `event_list`/`GET /v1/events` или Git handoff MUST проверять scope `tasks:read` и membership/allowlist для `Task.project_id`. Сначала определяется проект по `run_id → task_id → project_id`, затем применяется та же project-read policy, что и для Task. REST и MCP возвращают одинаковый authorization result; ошибки не содержат `summary` или `body` findings и не раскрывают их существование вне проекта.
 
 ### SEC-005
 
@@ -911,6 +945,10 @@ Rate limit общий для REST и MCP в пределах одного про
 
 - События имеют монотонный cursor.
 - Audit включает create, claim, takeover, transitions, resolve, review, cancel и admin recovery.
+
+### FIND-005. Findings в событиях
+
+Событие фактического review `task.reviewed` MUST иметь `phase: "decision"` и содержать `review_id`, `task_id`, `run_id`, `task_revision`, `decision`, `summary`, `head_commit` и полный `findings`. Событие передачи результата на review до фактического решения MUST иметь `phase: "submitted"`, `review_id: null`, `decision: null` и `findings: []`. Consumer MUST различать эти фазы. Review и event создаются атомарно; findings event не редактируются. Исторические события без новых полей остаются читаемыми, а полный Review доступен через `task_get`.
 - Прогресс events ограничены по размеру и частоте.
 - Большие logs хранятся как artifacts, а не как неограниченные JSONB records.
 - Artifact paths уникальны для Run и immutable после создания.
@@ -1120,6 +1158,10 @@ Salvage **не является принятым результатом**:
 
 Finding содержит stable `id`, severity, optional path/line, body и required flag. Review использует request key и task-row transaction.
 
+### FIND-001. Канонический источник findings
+
+`Review` — единственный канонический источник findings. Finding хранится внутри immutable Review со стабильными `id`, `severity`, optional `path`/`line`, `body` и `required`. Сервер MUST NOT изменять, удалять или переупорядочивать с изменением идентичности findings созданного Review; закрытие finding фиксируется новым Review, а не правкой старого.
+
 ### REWORK-001. Переход при changes requested
 
 После `changes_requested`:
@@ -1137,11 +1179,23 @@ Finding содержит stable `id`, severity, optional path/line, body и requ
 
 - `continuation_of = предыдущий run_id`;
 - `review_id = changes-requested review`;
-- `base_commit = предыдущий head_commit`;
+- `base_commit = предыдущий head_commit` для Git-результата, либо `null` для non-Git результата;
 - новый fencing token;
-- новый уникальный result ref.
+- новый уникальный result ref для Git-результата.
 
-Требования остаются той же revision, если reviewer только нашёл ошибки. Изменение acceptance criteria выполняется отдельным revisioned PATCH до claim.
+`Review.task_revision` — ревизия требований, проверенная reviewer. При `changes_requested` и доставке findings содержание `instructions`, `acceptance_criteria`, `context` и содержательный `task_snapshot` MUST оставаться неизменным. Новый Run получает тот же содержательный snapshot, что и проверенный Run; run-specific поля (`run_id`, lease, fencing, `continuation_of`, `review_id`, новый `result_ref`) исключением не являются. Числовая `Task.revision` растёт на state-переходах по существующим правилам и не является частью этого содержательного инварианта. Изменение требований выполняется отдельным revisioned PATCH до claim.
+
+### FIND-002. Ревизия требований при rework
+
+`Review.task_revision` неизменяема и указывает требования, по которым выполнен Review. Новый Run при rework сохраняет это значение и тот же содержательный `task_snapshot`; findings не изменяют числовую lifecycle revision и не копируются в Task.
+
+### FIND-004. Findings в continuation claim
+
+Если claim создаёт Run как continuation после `changes_requested`, ответ MUST содержать блок `continuation` с `review_id`, `continuation_of`, `task_revision`, `head_commit`, `summary` и полным `findings` исходного Review. `continuation.task_revision` совпадает с `Review.task_revision`; `head_commit` совпадает с проверенным head либо равен `null` для non-Git результата. Для обычного claim блок отсутствует или `null`; replay с тем же `request_key` возвращает идентичный сохранённый ответ.
+
+### FIND-013. Паритет `finding.id`
+
+REST и MCP `task_review` одинаково обрабатывают `finding.id`: переданный клиентом id сохраняется, а отсутствующий генерируется сервером. Уникальность id внутри одного Review и ошибки валидации одинаковы на обоих транспортах.
 
 ### REWORK-003. Assignment policy
 
@@ -1153,7 +1207,7 @@ Finding содержит stable `id`, severity, optional path/line, body и requ
 
 Preference относится к agent identity, а не к старому process или LLM session. При **каждом** changes requested `preferred_agent_id` устанавливается в `reviewed_run.agent_id`, а `continuation_of` ссылается на тот же reviewed Run. Поэтому после доработки другим agent следующий цикл предпочитает уже его, а не исчезнувшего первого worker.
 
-Отсутствие push notification не мешает работе: universal agent использует `task_claim/task_claim_next/task_get/run_git_handoff_get`, managed runner получает доработку при следующем polling.
+Отсутствие push notification не мешает работе: universal agent использует `task_claim`, `task_get`, `run_git_handoff_get` и `event_list`; continuation и событие `task.reviewed` предоставляют findings без восстановления прежней LLM session. Managed runner получает доработку при следующем polling.
 
 ### REWORK-004. Другой или offline worker
 
@@ -1382,6 +1436,26 @@ Worker без push access передаёт self-contained bundle с server-issue
 
 При retryable failure Git-задачи с изменённым workspace runner до failure-отчёта коммитит workspace и публикует коммит под `result_ref` этого Run; при отказе remote work доставляется bundle-артефактом того же Run. Неизменённый workspace (включая `task.json` и `agent.log`, которые пишет сам runner) не коммитится и не публикуется: пустого коммита и блока `salvaged` нет. Сервер хранит блок отдельно от `result` и `error`, отдаёт его в `task_get` и Git handoff и отбрасывает блок, который не совпадает с handoff прогона или не проходит проверку delivery, SHA и UUID артефакта. Run остаётся `failed`, review не создаётся, `failed_attempts` не меняется; bundle-fallback требует доступного source remote для `fetch --unshallow`.
 
+### ACC-030. Review findings read parity
+
+Для одного `changes_requested` REST и MCP `task_get` возвращают одинаковые `reviews`/`last_review`, REST и MCP `task_claim` continuation возвращают одинаковые `review_id`/`continuation_of`/`task_revision`/`summary`/`findings`, а REST и MCP `event_list` возвращают один `task.reviewed` payload и cursor sequence.
+
+### ACC-031. Findings без Git handoff
+
+Для non-Git Task или Run без `run_git_results` `GET /v1/runs/{id}/git-handoff` и `run_git_handoff_get` возвращают успешный read model с `findings` соответствующего Review и явными null/`git_available=false` Git-полями. Отсутствие Git handoff не даёт `not_found` и не очищает findings.
+
+### ACC-032. Revision и отсутствие дублирования
+
+После `changes_requested` новый Run имеет тот же `task_revision` и содержательный `task_snapshot`, Review остаётся immutable, а `Task.instructions` не содержит автоматически добавленных findings. Отдельный revisioned PATCH меняет revision только по обычным правилам `expected_revision`; числовая `Task.revision` при state-переходах не является содержательной revision.
+
+### ACC-033. Project-read authorization
+
+Caller без `tasks:read` не получает findings через REST или MCP ни из `task_get`, ни из continuation claim, ни из `event_list`, ни из Git handoff. Caller с разрешением на другой project не получает findings и не получает обходного ответа из-за отсутствия Git handoff.
+
+### ACC-034. Backward-compatible clients
+
+Клиент, не знающий additive fields, успешно выполняет прежний lifecycle и не получает новых обязательных request parameters. Повтор review с тем же request key не создаёт второй Review/event; старые исторические события без новых полей остаются читаемыми.
+
 ## 31. Последующие этапы
 
 1. Generic `agentctl` как удобный OpenAPI client.
@@ -1392,5 +1466,8 @@ Worker без push access передаёт self-contained bundle с server-issue
 6. Metrics, quotas и scheduling improvements.
 7. Отдельный side-effect executor с fencing-aware authorization.
 8. Merge queue для coding workflows.
+9. Опциональная интеграция observer и OpenCode —
+   [OBS-SPEC-001](OPENCODE_OBSERVER.md). Она не входит в baseline, не добавляет
+   обязательных профилей и не меняет требования этого документа.
 
 Эти этапы MUST NOT менять базовое свойство: новый harness, совместимый с документированным `R-MCP`, `S-MCP` или `HTTP` profile, подключается к TaskMesh без предварительной разработки harness-specific адаптера.

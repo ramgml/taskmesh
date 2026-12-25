@@ -54,7 +54,7 @@ Common flags:
 
 Bootstrap and agent flags:
   --scope LIST         Comma separated scopes (tasks:read,tasks:create,tasks:execute,review,administration)
-  --capability LIST    Comma separated capabilities (managed_execution,http)
+  --capability LIST    Comma separated capabilities (managed_execution,http,worker,tester)
   --rotate             Issue a new token for an existing agent
 
 Create-task flags:

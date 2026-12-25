@@ -42,11 +42,15 @@ TaskMesh — harness-neutral сервер задач для параллельн
 - [Managed runner](docs/MANAGED_RUNNER.md) — исполнение managed-задач в изолированном рабочем каталоге;
 - [Развёртывание на VPS](docs/DEPLOYMENT.md) — PostgreSQL, systemd-служба, Caddy и TLS;
 - [Наблюдение за задачами](docs/OBSERVING.md) — что происходит, что сделано, что зависло;
+- [Observer и интеграция с OpenCode](docs/OPENCODE_OBSERVER.md) — опциональные уведомления и inbox (OBS-SPEC-001 v0.5, Accepted); не меняет обязательные профили TaskMesh;
+- [План реализации observer](docs/OBSERVER_IMPLEMENTATION_PLAN.md) — этапы центрального `taskmesh-observer` по OBS-SPEC-001; plugin и coordinator не входят;
+- [Observer implementation notes](docs/OBSERVER_IMPLEMENTATION_NOTES.md) — canonical `event_key`/`result_key`/`event_id` и cursor-форматы с test vectors;
 - [Живая проверка развёртывания](scripts/live-check.sh) — 25 проверок поведения API против боевого сервера;
 
 Операционные сценарии (стенд, узлы, симптомы и что делать) собраны в скилле
 `taskmesh-ops`: он ссылается на этот репозиторий и не дублирует документацию.
 - [Трассировка acceptance criteria](docs/ACC_TRACEABILITY.md) — соответствие ACC-001…ACC-028 реализации и тестам;
+- [Предложения по доведению TaskMesh](docs/IMPROVEMENT_PROPOSALS.md) — пробелы и приоритеты; не нормативный документ;
 - [AGENTS.md](AGENTS.md) — правила для дальнейшей разработки.
 
 ## Технологический baseline

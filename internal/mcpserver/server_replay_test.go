@@ -78,6 +78,97 @@ func TestArtifactPutConcurrentReplaysCreateOneArtifact(t *testing.T) {
 	}
 }
 
+// An MCP review keeps the finding ids supplied by the client, like the REST
+// review does (SPEC FIND-013), and a replay with the same request key and
+// the same payload returns the stored response instead of an
+// idempotency_conflict (SPEC FIND-012).
+func TestTaskReviewKeepsClientFindingIDsAndReplays(t *testing.T) {
+	f := newFixture(t)
+
+	var task domain.Task
+	if err := json.Unmarshal([]byte(f.callOK(t, "task_create", map[string]any{
+		"title":         "reviewed over MCP",
+		"review_policy": string(domain.ReviewPolicyRequired),
+	})), &task); err != nil {
+		t.Fatalf("decode task: %v", err)
+	}
+
+	var claimed struct {
+		Run domain.Run `json:"run"`
+	}
+	if err := json.Unmarshal([]byte(f.callOK(t, "task_claim", map[string]any{
+		"task_id":     string(task.ID),
+		"request_key": "claim-1",
+	})), &claimed); err != nil {
+		t.Fatalf("decode claim: %v", err)
+	}
+
+	f.callOK(t, "task_complete", map[string]any{
+		"run_id":        string(claimed.Run.ID),
+		"fencing_token": claimed.Run.FencingToken,
+		"result":        map[string]any{"outcome": "success"},
+	})
+
+	findingIDs := []domain.ReviewFindingID{
+		"11111111-1111-4111-8111-111111111111",
+		"22222222-2222-4222-8222-222222222222",
+	}
+	reviewArgs := func() map[string]any {
+		return map[string]any{
+			"task_id":     string(task.ID),
+			"run_id":      string(claimed.Run.ID),
+			"decision":    string(domain.ReviewDecisionChangesRequested),
+			"summary":     "needs changes",
+			"request_key": "review-1",
+			"findings": []any{
+				map[string]any{
+					"id": string(findingIDs[0]), "severity": "major",
+					"path": "parser.go", "line": 12,
+					"body": "the parser drops the last token", "required": true,
+				},
+				map[string]any{
+					"id": string(findingIDs[1]), "severity": "minor",
+					"body": "the error message is unclear", "required": false,
+				},
+			},
+		}
+	}
+
+	first := f.callOK(t, "task_review", reviewArgs())
+	var reviewed struct {
+		Review domain.Review `json:"review"`
+	}
+	if err := json.Unmarshal([]byte(first), &reviewed); err != nil {
+		t.Fatalf("decode review: %v", err)
+	}
+	if len(reviewed.Review.Findings) != len(findingIDs) {
+		t.Fatalf("findings = %d, want %d", len(reviewed.Review.Findings), len(findingIDs))
+	}
+	for i, id := range findingIDs {
+		if reviewed.Review.Findings[i].ID != id {
+			t.Fatalf("finding %d id = %s, want the client supplied %s", i, reviewed.Review.Findings[i].ID, id)
+		}
+	}
+	if reviewed.Review.Findings[0].Severity != "major" ||
+		reviewed.Review.Findings[0].Body != "the parser drops the last token" {
+		t.Fatalf("finding = %+v", reviewed.Review.Findings[0])
+	}
+
+	replay := f.callOK(t, "task_review", reviewArgs())
+	if replay != first {
+		t.Fatalf("the replay returned another response:\nfirst:  %s\nreplay: %s", first, replay)
+	}
+
+	var reviews int
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM task_reviews WHERE task_id = $1`, task.ID).Scan(&reviews); err != nil {
+		t.Fatalf("count reviews: %v", err)
+	}
+	if reviews != 1 {
+		t.Fatalf("reviews = %d, want 1", reviews)
+	}
+}
+
 // The artifact replay survives a restart of the MCP server: a rebuilt server
 // and a new client session over the same database and the same artifact
 // storage return the same artifact and read its content (SPEC IDEM-002,

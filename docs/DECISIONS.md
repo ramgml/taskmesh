@@ -135,3 +135,33 @@
 - *Публиковать salvage без лимита времени.* Отклонено: публикация не должна задерживать failure-отчёт, иначе задача остаётся в `running` до истечения lease.
 
 **Ограничение.** Salvage остаётся `self_reported`: сервер не проверяет fetchability и ancestry. Если remote недоступен и bundle не загрузился, работа попытки сохраняется только архивом без истории. Bundle-fallback требует доступного source remote: для полной истории нужен `fetch --unshallow`, поэтому при недоступном source работа не публикуется.
+
+## D19. Observer — отдельный read-only сервис
+
+**Решение.** Уведомления о переходах задач реализует отдельный сервис `taskmesh-observer` по OBS-SPEC-001 ([OPENCODE_OBSERVER.md](OPENCODE_OBSERVER.md)). Он работает на собственной схеме `observer` с outbox-таблицами и доставляет metadata-only события consumer'ам по HTTPS. Observer читает TaskMesh только через стабильные read-only views, не выполняет claim, review, requeue, cancel и не меняет TaskMesh state. Доставка at-least-once, дедупликация по `event_key`. Observer не выполняет auto-действий: ни auto-approve, ни auto-merge, ни auto-dispatch. Интеграция опциональна: её отключение не влияет на claim/complete/review и на обязательные профили `R-MCP`, `S-MCP` и `REST/OpenAPI`.
+
+**Причина.** Уведомления и inbox нужны человеку и OpenCode, но не являются частью протокола задач. Отдельный сервис не добавляет Web UI, брокер сообщений и обязательный компонент в baseline. Read-only доступ через views и отдельная схема сохраняют единственный источник истины — PostgreSQL TaskMesh — и не дают observer'у возможности обойти review/fencing. Детерминированные ключи и at-least-once совместимы с рестартами и повторным poll без exactly-once для внешних side effects.
+
+**Цена.** Появляются второй deploy-компонент, отдельные DB-роли `taskmesh_observer_migrator` и `taskmesh_observer`, отдельная схема и миграции. Нужны poll/snapshot reconciliation, версионированный per-consumer snapshot, журнал мутаций delivery (STORE-004, STORE-023) и retention версий snapshot. Snapshot может быть stale относительно TaskMesh, поэтому claim подтверждает состояние только на момент одного чтения, а окончательная защита остаётся за `task_review`.
+
+**Ограничение.** Observer не является обязательным и не входит в baseline. Он не даёт файловой изоляции и не управляет процессами harness. Plugin, TUI и review coordinator остаются вне scope central observer; полная приёмка OBS-SPEC-001 без них не закрывается. Observer не удаляет idempotency records и события по TTL и не выполняет merge или production deploy.
+
+## D20. Findings доставляются через read-модель immutable Review
+
+**Решение.** `Review` — канонический immutable источник findings. Findings не
+записываются в `Task.instructions`, `acceptance_criteria`, `context` или
+`task_snapshot`; они проецируются без дублирования в `task_get` (`reviews[]`
+и `last_review`), continuation в `task_claim`, событие `task.reviewed` с
+`phase: "decision"` и публичный `run_git_handoff_get`. После `changes_requested`
+воркер получает тот же Review с `review_id`, `continuation_of`,
+`task_revision`, `head_commit`, `summary` и полным `findings`; для handoff без
+Git read model возвращает `200`, `git_available: false`, Git-поля `null`, но
+сохраняет Review/findings.
+
+**Причина.** Канонический Review сохраняет привязку findings к `run_id`,
+`task_revision` и проверенному head, а единая read-модель даёт одинаковую
+доставку через REST и MCP. Запись findings в `instructions` нарушает
+неизменность содержательного snapshot, запись в `task.context` использует
+мутабельный нетипизированный JSONB и не является источником истины. Отдельная
+`task_comments` сейчас избыточна для reviewer → worker доставки; она может
+появиться позднее для общих обсуждений и ссылаться на `review_id`/`finding_id`.

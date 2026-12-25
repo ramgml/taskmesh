@@ -483,10 +483,30 @@ func (a *Agent) commitWorkspace(ctx context.Context, workspace string, claim cla
 	}
 
 	// The files of the agent are diagnostics, not the result of the task:
-	// they stay out of the commit.
-	add := []string{"add", "-A", "--", "."}
-	for _, name := range append([]string{"agent.log", "report.md"}, excludes...) {
-		add = append(add, ":(exclude)"+name)
+	// they stay out of the commit. A pathspec exclude of an ignored file
+	// makes git add fail, so the diagnostics are staged with everything and
+	// then removed from the index.
+	stage := exec.CommandContext(ctx, "git", "add", "-A", "--", ".")
+	stage.Dir = workspace
+	if output, err := stage.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("runner: git add failed: %w: %s",
+			err, strings.TrimSpace(string(output)))
+	}
+	excluded := append([]string{"agent.log", "report.md", "task.json"}, excludes...)
+	diagnostics := exec.CommandContext(ctx, "git", append([]string{"ls-files", "--cached", "--"}, excluded...)...)
+	diagnostics.Dir = workspace
+	staged, err := diagnostics.Output()
+	if err != nil {
+		return "", fmt.Errorf("runner: git ls-files failed: %w", err)
+	}
+	paths := strings.Fields(string(staged))
+	if len(paths) > 0 {
+		reset := exec.CommandContext(ctx, "git", append([]string{"reset", "-q", "--"}, paths...)...)
+		reset.Dir = workspace
+		if output, err := reset.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("runner: git reset failed: %w: %s",
+				err, strings.TrimSpace(string(output)))
+		}
 	}
 	commit := []string{"-c", "user.name=taskmesh-runner", "-c", "user.email=runner@taskmesh",
 		"commit"}
@@ -496,7 +516,6 @@ func (a *Agent) commitWorkspace(ctx context.Context, workspace string, claim cla
 	commit = append(commit, "-m", "taskmesh: "+claim.Task.Title)
 
 	commands := [][]string{
-		append([]string{"git"}, add...),
 		append([]string{"git"}, commit...),
 		{"git", "rev-parse", "HEAD"},
 	}

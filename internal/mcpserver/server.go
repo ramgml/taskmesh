@@ -160,17 +160,18 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 		},
 		{
 			name:        "task_get",
-			description: "Get a task with its dependencies and scheduling diagnostics.",
+			description: "Get a task with its dependencies, diagnostics and reviews.",
 			handler: func(ctx context.Context, principal *auth.Principal,
 				args map[string]any) (any, error) {
 				id, err := idArg(args, "task_id")
 				if err != nil {
 					return nil, err
 				}
-				task, err := deps.Tasks.Get(ctx, principal, domain.TaskID(id))
+				detail, err := deps.Tasks.GetDetail(ctx, principal, domain.TaskID(id))
 				if err != nil {
 					return nil, err
 				}
+				task := detail.Task
 				diagnostics, err := deps.Tasks.Diagnostics(ctx, principal, task.ID)
 				if err != nil {
 					return nil, err
@@ -186,6 +187,7 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 				return map[string]any{
 					"task": task, "diagnostics": diagnostics,
 					"dependencies": dependencies, "runs": runs,
+					"reviews": detail.Reviews, "last_review": detail.LastReview,
 				}, nil
 			},
 		},
@@ -515,8 +517,12 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 						if !ok {
 							continue
 						}
+						findingID := domain.NewReviewFindingID()
+						if raw := asString(finding["id"]); strings.TrimSpace(raw) != "" {
+							findingID = domain.ReviewFindingID(raw)
+						}
 						findings = append(findings, domain.ReviewFinding{
-							ID:       domain.NewReviewFindingID(),
+							ID:       findingID,
 							Severity: asString(finding["severity"]),
 							Path:     asString(finding["path"]),
 							Line:     asInt(finding["line"]),

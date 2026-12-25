@@ -11,6 +11,8 @@ import (
 	"github.com/taskmesh/taskmesh/internal/auth"
 	"github.com/taskmesh/taskmesh/internal/domain"
 	"github.com/taskmesh/taskmesh/internal/service/claim"
+	"github.com/taskmesh/taskmesh/internal/service/commands"
+	"github.com/taskmesh/taskmesh/internal/service/runs"
 	"github.com/taskmesh/taskmesh/internal/service/tasks"
 	pgauth "github.com/taskmesh/taskmesh/internal/store/postgres/auth"
 	"github.com/taskmesh/taskmesh/internal/store/postgres/testkit"
@@ -20,6 +22,8 @@ import (
 type fixture struct {
 	service   *claim.Service
 	tasks     *tasks.Service
+	runs      *runs.Service
+	commands  *commands.Service
 	harness   *testkit.Harness
 	principal *auth.Principal
 }
@@ -39,7 +43,7 @@ func newFixture(t *testing.T) *fixture {
 	agent, err := store.CreateAgent(ctx, domain.Agent{
 		ProjectID:    project.ID,
 		Name:         "worker",
-		Scopes:       []domain.Scope{domain.ScopeTasksRead, domain.ScopeTasksCreate, domain.ScopeTasksExecute},
+		Scopes:       []domain.Scope{domain.ScopeTasksRead, domain.ScopeTasksCreate, domain.ScopeTasksExecute, domain.ScopeReview},
 		Capabilities: []domain.Capability{domain.CapabilityHTTP},
 		TokenHash:    "hash",
 	})
@@ -48,9 +52,11 @@ func newFixture(t *testing.T) *fixture {
 	}
 
 	return &fixture{
-		service: claim.NewService(h.Pool),
-		tasks:   tasks.NewService(h.Pool),
-		harness: h,
+		service:  claim.NewService(h.Pool),
+		tasks:    tasks.NewService(h.Pool),
+		runs:     runs.NewService(h.Pool, runs.DefaultLimits()),
+		commands: commands.NewService(h.Pool),
+		harness:  h,
 		principal: &auth.Principal{
 			AgentID:      agent.ID,
 			ProjectID:    project.ID,
@@ -77,6 +83,31 @@ func (f *fixture) createAgent(t *testing.T, name string) domain.AgentID {
 	return agent.ID
 }
 
+// principalWithCapabilities stores an agent with the given capabilities
+// and returns its principal.
+func (f *fixture) principalWithCapabilities(t *testing.T, name string,
+	capabilities []domain.Capability) *auth.Principal {
+	t.Helper()
+	store := pgauth.NewStore(f.harness.Pool)
+	agent, err := store.CreateAgent(context.Background(), domain.Agent{
+		ProjectID:    f.principal.ProjectID,
+		Name:         name,
+		Scopes:       []domain.Scope{domain.ScopeTasksRead, domain.ScopeTasksExecute},
+		Capabilities: capabilities,
+		TokenHash:    name + "-hash",
+	})
+	if err != nil {
+		t.Fatalf("CreateAgent %s: %v", name, err)
+	}
+	return &auth.Principal{
+		AgentID:      agent.ID,
+		ProjectID:    agent.ProjectID,
+		Name:         agent.Name,
+		Scopes:       agent.Scopes,
+		Capabilities: agent.Capabilities,
+	}
+}
+
 // createTask stores a task through the task service.
 func (f *fixture) createTask(t *testing.T, req tasks.CreateRequest) domain.Task {
 	t.Helper()
@@ -88,6 +119,110 @@ func (f *fixture) createTask(t *testing.T, req tasks.CreateRequest) domain.Task 
 		t.Fatalf("Create task: %v", err)
 	}
 	return task
+}
+
+// setupChangesRequested drives a task through claim, completion and a
+// changes-requested review, so the next claim is a rework claim. It
+// returns the task, the reviewed run and the stored review.
+func (f *fixture) setupChangesRequested(t *testing.T,
+	findings []domain.ReviewFinding) (domain.Task, domain.Run, domain.Review) {
+
+	t.Helper()
+	ctx := context.Background()
+
+	task := f.createTask(t, tasks.CreateRequest{
+		Title: "reviewed", ReviewPolicy: domain.ReviewPolicyRequired,
+	})
+	first, err := f.service.Claim(ctx, f.principal, claim.Request{TaskID: &task.ID})
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if first.Continuation != nil {
+		t.Fatalf("ordinary claim must not carry a continuation: %+v", first.Continuation)
+	}
+	if _, err := f.runs.Complete(ctx, f.principal, runs.CompleteRequest{
+		RunID: first.Run.ID, FencingToken: first.Run.FencingToken,
+		Result: domain.RunResult{Outcome: "success"},
+	}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	current, err := f.tasks.Get(ctx, f.principal, task.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	reviewed, err := f.commands.Review(ctx, f.principal, commands.ReviewRequest{
+		TaskID: task.ID, RunID: first.Run.ID, TaskRevision: current.Revision,
+		Decision: domain.ReviewDecisionChangesRequested,
+		Summary:  "fix it", Findings: findings,
+	})
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	return task, *first.Run, reviewed.Review
+}
+
+// countRuns returns the number of runs stored for a task.
+func (f *fixture) countRuns(t *testing.T, taskID domain.TaskID) int {
+	t.Helper()
+	var count int
+	if err := f.harness.Pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM task_runs WHERE task_id = $1`, taskID).Scan(&count); err != nil {
+		t.Fatalf("count runs: %v", err)
+	}
+	return count
+}
+
+// assertContinuation verifies the FIND-004 block of a rework claim
+// result against the requesting review. The setup is a non-Git result,
+// so the head commit must be an explicit null.
+func assertContinuation(t *testing.T, result claim.Result,
+	firstRun domain.Run, review domain.Review) {
+
+	t.Helper()
+	if result.Continuation == nil {
+		t.Fatal("the rework claim must carry a continuation block")
+	}
+	block := result.Continuation
+	if block.ReviewID != review.ID {
+		t.Fatalf("review_id = %s, want %s", block.ReviewID, review.ID)
+	}
+	if block.ContinuationOf != firstRun.ID {
+		t.Fatalf("continuation_of = %s, want %s", block.ContinuationOf, firstRun.ID)
+	}
+	if block.TaskRevision != review.TaskRevision {
+		t.Fatalf("task_revision = %d, want Review.task_revision %d",
+			block.TaskRevision, review.TaskRevision)
+	}
+	if block.HeadCommit != nil {
+		t.Fatalf("head_commit = %q, want null for a non-Git review", *block.HeadCommit)
+	}
+	if block.Summary != review.Summary {
+		t.Fatalf("summary = %q, want %q", block.Summary, review.Summary)
+	}
+	if block.Findings == nil {
+		t.Fatal("findings must be a non-nil slice")
+	}
+	if len(block.Findings) != len(review.Findings) {
+		t.Fatalf("findings = %d, want %d", len(block.Findings), len(review.Findings))
+	}
+	for _, want := range review.Findings {
+		found := false
+		for _, got := range block.Findings {
+			if got.ID == want.ID && got.Body == want.Body && got.Severity == want.Severity {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("finding %s (%q) missing from continuation findings %+v",
+				want.ID, want.Body, block.Findings)
+		}
+	}
+	if result.Run.ContinuationOf == nil || *result.Run.ContinuationOf != firstRun.ID {
+		t.Fatalf("run continuation_of = %v, want %s", result.Run.ContinuationOf, firstRun.ID)
+	}
+	if result.Run.ReviewID == nil || *result.Run.ReviewID != review.ID {
+		t.Fatalf("run review_id = %v, want %s", result.Run.ReviewID, review.ID)
+	}
 }
 
 func TestClaimAllocatesRunAndFencingToken(t *testing.T) {
@@ -120,6 +255,9 @@ func TestClaimAllocatesRunAndFencingToken(t *testing.T) {
 	}
 	if result.Run.LeaseExpiresAt.Before(time.Now()) {
 		t.Fatal("the lease must be in the future")
+	}
+	if result.Continuation != nil {
+		t.Fatalf("ordinary claim must not carry a continuation: %+v", result.Continuation)
 	}
 }
 
@@ -425,6 +563,57 @@ func TestClaimNextSkipsIncompatibleCandidates(t *testing.T) {
 	}
 }
 
+// TestClaimNextRoleCapabilities verifies that a role capability routes a
+// task to the runner that holds the role: a worker must not claim a tester
+// task and vice versa, while the holder of the role claims its own task.
+func TestClaimNextRoleCapabilities(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// The fixture principal holds only http. Give it the worker role in a
+	// second principal built from a dedicated agent, and a tester agent
+	// with the tester role: the store keeps capabilities per agent.
+	workerPrincipal := f.principalWithCapabilities(t, "role-worker",
+		[]domain.Capability{domain.CapabilityManagedExecution, domain.CapabilityWorker})
+	testerPrincipal := f.principalWithCapabilities(t, "role-tester",
+		[]domain.Capability{domain.CapabilityManagedExecution, domain.CapabilityTester})
+
+	testerTask := f.createTask(t, tasks.CreateRequest{
+		Title:                "verify",
+		ExecutionPolicy:      domain.ExecutionPolicyManaged,
+		RequiredCapabilities: []domain.Capability{domain.CapabilityManagedExecution, domain.CapabilityTester},
+	})
+	workerTask := f.createTask(t, tasks.CreateRequest{
+		Title:                "implement",
+		ExecutionPolicy:      domain.ExecutionPolicyManaged,
+		RequiredCapabilities: []domain.Capability{domain.CapabilityManagedExecution, domain.CapabilityWorker},
+	})
+
+	// The worker takes its own task, not the tester task.
+	result, err := f.service.ClaimNext(ctx, workerPrincipal, claim.Request{
+		ExecutionPolicies:    []domain.ExecutionPolicy{domain.ExecutionPolicyManaged},
+		RequiredCapabilities: []domain.Capability{domain.CapabilityManagedExecution, domain.CapabilityWorker},
+	})
+	if err != nil {
+		t.Fatalf("worker ClaimNext: %v", err)
+	}
+	if !result.Claimed || result.Task.ID != workerTask.ID {
+		t.Fatalf("worker must claim the worker task, got claimed=%v task=%v reason=%s", result.Claimed, result.Task, result.Reason)
+	}
+
+	// The tester takes its own task, not a worker one (already claimed).
+	result, err = f.service.ClaimNext(ctx, testerPrincipal, claim.Request{
+		ExecutionPolicies:    []domain.ExecutionPolicy{domain.ExecutionPolicyManaged},
+		RequiredCapabilities: []domain.Capability{domain.CapabilityManagedExecution, domain.CapabilityTester},
+	})
+	if err != nil {
+		t.Fatalf("tester ClaimNext: %v", err)
+	}
+	if !result.Claimed || result.Task.ID != testerTask.ID {
+		t.Fatalf("tester must claim the tester task, got claimed=%v task=%v reason=%s", result.Claimed, result.Task, result.Reason)
+	}
+}
+
 func TestClaimNextWithoutCandidatesIsNotAnError(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
@@ -596,5 +785,79 @@ func TestClaimRespectsTheExecutionPolicyFilter(t *testing.T) {
 	}
 	if refreshed.Status != domain.TaskStatusReady {
 		t.Fatalf("status = %q, want ready", refreshed.Status)
+	}
+}
+
+func TestClaimAfterChangesRequestedReturnsContinuation(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	finding := domain.ReviewFinding{
+		ID: domain.NewReviewFindingID(), Severity: "major",
+		Path: "main.go", Line: 7, Body: "fix the bug", Required: true,
+	}
+	task, firstRun, review := f.setupChangesRequested(t,
+		[]domain.ReviewFinding{finding})
+
+	req := claim.Request{TaskID: &task.ID, RequestKey: "rework-claim-1"}
+	result, err := f.service.Claim(ctx, f.principal, req)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if !result.Claimed {
+		t.Fatal("the rework task must be claimed")
+	}
+	assertContinuation(t, result, firstRun, review)
+
+	// A replay with the same key returns the stored block (including
+	// findings) and does not allocate a second rework run.
+	replayed, err := f.service.Claim(ctx, f.principal, req)
+	if err != nil {
+		t.Fatalf("Claim replay: %v", err)
+	}
+	if replayed.Run.ID != result.Run.ID {
+		t.Fatalf("replay run = %s, want %s", replayed.Run.ID, result.Run.ID)
+	}
+	assertContinuation(t, replayed, firstRun, review)
+	if got := f.countRuns(t, task.ID); got != 2 {
+		t.Fatalf("runs = %d, want 2 (reviewed run + one rework run)", got)
+	}
+}
+
+func TestClaimNextAfterChangesRequestedReturnsContinuation(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	findings := []domain.ReviewFinding{
+		{ID: domain.NewReviewFindingID(), Severity: "major", Body: "fix the bug", Required: true},
+		{ID: domain.NewReviewFindingID(), Severity: "minor", Body: "rename the helper"},
+	}
+	task, firstRun, review := f.setupChangesRequested(t, findings)
+
+	req := claim.Request{RequestKey: "rework-claim-next-1"}
+	result, err := f.service.ClaimNext(ctx, f.principal, req)
+	if err != nil {
+		t.Fatalf("ClaimNext: %v", err)
+	}
+	if !result.Claimed {
+		t.Fatalf("the rework task must be claimed: %s", result.Reason)
+	}
+	if result.Task.ID != task.ID {
+		t.Fatalf("claimed task = %s, want %s", result.Task.ID, task.ID)
+	}
+	assertContinuation(t, result, firstRun, review)
+
+	// A replay with the same key returns the stored block and does not
+	// allocate a second rework run.
+	replayed, err := f.service.ClaimNext(ctx, f.principal, req)
+	if err != nil {
+		t.Fatalf("ClaimNext replay: %v", err)
+	}
+	if replayed.Run.ID != result.Run.ID {
+		t.Fatalf("replay run = %s, want %s", replayed.Run.ID, result.Run.ID)
+	}
+	assertContinuation(t, replayed, firstRun, review)
+	if got := f.countRuns(t, task.ID); got != 2 {
+		t.Fatalf("runs = %d, want 2 (reviewed run + one rework run)", got)
 	}
 }

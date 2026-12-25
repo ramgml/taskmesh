@@ -11,6 +11,7 @@
 #   make docker           build the API image
 #   make docker-runner    build the managed runner image
 #   make backup           back up the database and the artifacts
+#   make restore BACKUP=<dir> restore the database and artifacts from <dir>
 
 GO ?= go
 BIN_DIR ?= bin
@@ -49,12 +50,14 @@ build:
 	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-mcp ./cmd/taskmesh-mcp
 	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-admin ./cmd/taskmesh-admin
 	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-runner ./cmd/taskmesh-runner
+	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/taskmesh-observer ./cmd/taskmesh-observer
 
 smoke: build
 	./$(BIN_DIR)/taskmesh-server -version
 	./$(BIN_DIR)/taskmesh-mcp -version
 	./$(BIN_DIR)/taskmesh-admin version
 	./$(BIN_DIR)/taskmesh-runner -version
+	./$(BIN_DIR)/taskmesh-observer -version
 
 check: fmt-check vet test race
 
@@ -71,7 +74,7 @@ backup:
 	./scripts/backup.sh
 
 restore:
-	./scripts/restore.sh
+	./scripts/restore.sh $(BACKUP)
 
 clean:
 	rm -rf $(BIN_DIR)

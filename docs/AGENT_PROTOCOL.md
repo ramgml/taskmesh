@@ -171,7 +171,35 @@ Review с `changes_requested` переводит задачу в `ready`, сох
 содержит `continuation_of` и `review_id`. Review с `approved` переводит задачу
 в `done`; merge при этом не выполняется.
 
-## 8. Обновление задачи и события
+## 8. Чтение findings после review
+
+После `changes_requested` не редактируйте `instructions`, `acceptance_criteria`,
+`context` или `task_snapshot`, чтобы передать findings. Они находятся в
+каноническом immutable `Review` и доступны через read-модели:
+
+1. Вызовите `task_get`. Ответ содержит `reviews[]` в порядке newest-first и
+   `last_review` (последний Review любого `decision`, либо `null`). Для
+   `changes_requested` прочитайте `review_id`, `task_revision`, `head_commit`,
+   `summary` и полный массив `findings`.
+2. Выполните `task_claim` для continuation. Ответ continuation содержит
+   `review_id`, `continuation_of`, `task_revision`, `head_commit`, `summary` и
+   `findings`; `head_commit` равен проверенному head или `null` для non-Git.
+   Сверьте `task_revision` Review с актуальным task snapshot перед работой.
+3. Для polling используйте `event_list` с фильтром `task_id`/`run_id` и
+   курсором. В событии `task.reviewed` фаза `phase: "decision"` означает
+   фактический Review и содержит `review_id`, `summary` и `findings`.
+   `phase: "submitted"` означает только передачу результата на review и
+   содержит `review_id: null` и `findings: []`.
+4. `run_git_handoff_get` возвращает тот же публичный read model. Даже для
+   Run без Git handoff ответ успешен (`200`): `git_available: false`, Git-поля
+   `null`, а связанный `review`/`findings` сохраняется. Если Review нет,
+   возвращаются `findings: []`, `review_id: null`, `summary: null`.
+
+Все эти чтения требуют `tasks:read` и членства в проекте задачи. `Review`
+остаётся единственным источником истины; read-модели не становятся новыми
+копиями состояния.
+
+## 9. Обновление задачи и события
 
 `task_update` (MCP) и `PATCH /v1/tasks/{id}` (REST) создают новую revision
 задачи. Обязательны `expected_revision` и `request_key`. Содержательный PATCH
