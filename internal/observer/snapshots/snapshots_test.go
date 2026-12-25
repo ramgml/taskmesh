@@ -1,9 +1,13 @@
 package snapshots
 
 import (
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/taskmesh/taskmesh/internal/observer/source"
 )
 
 func TestFilterKeyCanonical(t *testing.T) {
@@ -48,5 +52,32 @@ func TestFilterNormalizeRejectsExcessLimit(t *testing.T) {
 	}
 	if normalized, err := (Filter{Limit: 0}).Normalize(); err != nil || normalized.Limit != DefaultLimit {
 		t.Fatalf("empty limit = %d, %v; want the default %d", normalized.Limit, err, DefaultLimit)
+	}
+}
+
+func TestSnapshotItemPayloadCarriesContentRevision(t *testing.T) {
+	task := &source.Task{
+		ID:              uuid.MustParse("22222222-2222-4222-8222-222222222222"),
+		ProjectID:       uuid.MustParse("11111111-1111-4111-8111-111111111111"),
+		Title:           "work",
+		Status:          "review",
+		Revision:        9,
+		ContentRevision: 4,
+		UpdatedAt:       time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		ReviewPolicy:    "required",
+	}
+	item, err := snapshotItem(1, task, nil)
+	if err != nil {
+		t.Fatalf("snapshotItem: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(item.Payload, &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if payload["revision"] != float64(9) {
+		t.Fatalf("payload revision = %v, want lifecycle 9", payload["revision"])
+	}
+	if payload["content_revision"] != float64(4) {
+		t.Fatalf("payload content_revision = %v, want 4", payload["content_revision"])
 	}
 }

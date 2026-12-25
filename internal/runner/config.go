@@ -325,6 +325,8 @@ type taskPayload struct {
 	ID       string `json:"id"`
 	Title    string `json:"title"`
 	Revision int64  `json:"revision"`
+	// ContentRevision is the content identity of the claimed task.
+	ContentRevision int64 `json:"content_revision"`
 	// Instructions describe the work of the task.
 	Instructions string `json:"instructions,omitempty"`
 	// AcceptanceCriteria are the criteria of the accepted result.

@@ -676,6 +676,15 @@ components:
           type: string
         status:
           $ref: "#/components/schemas/TaskStatus"
+        content_revision:
+          type: integer
+          format: int64
+          description: |
+            Task content identity at snapshot materialization time
+            (additive; omitted in payloads materialized before the
+            content/lifecycle revision split). Never compared with
+            `revision` (lifecycle) or `run_task_revision` (run content
+            token).
         run_task_revision:
           type: [integer, "null"]
         run_id:
@@ -923,6 +932,15 @@ components:
             Advisory `tasks.revision` observed during the live check. It MAY be
             null and MAY be stale; the coordinator MUST NOT use it as the
             expected revision.
+        current_content_revision:
+          type: integer
+          format: int64
+          description: |
+            Task content identity (`tasks.content_revision`) observed
+            during the same live check as `current_task_revision`
+            (additive; omitted when not observed, e.g. a claim read
+            back by event). Advisory only; never compared with
+            `run_task_revision`.
         head_commit:
           type: string
 

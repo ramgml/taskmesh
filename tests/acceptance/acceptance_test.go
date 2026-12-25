@@ -333,15 +333,28 @@ func TestReworkAfterChangesRequested(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if _, err := s.commands.Review(ctx, s.principal, commands.ReviewRequest{
-		TaskID: task.ID, RunID: claimed.Run.ID, TaskRevision: current.Revision,
+	if current.Revision != 3 || current.ContentRevision != 1 {
+		t.Fatalf("after complete revision/content = %d/%d, want 3/1",
+			current.Revision, current.ContentRevision)
+	}
+	firstReview, err := s.commands.Review(ctx, s.principal, commands.ReviewRequest{
+		TaskID: task.ID, RunID: claimed.Run.ID, TaskRevision: current.ContentRevision,
 		Decision: domain.ReviewDecisionChangesRequested,
 		Findings: []domain.ReviewFinding{{
 			ID: domain.NewReviewFindingID(), Severity: "major",
 			Body: "the parser drops the last token", Required: true,
 		}},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("Review: %v", err)
+	}
+	if firstReview.Review.TaskRevision != 1 || firstReview.Review.ContentRevision != 1 {
+		t.Fatalf("review task_revision/content_revision = %d/%d, want 1/1",
+			firstReview.Review.TaskRevision, firstReview.Review.ContentRevision)
+	}
+	if firstReview.Task.Revision != 4 || firstReview.Task.ContentRevision != 1 {
+		t.Fatalf("after changes_requested revision/content = %d/%d, want 4/1",
+			firstReview.Task.Revision, firstReview.Task.ContentRevision)
 	}
 
 	rework, err := s.claims.Claim(ctx, s.principal, claim.Request{TaskID: &task.ID})
@@ -353,6 +366,16 @@ func TestReworkAfterChangesRequested(t *testing.T) {
 	}
 	if rework.Task.FailedAttempts != 0 {
 		t.Fatalf("the rework must not consume the budget: %d", rework.Task.FailedAttempts)
+	}
+	if rework.Run.TaskRevision != firstReview.Review.TaskRevision ||
+		rework.Run.TaskSnapshot.ContentRevision != firstReview.Review.TaskRevision {
+		t.Fatalf("rework run content token = %d/%d, want reviewed content %d",
+			rework.Run.TaskRevision, rework.Run.TaskSnapshot.ContentRevision,
+			firstReview.Review.TaskRevision)
+	}
+	if rework.Task.Revision != 5 || rework.Task.ContentRevision != 1 {
+		t.Fatalf("after rework claim revision/content = %d/%d, want 5/1",
+			rework.Task.Revision, rework.Task.ContentRevision)
 	}
 
 	if _, err := s.runs.Complete(ctx, s.principal, runs.CompleteRequest{
@@ -366,11 +389,22 @@ func TestReworkAfterChangesRequested(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if _, err := s.commands.Review(ctx, s.principal, commands.ReviewRequest{
-		TaskID: task.ID, RunID: rework.Run.ID, TaskRevision: current.Revision,
+	if current.Revision != 6 || current.ContentRevision != 1 {
+		t.Fatalf("after rework complete revision/content = %d/%d, want 6/1",
+			current.Revision, current.ContentRevision)
+	}
+	approved, err := s.commands.Review(ctx, s.principal, commands.ReviewRequest{
+		TaskID: task.ID, RunID: rework.Run.ID, TaskRevision: current.ContentRevision,
 		Decision: domain.ReviewDecisionApproved,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("Approve: %v", err)
+	}
+	if approved.Review.TaskRevision != 1 || approved.Review.ContentRevision != 1 ||
+		approved.Task.Revision != 7 || approved.Task.ContentRevision != 1 {
+		t.Fatalf("approve review/task revisions = review %d/%d, task %d/%d, want content 1 and lifecycle 7",
+			approved.Review.TaskRevision, approved.Review.ContentRevision,
+			approved.Task.Revision, approved.Task.ContentRevision)
 	}
 
 	final, err := s.tasks.Get(ctx, s.principal, task.ID)
@@ -582,8 +616,10 @@ func TestRevisionConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if updated.Revision != task.Revision+1 {
-		t.Fatalf("revision = %d", updated.Revision)
+	if updated.Revision != task.Revision+1 || updated.ContentRevision != task.ContentRevision+1 {
+		t.Fatalf("revision/content = %d/%d, want %d/%d",
+			updated.Revision, updated.ContentRevision,
+			task.Revision+1, task.ContentRevision+1)
 	}
 
 	_, err = s.tasks.Update(ctx, s.principal, tasks.UpdateRequest{

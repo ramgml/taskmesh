@@ -6,6 +6,7 @@ package reviewstore
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -30,25 +31,37 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 // never exists without its findings.
 func (r *Repository) Save(ctx context.Context, tx pgx.Tx, review domain.Review) (domain.Review, error) {
 	var (
-		stored domain.Review
-		head   *string
+		stored      domain.Review
+		head        *string
+		resolvedRaw []byte
 	)
-	err := tx.QueryRow(ctx,
+	resolvedJSON, err := json.Marshal(orEmptyFindingIDs(review.ResolvedFindingIDs))
+	if err != nil {
+		return domain.Review{}, fmt.Errorf("reviewstore: encode resolved finding ids: %w", err)
+	}
+	err = tx.QueryRow(ctx,
 		`INSERT INTO task_reviews (id, task_id, run_id, task_revision, head_commit,
-			reviewer_id, decision, summary)
-		 VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, $8)
+			reviewer_id, decision, summary, resolved_finding_ids)
+		 VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, $8, $9)
 		 RETURNING id, task_id, run_id, task_revision, head_commit, reviewer_id,
-			          decision, summary, created_at`,
+			          decision, summary, created_at, resolved_finding_ids`,
 		review.ID, review.TaskID, review.RunID, review.TaskRevision, review.HeadCommit,
-		review.ReviewerID, string(review.Decision), review.Summary).
+		review.ReviewerID, string(review.Decision), review.Summary, resolvedJSON).
 		Scan(&stored.ID, &stored.TaskID, &stored.RunID, &stored.TaskRevision,
 			&head, &stored.ReviewerID, &stored.Decision, &stored.Summary,
-			&stored.CreatedAt)
+			&stored.CreatedAt, &resolvedRaw)
 	if err != nil {
 		return domain.Review{}, fmt.Errorf("reviewstore: save review: %w", err)
 	}
 	if head != nil {
 		stored.HeadCommit = *head
+	}
+	// No separate content column: the alias always mirrors TaskRevision
+	// (the content token) on save.
+	stored.ContentRevision = stored.TaskRevision
+	stored.ResolvedFindingIDs, err = decodeFindingIDs(resolvedRaw)
+	if err != nil {
+		return domain.Review{}, err
 	}
 
 	stored.Findings = make([]domain.ReviewFinding, 0, len(review.Findings))
@@ -82,7 +95,7 @@ func (r *Repository) saveFinding(ctx context.Context, tx pgx.Tx,
 func (r *Repository) ByID(ctx context.Context, id domain.ReviewID) (domain.Review, error) {
 	review, err := scanReview(r.pool.QueryRow(ctx,
 		`SELECT id, task_id, run_id, task_revision, head_commit, reviewer_id,
-		        decision, summary, created_at
+		        decision, summary, created_at, resolved_finding_ids
 		 FROM task_reviews WHERE id = $1`, id))
 	if err != nil {
 		return domain.Review{}, err
@@ -100,7 +113,7 @@ func (r *Repository) ByID(ctx context.Context, id domain.ReviewID) (domain.Revie
 func (r *Repository) ByRun(ctx context.Context, runID domain.RunID) (domain.Review, error) {
 	review, err := scanReview(r.pool.QueryRow(ctx,
 		`SELECT id, task_id, run_id, task_revision, head_commit, reviewer_id,
-		        decision, summary, created_at
+		        decision, summary, created_at, resolved_finding_ids
 		 FROM task_reviews WHERE run_id = $1`, runID))
 	if err != nil {
 		return domain.Review{}, err
@@ -120,7 +133,7 @@ func (r *Repository) ByTaskTx(ctx context.Context, tx pgx.Tx,
 
 	rows, err := tx.Query(ctx,
 		`SELECT id, task_id, run_id, task_revision, head_commit, reviewer_id,
-		        decision, summary, created_at
+		        decision, summary, created_at, resolved_finding_ids
 		 FROM task_reviews WHERE task_id = $1
 		 ORDER BY created_at DESC, id DESC`, taskID)
 	if err != nil {
@@ -152,10 +165,30 @@ func (r *Repository) ByTaskTx(ctx context.Context, tx pgx.Tx,
 // ByTask returns the reviews of a task, newest first, together with
 // their findings in the store order.
 func (r *Repository) ByTask(ctx context.Context, taskID domain.TaskID) ([]domain.Review, error) {
-	rows, err := r.pool.Query(ctx,
-		`SELECT id, task_id, run_id, task_revision, head_commit, reviewer_id,
-		        decision, summary, created_at
-		 FROM task_reviews WHERE task_id = $1 ORDER BY created_at DESC, id DESC`, taskID)
+	return r.byTask(ctx, taskID, 0)
+}
+
+// ByTaskLimited returns at most limit reviews of a task, newest first,
+// together with their findings in the store order. A non-positive limit
+// returns every review, exactly like ByTask.
+func (r *Repository) ByTaskLimited(ctx context.Context, taskID domain.TaskID,
+	limit int) ([]domain.Review, error) {
+
+	return r.byTask(ctx, taskID, limit)
+}
+
+func (r *Repository) byTask(ctx context.Context, taskID domain.TaskID,
+	limit int) ([]domain.Review, error) {
+
+	query := `SELECT id, task_id, run_id, task_revision, head_commit, reviewer_id,
+		        decision, summary, created_at, resolved_finding_ids
+		 FROM task_reviews WHERE task_id = $1 ORDER BY created_at DESC, id DESC`
+	args := []any{taskID}
+	if limit > 0 {
+		query += ` LIMIT $2`
+		args = append(args, limit)
+	}
+	rows, err := r.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reviewstore: reviews by task: %w", err)
 	}
@@ -242,13 +275,14 @@ type rowScanner interface {
 
 func scanReviewRow(row rowScanner) (domain.Review, error) {
 	var (
-		review   domain.Review
-		decision string
-		head     *string
+		review      domain.Review
+		decision    string
+		head        *string
+		resolvedRaw []byte
 	)
 	err := row.Scan(&review.ID, &review.TaskID, &review.RunID, &review.TaskRevision,
 		&head, &review.ReviewerID, &decision, &review.Summary,
-		&review.CreatedAt)
+		&review.CreatedAt, &resolvedRaw)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return domain.Review{}, domain.ErrNotFound
@@ -258,9 +292,39 @@ func scanReviewRow(row rowScanner) (domain.Review, error) {
 	if head != nil {
 		review.HeadCommit = *head
 	}
+	// No separate content column: the alias always mirrors TaskRevision
+	// (the content token) on read.
+	review.ContentRevision = review.TaskRevision
 	review.Decision = domain.ReviewDecision(decision)
 	review.Findings = []domain.ReviewFinding{}
+	review.ResolvedFindingIDs, err = decodeFindingIDs(resolvedRaw)
+	if err != nil {
+		return domain.Review{}, err
+	}
 	return review, nil
+}
+
+// orEmptyFindingIDs normalizes a nil list to the empty array, so a
+// review without resolved findings is stored and returned as [] rather
+// than null, exactly like findings.
+func orEmptyFindingIDs(ids []domain.ReviewFindingID) []domain.ReviewFindingID {
+	if ids == nil {
+		return []domain.ReviewFindingID{}
+	}
+	return ids
+}
+
+// decodeFindingIDs decodes the resolved_finding_ids jsonb column.
+// Historical rows and a null value read as the empty array.
+func decodeFindingIDs(raw []byte) ([]domain.ReviewFindingID, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return []domain.ReviewFindingID{}, nil
+	}
+	var ids []domain.ReviewFindingID
+	if err := json.Unmarshal(raw, &ids); err != nil {
+		return nil, fmt.Errorf("reviewstore: decode resolved finding ids: %w", err)
+	}
+	return orEmptyFindingIDs(ids), nil
 }
 
 // querier is the common part of a pool and a transaction.

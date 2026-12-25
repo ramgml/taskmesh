@@ -140,7 +140,7 @@ func (s *Service) Cancel(ctx context.Context, principal *auth.Principal,
 	updated := task
 	updated.Status = domain.TaskStatusCancelled
 	updated.CurrentRunID = nil
-	updated, err = s.tasks.Update(ctx, tx, task.ID, task.Revision, updated)
+	updated, err = s.tasks.Update(ctx, tx, task.ID, task.Revision, updated, taskstore.LifecycleOnly)
 	if err != nil {
 		return domain.Task{}, err
 	}
@@ -150,9 +150,10 @@ func (s *Service) Cancel(ctx context.Context, principal *auth.Principal,
 		AgentID: &principal.AgentID,
 		Type:    eventstore.TypeTaskCancelled,
 		Data: map[string]any{
-			"reason":   req.Reason,
-			"revision": updated.Revision,
-			"status":   string(updated.Status),
+			"reason":           req.Reason,
+			"revision":         updated.Revision,
+			"content_revision": updated.ContentRevision,
+			"status":           string(updated.Status),
 		},
 	}); err != nil {
 		return domain.Task{}, err
@@ -191,6 +192,11 @@ type ReviewRequest struct {
 	Summary string
 	// Findings are the structured remarks of the reviewer.
 	Findings []domain.ReviewFinding
+	// ResolvedFindingIDs are the findings of the latest previous
+	// changes_requested review of the same task that this review closes
+	// (SPEC FIND-014). The omitempty tag keeps the idempotency
+	// fingerprint of a review without resolved ids unchanged.
+	ResolvedFindingIDs []domain.ReviewFindingID `json:"resolved_finding_ids,omitempty"`
 	// RequestKey makes the command idempotent.
 	RequestKey domain.RequestKey
 }
@@ -249,6 +255,9 @@ func (s *Service) Review(ctx context.Context, principal *auth.Principal,
 			if err := json.Unmarshal(record.Response, &replayed); err != nil {
 				return ReviewResult{}, fmt.Errorf("commands: decode replayed review: %w", err)
 			}
+			if replayed.Review.ResolvedFindingIDs == nil {
+				replayed.Review.ResolvedFindingIDs = []domain.ReviewFindingID{}
+			}
 			return replayed, nil
 		}
 	}
@@ -266,6 +275,10 @@ func (s *Service) Review(ctx context.Context, principal *auth.Principal,
 			WithDetail("status", string(task.Status))
 	}
 
+	if err := s.validateResolvedFindingIDs(ctx, tx, task.ID, req.ResolvedFindingIDs); err != nil {
+		return ReviewResult{}, err
+	}
+
 	run, err := s.runs.GetTx(ctx, tx, req.RunID)
 	if err != nil {
 		return ReviewResult{}, err
@@ -274,10 +287,23 @@ func (s *Service) Review(ctx context.Context, principal *auth.Principal,
 		return ReviewResult{}, domain.NewError(domain.CodeInvalidRequest,
 			"the run does not belong to the task")
 	}
-	if req.TaskRevision != 0 && req.TaskRevision != task.Revision {
+	// The reported task_revision is a content token: it must match both
+	// the content revision captured by the reviewed run and the current
+	// content revision of the task. The lifecycle revision is not
+	// accepted here; ownership and state are enforced by the locked task
+	// and run above.
+	if req.TaskRevision != 0 && req.TaskRevision != run.TaskRevision {
 		return ReviewResult{}, domain.NewError(domain.CodeInvalidState,
-			"the review does not match the current revision of the task").
-			WithDetail("current_revision", task.Revision).
+			"the review does not match the content revision of the reviewed run").
+			WithDetail("run_task_revision", run.TaskRevision).
+			WithDetail("current_content_revision", task.ContentRevision).
+			WithDetail("reported_revision", req.TaskRevision)
+	}
+	if req.TaskRevision != 0 && req.TaskRevision != task.ContentRevision {
+		return ReviewResult{}, domain.NewError(domain.CodeInvalidState,
+			"the review does not match the current content revision of the task").
+			WithDetail("run_task_revision", run.TaskRevision).
+			WithDetail("current_content_revision", task.ContentRevision).
 			WithDetail("reported_revision", req.TaskRevision)
 	}
 
@@ -299,12 +325,15 @@ func (s *Service) Review(ctx context.Context, principal *auth.Principal,
 		ID:           domain.NewReviewID(),
 		TaskID:       task.ID,
 		RunID:        run.ID,
-		TaskRevision: task.Revision,
+		TaskRevision: run.TaskRevision,
 		HeadCommit:   expectedHead,
 		ReviewerID:   principal.AgentID,
 		Decision:     req.Decision,
 		Summary:      req.Summary,
 		Findings:     req.Findings,
+		// ResolvedFindingIDs was validated against the latest previous
+		// changes_requested review above and is stored as supplied.
+		ResolvedFindingIDs: req.ResolvedFindingIDs,
 	}
 	stored, err := s.reviews.Save(ctx, tx, review)
 	if err != nil {
@@ -327,7 +356,12 @@ func (s *Service) Review(ctx context.Context, principal *auth.Principal,
 	}
 	updated.CurrentRunID = nil
 
-	updated, err = s.tasks.Update(ctx, tx, task.ID, task.Revision, updated)
+	// A review decision is a lifecycle transition: it never changes the
+	// content identity, even for changes_requested, which rewrites the
+	// assignment preference and the continuation base commit. Those are
+	// rework bookkeeping, not a new content version; a content change
+	// stays an explicit PATCH before the next claim.
+	updated, err = s.tasks.Update(ctx, tx, task.ID, task.Revision, updated, taskstore.LifecycleOnly)
 	if err != nil {
 		return ReviewResult{}, err
 	}
@@ -338,17 +372,18 @@ func (s *Service) Review(ctx context.Context, principal *auth.Principal,
 		AgentID: &principal.AgentID,
 		Type:    eventstore.TypeTaskReviewed,
 		Data: map[string]any{
-			"phase":         "decision",
-			"task_id":       string(stored.TaskID),
-			"task_revision": stored.TaskRevision,
-			"summary":       stored.Summary,
-			"findings":      stored.Findings,
-			"head_commit":   stored.HeadCommit,
-			"decision":      string(req.Decision),
-			"review_id":     string(stored.ID),
-			"head":          expectedHead,
-			"revision":      updated.Revision,
-			"status":        string(updated.Status),
+			"phase":            "decision",
+			"task_id":          string(stored.TaskID),
+			"task_revision":    stored.TaskRevision,
+			"summary":          stored.Summary,
+			"findings":         stored.Findings,
+			"head_commit":      stored.HeadCommit,
+			"decision":         string(req.Decision),
+			"review_id":        string(stored.ID),
+			"head":             expectedHead,
+			"revision":         updated.Revision,
+			"content_revision": stored.TaskRevision,
+			"status":           string(updated.Status),
 		},
 	}); err != nil {
 		return ReviewResult{}, err
@@ -371,6 +406,59 @@ func (s *Service) Review(ctx context.Context, principal *auth.Principal,
 		return ReviewResult{}, fmt.Errorf("commands: commit: %w", err)
 	}
 	return ReviewResult{Task: updated, Review: stored}, nil
+}
+
+// validateResolvedFindingIDs checks the resolved finding ids of a review
+// against the latest previous changes_requested review of the same task,
+// inside the review transaction (SPEC FIND-014). An empty list keeps the
+// previous behaviour and needs no previous review. A non-empty list
+// requires such a review, every id must belong to its findings, and
+// duplicates are rejected.
+func (s *Service) validateResolvedFindingIDs(ctx context.Context, tx pgx.Tx,
+	taskID domain.TaskID, ids []domain.ReviewFindingID) error {
+
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[domain.ReviewFindingID]bool, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			return domain.NewError(domain.CodeInvalidRequest,
+				"resolved_finding_ids contains the finding %q more than once", id).
+				WithDetail("finding_id", string(id))
+		}
+		seen[id] = true
+	}
+
+	reviews, err := s.reviews.ByTaskTx(ctx, tx, taskID)
+	if err != nil {
+		return err
+	}
+	var previous *domain.Review
+	for i := range reviews {
+		if reviews[i].Decision == domain.ReviewDecisionChangesRequested {
+			previous = &reviews[i]
+			break
+		}
+	}
+	if previous == nil {
+		return domain.NewError(domain.CodeInvalidRequest,
+			"resolved_finding_ids requires a previous changes_requested review of the same task").
+			WithDetail("finding_id", string(ids[0]))
+	}
+	known := make(map[domain.ReviewFindingID]bool, len(previous.Findings))
+	for _, finding := range previous.Findings {
+		known[finding.ID] = true
+	}
+	for _, id := range ids {
+		if !known[id] {
+			return domain.NewError(domain.CodeInvalidRequest,
+				"resolved finding %q does not belong to the latest previous changes_requested review", id).
+				WithDetail("finding_id", string(id)).
+				WithDetail("previous_review_id", string(previous.ID))
+		}
+	}
+	return nil
 }
 
 // ResolveRequest describes the resolution of a blocked task.
@@ -447,7 +535,7 @@ func (s *Service) Resolve(ctx context.Context, principal *auth.Principal,
 
 	updated := task
 	updated.Status = status
-	updated, err = s.tasks.Update(ctx, tx, task.ID, task.Revision, updated)
+	updated, err = s.tasks.Update(ctx, tx, task.ID, task.Revision, updated, taskstore.LifecycleOnly)
 	if err != nil {
 		return domain.Task{}, err
 	}
@@ -457,9 +545,10 @@ func (s *Service) Resolve(ctx context.Context, principal *auth.Principal,
 		AgentID: &principal.AgentID,
 		Type:    eventstore.TypeTaskResolved,
 		Data: map[string]any{
-			"decision": req.Decision,
-			"revision": updated.Revision,
-			"status":   string(updated.Status),
+			"decision":         req.Decision,
+			"revision":         updated.Revision,
+			"content_revision": updated.ContentRevision,
+			"status":           string(updated.Status),
 		},
 	}); err != nil {
 		return domain.Task{}, err
@@ -587,10 +676,15 @@ func (s *Service) Requeue(ctx context.Context, principal *auth.Principal,
 	updated := task
 	updated.Status = status
 	updated.CurrentRunID = nil
+	// additional_attempts changes max_attempts, an execution-contract
+	// (content) field, so a requeue that raises the budget is a content
+	// change; a plain requeue is lifecycle-only.
+	intent := taskstore.LifecycleOnly
 	if req.AdditionalAttempts > 0 {
 		updated.MaxAttempts = task.MaxAttempts + req.AdditionalAttempts
+		intent = taskstore.ContentChange
 	}
-	updated, err = s.tasks.Update(ctx, tx, task.ID, task.Revision, updated)
+	updated, err = s.tasks.Update(ctx, tx, task.ID, task.Revision, updated, intent)
 	if err != nil {
 		return domain.Task{}, err
 	}
@@ -602,6 +696,7 @@ func (s *Service) Requeue(ctx context.Context, principal *auth.Principal,
 		Data: map[string]any{
 			"reason":              req.Reason,
 			"revision":            updated.Revision,
+			"content_revision":    updated.ContentRevision,
 			"status":              string(updated.Status),
 			"additional_attempts": req.AdditionalAttempts,
 		},

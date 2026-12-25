@@ -167,7 +167,29 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 				if err != nil {
 					return nil, err
 				}
-				detail, err := deps.Tasks.GetDetail(ctx, principal, domain.TaskID(id))
+				reviewsLimit := 0
+				if raw, present := args["reviews_limit"]; present {
+					switch value := raw.(type) {
+					case float64:
+						if value != float64(int64(value)) {
+							return nil, domain.NewError(domain.CodeInvalidRequest,
+								"reviews_limit must be an integer between 1 and %d", tasks.MaxReviewsLimit)
+						}
+						reviewsLimit = int(value)
+					case int:
+						reviewsLimit = value
+					case int64:
+						reviewsLimit = int(value)
+					default:
+						return nil, domain.NewError(domain.CodeInvalidRequest,
+							"reviews_limit must be an integer between 1 and %d", tasks.MaxReviewsLimit)
+					}
+					if reviewsLimit < 1 || reviewsLimit > tasks.MaxReviewsLimit {
+						return nil, domain.NewError(domain.CodeInvalidRequest,
+							"reviews_limit must be an integer between 1 and %d", tasks.MaxReviewsLimit)
+					}
+				}
+				detail, err := deps.Tasks.GetDetail(ctx, principal, domain.TaskID(id), reviewsLimit)
 				if err != nil {
 					return nil, err
 				}
@@ -221,7 +243,7 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 		},
 		{
 			name:        "task_update",
-			description: "Create a new revision of a task. The command requires the expected revision.",
+			description: "Update a task. expected_revision is the lifecycle version (the optimistic concurrency token); a content change also grows content_revision, a no-op or lifecycle-only update leaves it unchanged.",
 			handler: func(ctx context.Context, principal *auth.Principal,
 				args map[string]any) (any, error) {
 				id, err := idArg(args, "task_id")
@@ -499,7 +521,7 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 		},
 		{
 			name:        "task_review",
-			description: "Approve a result or request changes.",
+			description: "Approve a result or request changes. task_revision is the content revision checked by the reviewer (Run.task_revision / the task content_revision), not the lifecycle revision.",
 			handler: func(ctx context.Context, principal *auth.Principal,
 				args map[string]any) (any, error) {
 				id, err := idArg(args, "task_id")
@@ -531,6 +553,13 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 						})
 					}
 				}
+				resolvedFindingIDs := make([]domain.ReviewFindingID, 0)
+				if list, ok := args["resolved_finding_ids"].([]any); ok {
+					for _, item := range list {
+						resolvedFindingIDs = append(resolvedFindingIDs,
+							domain.ReviewFindingID(asString(item)))
+					}
+				}
 				return deps.Commands.Review(ctx, principal, commands.ReviewRequest{
 					TaskID:       domain.TaskID(id),
 					RunID:        domain.RunID(runID),
@@ -539,7 +568,11 @@ func register(server *mcp.Server, deps Dependencies, principal *auth.Principal) 
 					Decision:     domain.ReviewDecision(textArg(args, "decision")),
 					Summary:      textArg(args, "summary"),
 					Findings:     findings,
-					RequestKey:   domain.RequestKey(textArg(args, "request_key")),
+					// ResolvedFindingIDs is validated in the command
+					// transaction against the latest previous
+					// changes_requested review (FIND-014).
+					ResolvedFindingIDs: resolvedFindingIDs,
+					RequestKey:         domain.RequestKey(textArg(args, "request_key")),
 				})
 			},
 		},

@@ -165,3 +165,37 @@ Git read model возвращает `200`, `git_available: false`, Git-поля 
 мутабельный нетипизированный JSONB и не является источником истины. Отдельная
 `task_comments` сейчас избыточна для reviewer → worker доставки; она может
 появиться позднее для общих обсуждений и ссылаться на `review_id`/`finding_id`.
+
+## D21. Content revision отделена от lifecycle version
+
+**Решение.** У Task два монотонных номера (вариант A из
+`CONTENT_REVISION_PROPOSAL.md`). `Task.revision` — lifecycle version: растёт
+на каждом успешном изменении строки и остаётся единственным
+optimistic-concurrency token (`expected_revision` не переименовывается).
+`Task.content_revision` — content identity: растёт только на содержательном
+PATCH. Content fields — все поля `UpdateRequest`, кроме `RequestKey` и
+`ExpectedRevision`, включая `priority`, `max_attempts`, add/remove dependency
+и поля execution/assignment contract; status, current run, fencing,
+`failed_attempts` и lease/lock данные её не меняют. Исторический backfill
+миграции `00005`: `content_revision = revision`, immutable Review/Run/events
+не переписываются.
+
+`Run.task_revision`, `Review.task_revision` и `task_review.task_revision`
+сохраняют legacy wire-имя, но означают content token
+(`TaskSnapshot.content_revision`); аддитивные `content_revision` в
+Task/Run/Review/continuation/Git handoff read model дают явное имя той же
+величине. `Run.task_lifecycle_revision` — опциональная диагностика claim.
+Continuation после `changes_requested` не блокируется расхождением
+исторического token Review с текущим content: блок несёт token Review,
+snapshot нового Run несёт актуальный content.
+
+**Причина.** Одно поле `revision` смешивало concurrency token и идентичность
+содержимого: reviewer приходилось передавать lifecycle token, а равенство
+rework проверялось только сравнением JSON. Разделение сохраняет протокол
+`expected_revision` и делает инвариант rework проверяемым одним числом.
+
+**Цена.** Клиенты различают два номера; старый `task_revision` закрыт
+документацией как content token. Observer views получили аддитивные
+`content_revision`/`run_content_revision` (миграция `00006`), схему observer
+и outbox-семантику это не меняет. Точная историческая lineage до миграции
+не восстанавливается: backfill детерминирован, но консервативен.

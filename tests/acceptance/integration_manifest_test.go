@@ -132,8 +132,10 @@ func TestIntegrationManifestRegistration(t *testing.T) {
 	if updated.IntegrationManifest == nil {
 		t.Fatal("the manifest must be stored")
 	}
-	if updated.Revision != current.Revision+1 {
-		t.Fatalf("revision = %d, want %d", updated.Revision, current.Revision+1)
+	if updated.Revision != current.Revision+1 || updated.ContentRevision != current.ContentRevision+1 {
+		t.Fatalf("revision/content = %d/%d, want %d/%d",
+			updated.Revision, updated.ContentRevision,
+			current.Revision+1, current.ContentRevision+1)
 	}
 
 	// The claim now uses the integration commit as the base.

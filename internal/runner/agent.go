@@ -423,6 +423,7 @@ func (a *Agent) runExecutor(ctx context.Context, workspace string,
 		"instructions":        claim.Task.Instructions,
 		"acceptance_criteria": claim.Task.AcceptanceCriteria,
 		"revision":            claim.Task.Revision,
+		"content_revision":    claim.Task.ContentRevision,
 		"run_id":              claim.Run.ID,
 		"workspace":           workspace,
 		// The runner owns the run: it publishes the result and closes the

@@ -236,21 +236,25 @@ func (d *Dispatch) claimOnce(ctx context.Context, req dispatch.ClaimRequest) (di
 		return dispatch.Claim{}, resultKey, fmt.Errorf("store: insert claim: %w", err)
 	}
 
-	revision := live.task.Revision
+	// The lifecycle version is advisory only; the expected check above
+	// used the run content token (live.run), never this number.
+	lifecycleRevision := live.task.Revision
+	contentRevision := live.task.ContentRevision
 	claim := dispatch.Claim{
-		ClaimID:             claimID,
-		DeliveryID:          ev.DeliveryID,
-		EventID:             ev.EventID,
-		ConsumerID:          req.ConsumerID,
-		Status:              claimStatusActive,
-		LeaseExpiresAt:      leaseExpiresAt,
-		ClaimToken:          token,
-		TaskID:              ev.TaskID,
-		RunID:               live.run.ID,
-		ReviewedRunID:       live.run.ID,
-		RunTaskRevision:     live.run.RunTaskRevision,
-		CurrentTaskRevision: &revision,
-		HeadCommit:          headCommit,
+		ClaimID:                claimID,
+		DeliveryID:             ev.DeliveryID,
+		EventID:                ev.EventID,
+		ConsumerID:             req.ConsumerID,
+		Status:                 claimStatusActive,
+		LeaseExpiresAt:         leaseExpiresAt,
+		ClaimToken:             token,
+		TaskID:                 ev.TaskID,
+		RunID:                  live.run.ID,
+		ReviewedRunID:          live.run.ID,
+		RunTaskRevision:        live.run.RunTaskRevision,
+		CurrentTaskRevision:    &lifecycleRevision,
+		CurrentContentRevision: &contentRevision,
+		HeadCommit:             headCommit,
 	}
 
 	if err := insertDispatchAudit(ctx, tx, req.ConsumerID, "claim", ev.DeliveryID, &claimID,

@@ -113,7 +113,7 @@ func TestUpdateRejectsStaleRevision(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
-	updated, err := f.repo.Update(ctx, tx, created.ID, created.Revision, created)
+	updated, err := f.repo.Update(ctx, tx, created.ID, created.Revision, created, taskstore.LifecycleOnly)
 	if err != nil {
 		t.Fatalf("Update: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestUpdateRejectsStaleRevision(t *testing.T) {
 	}
 	defer tx2.Rollback(ctx)
 
-	_, err = f.repo.Update(ctx, tx2, created.ID, created.Revision, created)
+	_, err = f.repo.Update(ctx, tx2, created.ID, created.Revision, created, taskstore.LifecycleOnly)
 	if domain.CodeOf(err) != domain.CodeRevisionConflict {
 		t.Fatalf("code = %q, want revision_conflict", domain.CodeOf(err))
 	}
@@ -160,7 +160,7 @@ func TestUpdateDoesNotChangeRunSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
-	if _, err := f.repo.Update(ctx, tx, created.ID, before.Revision, changed); err != nil {
+	if _, err := f.repo.Update(ctx, tx, created.ID, before.Revision, changed, taskstore.ContentChange); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -408,7 +408,7 @@ func TestDiagnosticsReportsBlockers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
-	if _, err := f.repo.Update(ctx, tx2, b.ID, b.Revision, b); err != nil {
+	if _, err := f.repo.Update(ctx, tx2, b.ID, b.Revision, b, taskstore.LifecycleOnly); err != nil {
 		t.Fatalf("Update b: %v", err)
 	}
 	if err := tx2.Commit(ctx); err != nil {
@@ -474,7 +474,7 @@ func TestConcurrentUpdatesSerializeOnRevision(t *testing.T) {
 
 			changed := created
 			changed.Title = "changed"
-			_, err = f.repo.Update(ctx, tx, created.ID, created.Revision, changed)
+			_, err = f.repo.Update(ctx, tx, created.ID, created.Revision, changed, taskstore.ContentChange)
 			mutex.Lock()
 			defer mutex.Unlock()
 			switch domain.CodeOf(err) {

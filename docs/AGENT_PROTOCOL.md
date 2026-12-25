@@ -178,13 +178,20 @@ Review с `changes_requested` переводит задачу в `ready`, сох
 каноническом immutable `Review` и доступны через read-модели:
 
 1. Вызовите `task_get`. Ответ содержит `reviews[]` в порядке newest-first и
-   `last_review` (последний Review любого `decision`, либо `null`). Для
+   `last_review` (последний Review любого `decision`, либо `null`). По
+   умолчанию `reviews[]` обрезан до 100 новейших Review; `last_review` при
+   этом всегда полный последний Review. Для более длинной истории передайте
+   `reviews_limit` от 1 до 500. Для
    `changes_requested` прочитайте `review_id`, `task_revision`, `head_commit`,
-   `summary` и полный массив `findings`.
+   `summary` и полный массив `findings`. Повторный Review может закрыть findings предыдущего `changes_requested` Review, передав их id в `resolved_finding_ids` (FIND-014); закрытые id видны только в самом этом Review через `task_get`, а не в continuation.
 2. Выполните `task_claim` для continuation. Ответ continuation содержит
    `review_id`, `continuation_of`, `task_revision`, `head_commit`, `summary` и
    `findings`; `head_commit` равен проверенному head или `null` для non-Git.
-   Сверьте `task_revision` Review с актуальным task snapshot перед работой.
+   Блок также содержит `content_revision` — алиас `task_revision`.
+   `task_revision` блока — исторический content token Review: после
+   content PATCH текущий `content_revision` задачи может быть больше,
+   и это не ошибка. Актуальное содержимое берите из `task_snapshot`
+   нового Run, а не сравнивайте два номера как lifecycle revision.
 3. Для polling используйте `event_list` с фильтром `task_id`/`run_id` и
    курсором. В событии `task.reviewed` фаза `phase: "decision"` означает
    фактический Review и содержит `review_id`, `summary` и `findings`.
@@ -201,9 +208,19 @@ Review с `changes_requested` переводит задачу в `ready`, сох
 
 ## 9. Обновление задачи и события
 
-`task_update` (MCP) и `PATCH /v1/tasks/{id}` (REST) создают новую revision
-задачи. Обязательны `expected_revision` и `request_key`. Содержательный PATCH
+`task_update` (MCP) и `PATCH /v1/tasks/{id}` (REST) обновляют задачу.
+Обязательны `expected_revision` и `request_key`. Содержательный PATCH
 в `running` или `review` отклоняется с `invalid_state`.
+
+У задачи два номера, их нельзя смешивать:
+
+- `revision` — lifecycle version и optimistic-concurrency token. Именно
+  его передавайте как `expected_revision`. Он растёт на каждом изменении
+  строки, включая claim/complete/review.
+- `content_revision` — идентичность содержимого. Он растёт только на
+  содержательном PATCH и не меняется на state-переходах. `task_snapshot`
+  Run и `task_review.task_revision` ссылаются на content revision;
+  lifecycle revision в `task_review` не принимается.
 
 `event_list` (MCP) и `GET /v1/events` (REST) читают поток событий по курсору:
 `after` — последний полученный cursor, `task_id` и `run_id` — фильтры.

@@ -22,8 +22,8 @@ import (
 // expose exactly these columns and nothing else.
 var observerViewColumns = map[string][]string{
 	"observer_project_metadata": {"id", "name"},
-	"observer_task_metadata":    {"id", "project_id", "title", "status", "revision", "updated_at", "current_run_id", "base_commit", "review_policy"},
-	"observer_run_metadata":     {"id", "task_id", "run_task_revision", "attempt", "status", "started_at", "finished_at"},
+	"observer_task_metadata":    {"id", "project_id", "title", "status", "revision", "content_revision", "updated_at", "current_run_id", "base_commit", "review_policy"},
+	"observer_run_metadata":     {"id", "task_id", "run_task_revision", "run_content_revision", "attempt", "status", "started_at", "finished_at"},
 	"observer_run_git_metadata": {"run_id", "base_commit", "head_commit", "result_ref", "git_profile_id"},
 	"observer_event_metadata":   {"source_cursor", "task_id", "run_id", "type", "resulting_status", "created_at"},
 }
@@ -142,8 +142,8 @@ func TestObserverViewsExposeMetadataOnly(t *testing.T) {
 			"https://example.com/source.git", "https://example.com/result.git", "main"})
 
 	taskID := h.InsertRow("tasks",
-		[]string{"project_id", "title", "status", "revision", "instructions", "acceptance_criteria", "context", "review_policy", "base_commit"},
-		[]any{projectID, "Observer task", "review", 7,
+		[]string{"project_id", "title", "status", "revision", "content_revision", "instructions", "acceptance_criteria", "context", "review_policy", "base_commit"},
+		[]any{projectID, "Observer task", "review", 7, 5,
 			"instructions " + secret,
 			`[{"text":"` + secret + `"}]`,
 			`{"note":"` + secret + `"}`,
@@ -168,20 +168,20 @@ func TestObserverViewsExposeMetadataOnly(t *testing.T) {
 
 	var (
 		gotID, gotProject, gotTitle, gotStatus, gotReviewPolicy string
-		gotRevision                                             int64
+		gotRevision, gotContentRevision                         int64
 		gotCurrentRun, gotBaseCommit                            *string
 		gotUpdatedAt                                            time.Time
 	)
-	err := h.QueryRow(`SELECT id::text, project_id::text, title, status, revision,
+	err := h.QueryRow(`SELECT id::text, project_id::text, title, status, revision, content_revision,
 			updated_at, current_run_id::text, base_commit, review_policy
 		FROM observer_task_metadata WHERE id = $1`, taskID).Scan(
-		&gotID, &gotProject, &gotTitle, &gotStatus, &gotRevision,
+		&gotID, &gotProject, &gotTitle, &gotStatus, &gotRevision, &gotContentRevision,
 		&gotUpdatedAt, &gotCurrentRun, &gotBaseCommit, &gotReviewPolicy)
 	if err != nil {
 		t.Fatalf("read observer_task_metadata: %v", err)
 	}
 	if gotID != taskID || gotProject != projectID || gotTitle != "Observer task" ||
-		gotStatus != "review" || gotRevision != 7 || gotReviewPolicy != "required" ||
+		gotStatus != "review" || gotRevision != 7 || gotContentRevision != 5 || gotReviewPolicy != "required" ||
 		gotBaseCommit == nil || *gotBaseCommit != "base-sha" ||
 		gotCurrentRun == nil || *gotCurrentRun != runID {
 		t.Fatalf("observer_task_metadata returned unexpected metadata: %s %s %s %s %d %v %v %v %s",
@@ -189,21 +189,22 @@ func TestObserverViewsExposeMetadataOnly(t *testing.T) {
 	}
 
 	var (
-		gotRunID        string
-		gotTaskID       string
-		gotTaskRevision int64
-		gotAttempt      int
-		gotRunStatus    string
-		gotStartedAt    time.Time
-		gotFinishedAt   time.Time
+		gotRunID              string
+		gotTaskID             string
+		gotTaskRevision       int64
+		gotRunContentRevision int64
+		gotAttempt            int
+		gotRunStatus          string
+		gotStartedAt          time.Time
+		gotFinishedAt         time.Time
 	)
 	err = h.QueryRow(`SELECT id::text, task_id::text, run_task_revision, attempt, status,
-			started_at, finished_at FROM observer_run_metadata WHERE id = $1`, runID).Scan(
-		&gotRunID, &gotTaskID, &gotTaskRevision, &gotAttempt, &gotRunStatus, &gotStartedAt, &gotFinishedAt)
+			started_at, finished_at, run_content_revision FROM observer_run_metadata WHERE id = $1`, runID).Scan(
+		&gotRunID, &gotTaskID, &gotTaskRevision, &gotAttempt, &gotRunStatus, &gotStartedAt, &gotFinishedAt, &gotRunContentRevision)
 	if err != nil {
 		t.Fatalf("read observer_run_metadata: %v", err)
 	}
-	if gotRunID != runID || gotTaskID != taskID || gotTaskRevision != 3 || gotAttempt != 2 || gotRunStatus != "succeeded" {
+	if gotRunID != runID || gotTaskID != taskID || gotTaskRevision != 3 || gotRunContentRevision != 3 || gotAttempt != 2 || gotRunStatus != "succeeded" {
 		t.Fatalf("observer_run_metadata returned unexpected metadata: %s %s %d %d %s",
 			gotRunID, gotTaskID, gotTaskRevision, gotAttempt, gotRunStatus)
 	}

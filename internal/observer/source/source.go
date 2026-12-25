@@ -2,7 +2,8 @@
 // observer read cursor.
 //
 // The observer never reads TaskMesh tables directly (OBS-012): every query in
-// this package targets one of the five views in migrations/00004. The package
+// this package targets one of the five views in migrations/00004 (extended
+// by 00006 with content_revision). The package
 // is read-only with one exception: observer_state.read_cursor is the single
 // durable position of the TaskMesh audit stream (STORE-019, EVT-013).
 package source
@@ -48,24 +49,30 @@ type Project struct {
 	Name string
 }
 
-// Task is one row of observer_task_metadata.
+// Task is one row of observer_task_metadata. Revision is the lifecycle
+// version; ContentRevision is the content identity. The two scales are
+// never compared with each other or with a run content token.
 type Task struct {
-	ID           uuid.UUID
-	ProjectID    uuid.UUID
-	Title        string
-	Status       string
-	Revision     int64
-	UpdatedAt    time.Time
-	CurrentRunID *uuid.UUID
-	BaseCommit   *string
-	ReviewPolicy string
+	ID              uuid.UUID
+	ProjectID       uuid.UUID
+	Title           string
+	Status          string
+	Revision        int64
+	ContentRevision int64
+	UpdatedAt       time.Time
+	CurrentRunID    *uuid.UUID
+	BaseCommit      *string
+	ReviewPolicy    string
 }
 
-// Run is one row of observer_run_metadata.
+// Run is one row of observer_run_metadata. RunTaskRevision is the legacy
+// wire name of the run content token; ContentRevision is the same value
+// under its explicit name (observer_run_metadata.run_content_revision).
 type Run struct {
 	ID              uuid.UUID
 	TaskID          uuid.UUID
 	RunTaskRevision int64
+	ContentRevision int64
 	Attempt         int32
 	Status          string
 	StartedAt       time.Time
@@ -130,7 +137,7 @@ func (r *Reader) Project(ctx context.Context, q Querier, id uuid.UUID) (*Project
 // Task reads one task.
 func (r *Reader) Task(ctx context.Context, q Querier, id uuid.UUID) (*Task, error) {
 	row := q.QueryRow(ctx,
-		"SELECT id, project_id, title, status, revision, updated_at, current_run_id, base_commit, review_policy "+
+		"SELECT id, project_id, title, status, revision, updated_at, current_run_id, base_commit, review_policy, content_revision "+
 			"FROM "+r.View("observer_task_metadata")+" WHERE id = $1", id)
 
 	task, err := scanTask(row)
@@ -146,7 +153,7 @@ func (r *Reader) Task(ctx context.Context, q Querier, id uuid.UUID) (*Task, erro
 // SucceededRuns reads the succeeded runs of a task ordered per OBS-012c.
 func (r *Reader) SucceededRuns(ctx context.Context, q Querier, taskID uuid.UUID) ([]Run, error) {
 	rows, err := q.Query(ctx,
-		"SELECT id, task_id, run_task_revision, attempt, status, started_at, finished_at "+
+		"SELECT id, task_id, run_task_revision, attempt, status, started_at, finished_at, run_content_revision "+
 			"FROM "+r.View("observer_run_metadata")+
 			" WHERE task_id = $1 AND status = 'succeeded'"+
 			" ORDER BY attempt DESC, finished_at DESC NULLS LAST, started_at DESC NULLS LAST, id DESC",
@@ -173,7 +180,7 @@ func (r *Reader) SucceededRuns(ctx context.Context, q Querier, taskID uuid.UUID)
 // Run reads one run.
 func (r *Reader) Run(ctx context.Context, q Querier, id uuid.UUID) (*Run, error) {
 	row := q.QueryRow(ctx,
-		"SELECT id, task_id, run_task_revision, attempt, status, started_at, finished_at "+
+		"SELECT id, task_id, run_task_revision, attempt, status, started_at, finished_at, run_content_revision "+
 			"FROM "+r.View("observer_run_metadata")+" WHERE id = $1", id)
 
 	run, err := scanRun(row)
@@ -271,7 +278,7 @@ func (r *Reader) AuditMax(ctx context.Context, q Querier) (int64, error) {
 func (r *Reader) TasksPage(ctx context.Context, q Querier, statuses []string,
 	afterUpdatedAt time.Time, afterID uuid.UUID, limit int) ([]Task, error) {
 	rows, err := q.Query(ctx,
-		"SELECT id, project_id, title, status, revision, updated_at, current_run_id, base_commit, review_policy "+
+		"SELECT id, project_id, title, status, revision, updated_at, current_run_id, base_commit, review_policy, content_revision "+
 			"FROM "+r.View("observer_task_metadata")+
 			" WHERE status = ANY($1)"+
 			"   AND (updated_at > $2 OR (updated_at = $2 AND id > $3))"+
@@ -302,7 +309,7 @@ func (r *Reader) TasksPage(ctx context.Context, q Querier, statuses []string,
 func (r *Reader) TasksForSnapshot(ctx context.Context, q Querier,
 	projects []string, statuses []string) ([]Task, error) {
 	rows, err := q.Query(ctx,
-		"SELECT id, project_id, title, status, revision, updated_at, current_run_id, base_commit, review_policy "+
+		"SELECT id, project_id, title, status, revision, updated_at, current_run_id, base_commit, review_policy, content_revision "+
 			"FROM "+r.View("observer_task_metadata")+
 			" WHERE project_id = ANY($1::uuid[])"+
 			"   AND (cardinality($2::text[]) = 0 OR status = ANY($2))"+
@@ -383,7 +390,7 @@ func scanTask(row pgx.Row) (*Task, error) {
 	var id, projectID, currentRunID pgtype.UUID
 	var baseCommit *string
 	if err := row.Scan(&id, &projectID, &task.Title, &task.Status, &task.Revision,
-		&task.UpdatedAt, &currentRunID, &baseCommit, &task.ReviewPolicy); err != nil {
+		&task.UpdatedAt, &currentRunID, &baseCommit, &task.ReviewPolicy, &task.ContentRevision); err != nil {
 		return nil, err
 	}
 	task.ID = uuidValue(id)
@@ -401,7 +408,7 @@ func scanRun(row pgx.Row) (*Run, error) {
 	var id, taskID pgtype.UUID
 	var finishedAt *time.Time
 	if err := row.Scan(&id, &taskID, &run.RunTaskRevision, &run.Attempt,
-		&run.Status, &run.StartedAt, &finishedAt); err != nil {
+		&run.Status, &run.StartedAt, &finishedAt, &run.ContentRevision); err != nil {
 		return nil, err
 	}
 	run.ID = uuidValue(id)

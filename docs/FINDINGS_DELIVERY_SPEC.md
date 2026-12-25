@@ -54,7 +54,7 @@
 | Поля continuation | `review_id`, `continuation_of`, `task_revision`, `head_commit`, `summary`, `findings` | имя `head_commit` как в `Review`; вариант writer `reviewed_head_commit` отклонён |
 | Handoff без Git | 200 OK, `git_available: false`, Git-поля `null`, findings сохранены | MCP-008 требует findings в handoff read model; ошибка теряет их. Ожидание tester N-FND-10/S-FND-01 пересмотрено |
 | История reviews | `reviews[]` newest-first (`created_at DESC, id DESC`), без пагинации в первой версии | число review на задачу мало; аддитивная пагинация возможна позже |
-| Ревизия при rework | Числовая `Task.revision` — версия конкурентности жизненного цикла, растёт на state-переходах (текущее поведение). Инвариант REWORK-002 — неизменность *содержания*: `instructions`, `acceptance_criteria`, `context` и содержательный `task_snapshot`. `Review.task_revision` неизменяема | Разводит позицию writer FIND-002 и фактическое поведение `taskstore.Update` (замечание architect п.8). Разделение content/lifecycle revision — отдельное будущее решение (§10) |
+| Ревизия при rework | Числовая `Task.revision` — версия конкурентности жизненного цикла, растёт на state-переходах (текущее поведение). Инвариант REWORK-002 — неизменность *содержания*: `instructions`, `acceptance_criteria`, `context` и содержательный `task_snapshot`. `Review.task_revision` неизменяема | Разводит позицию writer FIND-002 и фактическое поведение `taskstore.Update` (замечание architect п.8). Разделение content/lifecycle revision реализовано (CR-1/CR-2, вариант A): `Task.content_revision` — content identity, `Task.revision` — lifecycle/`expected_revision`; `Review.task_revision` — content token с аддитивным алиасом `content_revision` |
 | Discriminator событий | `task.reviewed` получает `phase`: `submitted` (complete до review, `review_id: null`) и `decision` (фактический review) | architect п.4; новый тип события не требуется |
 | Авторизация чтения findings | Требуется scope `tasks:read` и членство в проекте задачи на всех четырёх точках чтения, включая continuation в claim | writer FIND-009; scope `review` сам по себе права чтения не даёт |
 | `finding.id` в MCP | MCP принимает клиентский `id` так же, как REST; отсутствующий генерируется сервером | Паритет FIND-008; закрывает риск replay-конфликта из tester Q5/N-FND-13 |
@@ -255,8 +255,9 @@ N-FND-10. Точки расширения существующих тестов 
 ## 10. Открытые вопросы вне этой спецификации
 
 1. Разделение числовой `Task.revision` на content revision и lifecycle
-   version (замечание architect п.8) — отдельное решение по протоколу;
-   FIND-002 снимает конфликт формулировками, но не реорганизует модель.
+   version (замечание architect п.8) — **реализовано** (CR-1/CR-2, вариант A,
+   см. D21 в `DECISIONS.md` и FIND-002 в `SPEC.md`): `ContentRevision`
+   растёт только на content PATCH, `Review.task_revision` — content token.
 2. Лимиты и пагинация `reviews` при аномально длинной истории;
    `resolved_finding_ids` из REWORK-005 как отдельное поле ReviewView.
 3. Общая сущность комментариев (`task_comments`), если появится

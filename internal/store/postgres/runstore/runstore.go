@@ -51,14 +51,15 @@ func (r *Repository) Create(ctx context.Context, tx pgx.Tx, run domain.Run) (dom
 		`INSERT INTO task_runs (
 			id, task_id, task_revision, task_snapshot, agent_id, client_instance_id,
 			attempt, fencing_token, status, lease_expires_at, workspace_host_id,
-			workspace_id, continuation_of, review_id, verification_level, result, error)
+			workspace_id, continuation_of, review_id, verification_level, result, error,
+			task_lifecycle_revision)
 		 VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, $9, $10, NULLIF($11, ''),
-			NULLIF($12, ''), $13, $14, $15, $16, $17)
+			NULLIF($12, ''), $13, $14, $15, $16, $17, $18)
 		 RETURNING `+runColumns,
 		run.ID, run.TaskID, run.TaskRevision, snapshot, run.AgentID, run.ClientInstanceID,
 		run.Attempt, int64(run.FencingToken), string(run.Status), run.LeaseExpiresAt,
 		workspaceHost(run), workspaceID(run), run.ContinuationOf, run.ReviewID,
-		string(run.VerificationLevel), result, runError)
+		string(run.VerificationLevel), result, runError, run.TaskLifecycleRevision)
 
 	return scanRun(row)
 }
@@ -291,7 +292,7 @@ const runColumns = `id, task_id, task_revision, task_snapshot, agent_id,
 	workspace_host_id, workspace_id, continuation_of, review_id, verification_level,
 	result, error, salvaged, started_at, finished_at,
 	git_profile_id, source_remote, result_remote, target_branch, result_ref,
-	base_commit, delivery`
+	base_commit, delivery, task_lifecycle_revision`
 
 func scanRun(row pgx.Row) (domain.Run, error) {
 	run, err := scanRunRow(row)
@@ -326,6 +327,7 @@ func scanRunRow(row rowScanner) (domain.Run, error) {
 		targetBranch *string
 		resultRef    *string
 		baseCommit   *string
+		lifecycle    *int64
 	)
 
 	err := row.Scan(
@@ -334,7 +336,7 @@ func scanRunRow(row rowScanner) (domain.Run, error) {
 		&run.LeaseExpiresAt, &hostID, &workspace, &continuation, &reviewID,
 		&verification, &result, &runError, &salvaged, &run.StartedAt, &run.FinishedAt,
 		&profileID, &sourceRemote, &resultRemote,
-		&targetBranch, &resultRef, &baseCommit, &delivery)
+		&targetBranch, &resultRef, &baseCommit, &delivery, &lifecycle)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.Run{}, domain.ErrNotFound
@@ -343,6 +345,7 @@ func scanRunRow(row rowScanner) (domain.Run, error) {
 	}
 
 	run.Status = domain.RunStatus(status)
+	run.TaskLifecycleRevision = lifecycle
 	run.VerificationLevel = domain.VerificationLevel(verification)
 	if clientID != nil {
 		run.ClientInstanceID = *clientID

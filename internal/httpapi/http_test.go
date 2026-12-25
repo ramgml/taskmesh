@@ -980,3 +980,89 @@ func TestFailureCarriesTheSalvagedWorkOverREST(t *testing.T) {
 		t.Fatalf("the salvage is stored as the result: %+v", gitRuns[0].Result)
 	}
 }
+
+// A REST review resolves a subset of the previous changes_requested
+// findings and task_get returns the ids on the new review in its JSON
+// (SPEC FIND-014).
+func TestReviewResolvesPreviousFindingsOverREST(t *testing.T) {
+	f := newFixture(t)
+
+	status, data := f.do(t, http.MethodPost, "/v1/tasks", map[string]any{
+		"title": "resolved over REST", "review_policy": string(domain.ReviewPolicyRequired),
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create status = %d: %s", status, data)
+	}
+	var task domain.Task
+	decode(t, data, &task)
+
+	claimAndComplete := func(key string) domain.Run {
+		status, data := f.do(t, http.MethodPost, "/v1/claims", map[string]any{
+			"task_id": string(task.ID), "request_key": key,
+		})
+		if status != http.StatusOK {
+			t.Fatalf("claim status = %d: %s", status, data)
+		}
+		var claimed struct {
+			Run domain.Run `json:"run"`
+		}
+		decode(t, data, &claimed)
+		status, data = f.do(t, http.MethodPost,
+			fmt.Sprintf("/v1/runs/%s/complete", claimed.Run.ID), map[string]any{
+				"fencing_token": claimed.Run.FencingToken,
+				"result":        map[string]any{"outcome": "success"},
+			})
+		if status != http.StatusOK {
+			t.Fatalf("complete status = %d: %s", status, data)
+		}
+		return claimed.Run
+	}
+
+	findingIDs := []string{
+		"11111111-1111-4111-8111-111111111111",
+		"22222222-2222-4222-8222-222222222222",
+	}
+	first := claimAndComplete("claim-1")
+	status, data = f.do(t, http.MethodPost,
+		fmt.Sprintf("/v1/tasks/%s/review", task.ID), map[string]any{
+			"run_id": string(first.ID), "decision": string(domain.ReviewDecisionChangesRequested),
+			"summary": "fix", "request_key": "review-1",
+			"findings": []any{
+				map[string]any{"id": findingIDs[0], "severity": "major", "body": "one", "required": true},
+				map[string]any{"id": findingIDs[1], "severity": "major", "body": "two", "required": true},
+			},
+		})
+	if status != http.StatusOK {
+		t.Fatalf("first review status = %d: %s", status, data)
+	}
+
+	second := claimAndComplete("claim-2")
+	status, data = f.do(t, http.MethodPost,
+		fmt.Sprintf("/v1/tasks/%s/review", task.ID), map[string]any{
+			"run_id": string(second.ID), "decision": string(domain.ReviewDecisionApproved),
+			"summary": "fixed", "request_key": "review-2",
+			"resolved_finding_ids": []any{findingIDs[0]},
+		})
+	if status != http.StatusOK {
+		t.Fatalf("second review status = %d: %s", status, data)
+	}
+	var reviewed struct {
+		Review domain.Review `json:"review"`
+	}
+	decode(t, data, &reviewed)
+	if len(reviewed.Review.ResolvedFindingIDs) != 1 ||
+		reviewed.Review.ResolvedFindingIDs[0] != domain.ReviewFindingID(findingIDs[0]) {
+		t.Fatalf("resolved = %v", reviewed.Review.ResolvedFindingIDs)
+	}
+
+	status, data = f.do(t, http.MethodGet, "/v1/tasks/"+string(task.ID), nil)
+	if status != http.StatusOK {
+		t.Fatalf("get status = %d: %s", status, data)
+	}
+	if !strings.Contains(string(data), `"resolved_finding_ids":["`+findingIDs[0]+`"]`) {
+		t.Fatalf("task_get JSON misses resolved ids: %s", data)
+	}
+	if !strings.Contains(string(data), `"resolved_finding_ids":[]`) {
+		t.Fatalf("task_get JSON misses empty resolved ids of the first review: %s", data)
+	}
+}

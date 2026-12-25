@@ -598,9 +598,9 @@ func fdAssertFindings(t *testing.T, where string, got []domain.ReviewFinding,
 }
 
 func fdSnapshotContent(snapshot domain.TaskSnapshot) domain.TaskSnapshot {
-	// The numeric revision grows with state transitions. FIND-002 keeps the
-	// content of the requirements immutable across changes_requested and
-	// delivery.
+	// The lifecycle revision grows with state transitions. FIND-002 keeps
+	// the content of the requirements immutable across changes_requested
+	// and delivery, so ContentRevision must stay exactly equal too.
 	snapshot.Revision = 0
 	return snapshot
 }
@@ -624,8 +624,9 @@ func TestFindingsDeliveryNonGitCycleRESTAndMCP(t *testing.T) {
 		"acceptance_criteria": []string{"the token stream is complete"},
 		"review_policy":       string(domain.ReviewPolicyRequired),
 	})
-	if task.Revision != 1 {
-		t.Fatalf("created revision = %d, want 1", task.Revision)
+	if task.Revision != 1 || task.ContentRevision != 1 {
+		t.Fatalf("created revision/content = %d/%d, want 1/1",
+			task.Revision, task.ContentRevision)
 	}
 
 	claimed1, rawClaim1 := f.claimREST("workerA", &task.ID, "claim-cycle-1")
@@ -658,7 +659,7 @@ func TestFindingsDeliveryNonGitCycleRESTAndMCP(t *testing.T) {
 	}
 
 	// S-FND-01: REST review with two findings.
-	review1 := f.reviewREST("reviewer", task.ID, run1.ID, completed1.Task.Revision,
+	review1 := f.reviewREST("reviewer", task.ID, run1.ID, completed1.Task.ContentRevision,
 		"", string(domain.ReviewDecisionChangesRequested), "Исправить парсер",
 		[]map[string]any{
 			fdFinding("11111111-1111-4111-8111-111111111111", "major",
@@ -712,15 +713,26 @@ func TestFindingsDeliveryNonGitCycleRESTAndMCP(t *testing.T) {
 			afterREST.Reviews, afterMCP.Reviews)
 	}
 
-	// FIND-002 / S-FND-08: task content did not change; the review keeps the
-	// revision it checked.
+	// FIND-002 / S-FND-08: task content did not change; the review is bound
+	// to the content revision it checked, while the lifecycle revision grows
+	// on claim, complete and review transitions.
 	if afterREST.Task.Instructions != task.Instructions ||
 		!reflect.DeepEqual(afterREST.Task.AcceptanceCriteria, task.AcceptanceCriteria) {
 		t.Fatalf("task content changed after review: %+v", afterREST.Task)
 	}
-	if review1.Review.TaskRevision != completed1.Task.Revision {
-		t.Fatalf("review task_revision = %d, want the reviewed revision %d",
-			review1.Review.TaskRevision, completed1.Task.Revision)
+	if completed1.Task.Revision != 3 || completed1.Task.ContentRevision != 1 {
+		t.Fatalf("after complete revision/content = %d/%d, want 3/1",
+			completed1.Task.Revision, completed1.Task.ContentRevision)
+	}
+	if review1.Review.TaskRevision != completed1.Task.ContentRevision ||
+		review1.Review.ContentRevision != completed1.Task.ContentRevision {
+		t.Fatalf("review task_revision/content_revision = %d/%d, want content revision %d",
+			review1.Review.TaskRevision, review1.Review.ContentRevision,
+			completed1.Task.ContentRevision)
+	}
+	if afterREST.Task.Revision != 4 || afterREST.Task.ContentRevision != 1 {
+		t.Fatalf("after review revision/content = %d/%d, want 4/1",
+			afterREST.Task.Revision, afterREST.Task.ContentRevision)
 	}
 
 	// The reviewed run stays succeeded and is readable through the runs
@@ -788,13 +800,28 @@ func TestFindingsDeliveryNonGitCycleRESTAndMCP(t *testing.T) {
 	if run2.FencingToken <= run1.FencingToken {
 		t.Fatalf("fencing token did not grow: %d", run2.FencingToken)
 	}
-	if run2.TaskRevision != afterREST.Task.Revision {
-		t.Fatalf("run.task_revision = %d, want pre-claim revision %d",
-			run2.TaskRevision, afterREST.Task.Revision)
+	if run2.TaskRevision != afterREST.Task.ContentRevision {
+		t.Fatalf("run.task_revision = %d, want pre-claim content revision %d",
+			run2.TaskRevision, afterREST.Task.ContentRevision)
+	}
+	if run2.TaskRevision != run1.TaskRevision || run2.TaskRevision != review1.Review.TaskRevision {
+		t.Fatalf("content token changed across rework: run1=%d run2=%d review=%d",
+			run1.TaskRevision, run2.TaskRevision, review1.Review.TaskRevision)
+	}
+	if run2.TaskSnapshot.ContentRevision != run2.TaskRevision ||
+		run2.TaskSnapshot.Revision != afterREST.Task.Revision {
+		t.Fatalf("run2 snapshot revision/content = %d/%d, want lifecycle %d and content %d",
+			run2.TaskSnapshot.Revision, run2.TaskSnapshot.ContentRevision,
+			afterREST.Task.Revision, run2.TaskRevision)
+	}
+	if run2.TaskLifecycleRevision == nil || *run2.TaskLifecycleRevision != afterREST.Task.Revision {
+		t.Fatalf("run2 task_lifecycle_revision = %v, want %d",
+			run2.TaskLifecycleRevision, afterREST.Task.Revision)
 	}
 	block := claimed2.Continuation
 	if block.ReviewID != review1.Review.ID || block.ContinuationOf != run1.ID ||
-		block.TaskRevision != review1.Review.TaskRevision || block.HeadCommit != nil ||
+		block.TaskRevision != review1.Review.TaskRevision ||
+		block.ContentRevision != review1.Review.TaskRevision || block.HeadCommit != nil ||
 		block.Summary != "Исправить парсер" {
 		t.Fatalf("continuation block = %+v", block)
 	}
@@ -805,11 +832,6 @@ func TestFindingsDeliveryNonGitCycleRESTAndMCP(t *testing.T) {
 	if !reflect.DeepEqual(fdSnapshotContent(run1Snapshot), fdSnapshotContent(run2.TaskSnapshot)) {
 		t.Fatalf("task_snapshot content changed:\nreviewed: %+v\nnew:      %+v",
 			run1Snapshot, run2.TaskSnapshot)
-	}
-	if run2.TaskRevision != run1.TaskRevision {
-		// Numeric revisions grow (FIND-002); only content must stay equal.
-		t.Logf("numeric revisions differ as expected: reviewed=%d new=%d",
-			run1.TaskRevision, run2.TaskRevision)
 	}
 
 	// FIND-012: replay of the same request key returns the stored response
@@ -830,17 +852,21 @@ func TestFindingsDeliveryNonGitCycleRESTAndMCP(t *testing.T) {
 		t.Fatalf("runs after replay = %d, want 2", runs)
 	}
 
-	// The content and revision invariant holds after the claim as well.
+	// The content and revision invariant holds after the claim as well: the
+	// lifecycle token grows on the claim while the content identity and the
+	// immutable review token stay the same.
 	afterClaim := f.taskREST("workerA", task.ID)
 	if afterClaim.Task.Instructions != task.Instructions ||
 		!reflect.DeepEqual(afterClaim.Task.AcceptanceCriteria, task.AcceptanceCriteria) {
 		t.Fatalf("task content changed after continuation claim: %+v", afterClaim.Task)
 	}
-	if afterClaim.Task.Revision != review1.Review.TaskRevision {
-		// S-FND-08 / FIND-002 as amended: numeric Task.revision grows on
-		// state transitions; Review.task_revision stays immutable.
-		t.Logf("Task.revision grew on the claim transition: %d (review kept %d)",
-			afterClaim.Task.Revision, review1.Review.TaskRevision)
+	if afterClaim.Task.Revision != afterREST.Task.Revision+1 {
+		t.Fatalf("Task.revision after continuation claim = %d, want %d",
+			afterClaim.Task.Revision, afterREST.Task.Revision+1)
+	}
+	if afterClaim.Task.ContentRevision != review1.Review.TaskRevision {
+		t.Fatalf("Task.content_revision after continuation claim = %d, want review token %d",
+			afterClaim.Task.ContentRevision, review1.Review.TaskRevision)
 	}
 
 	// S-FND-17: the second task is reviewed over MCP with explicit finding
@@ -865,12 +891,18 @@ func TestFindingsDeliveryNonGitCycleRESTAndMCP(t *testing.T) {
 			Body: "MCP finding two", Required: false},
 	}
 	reviewMCPResult := f.reviewMCP("reviewer", task2.ID, claimedMCPFirst.Run.ID,
-		completedMCP.Task.Revision, "", string(domain.ReviewDecisionChangesRequested),
+		completedMCP.Task.ContentRevision, "", string(domain.ReviewDecisionChangesRequested),
 		"MCP summary", []map[string]any{
 			fdFinding(mcpFindingIDs[0], "critical", "mcp.go", 9, "MCP finding one", true),
 			fdFinding(mcpFindingIDs[1], "minor", "", 0, "MCP finding two", false),
 		}, "rev-mcp-1")
 	fdAssertFindings(t, "MCP review response", reviewMCPResult.Review.Findings, wantMCPFindings)
+	if reviewMCPResult.Review.TaskRevision != completedMCP.Task.ContentRevision ||
+		reviewMCPResult.Review.ContentRevision != completedMCP.Task.ContentRevision {
+		t.Fatalf("MCP review task_revision/content_revision = %d/%d, want %d",
+			reviewMCPResult.Review.TaskRevision, reviewMCPResult.Review.ContentRevision,
+			completedMCP.Task.ContentRevision)
+	}
 
 	task2REST := f.taskREST("workerA", task2.ID)
 	task2MCP := f.taskMCP("workerA", task2.ID)
@@ -889,8 +921,15 @@ func TestFindingsDeliveryNonGitCycleRESTAndMCP(t *testing.T) {
 		claimed2MCP.Run.ReviewID == nil || *claimed2MCP.Run.ReviewID != reviewMCPResult.Review.ID {
 		t.Fatalf("MCP continuation run = %+v", claimed2MCP.Run)
 	}
+	if claimed2MCP.Run.TaskRevision != reviewMCPResult.Review.TaskRevision ||
+		claimed2MCP.Run.TaskSnapshot.ContentRevision != reviewMCPResult.Review.TaskRevision {
+		t.Fatalf("MCP continuation run content token = %d/%d, want %d",
+			claimed2MCP.Run.TaskRevision, claimed2MCP.Run.TaskSnapshot.ContentRevision,
+			reviewMCPResult.Review.TaskRevision)
+	}
 	if claimed2MCP.Continuation.Summary != "MCP summary" ||
-		claimed2MCP.Continuation.TaskRevision != reviewMCPResult.Review.TaskRevision {
+		claimed2MCP.Continuation.TaskRevision != reviewMCPResult.Review.TaskRevision ||
+		claimed2MCP.Continuation.ContentRevision != reviewMCPResult.Review.TaskRevision {
 		t.Fatalf("MCP continuation = %+v", claimed2MCP.Continuation)
 	}
 	fdAssertFindings(t, "MCP continuation", claimed2MCP.Continuation.Findings, wantMCPFindings)
@@ -901,11 +940,21 @@ func TestFindingsDeliveryNonGitCycleRESTAndMCP(t *testing.T) {
 	// S-FND-06 / AC-FND-07: approve Run2 and finish the first task.
 	completed2 := f.completeREST("workerA", run2,
 		map[string]any{"outcome": "success", "summary": "parser fixed"}, "complete-cycle-2")
-	approved := f.reviewREST("reviewer", task.ID, run2.ID, completed2.Task.Revision,
+	approved := f.reviewREST("reviewer", task.ID, run2.ID, completed2.Task.ContentRevision,
 		"", string(domain.ReviewDecisionApproved), "Принято",
 		[]map[string]any{}, "rev-approve")
 	if approved.Task.Status != domain.TaskStatusDone {
 		t.Fatalf("status after approve = %q, want done", approved.Task.Status)
+	}
+	if approved.Task.Revision != 7 || approved.Task.ContentRevision != 1 {
+		t.Fatalf("approved task revision/content = %d/%d, want 7/1",
+			approved.Task.Revision, approved.Task.ContentRevision)
+	}
+	if approved.Review.TaskRevision != completed2.Task.ContentRevision ||
+		approved.Review.ContentRevision != completed2.Task.ContentRevision {
+		t.Fatalf("approved review task_revision/content_revision = %d/%d, want %d",
+			approved.Review.TaskRevision, approved.Review.ContentRevision,
+			completed2.Task.ContentRevision)
 	}
 	if approved.Review.Findings == nil || len(approved.Review.Findings) != 0 {
 		t.Fatalf("approved findings = %#v, want empty array", approved.Review.Findings)
@@ -983,7 +1032,7 @@ func TestFindingsDeliveryGenericClaimNext(t *testing.T) {
 		ID: "55555555-5555-4555-8555-555555555555", Severity: "major",
 		Path: "next.go", Line: 3, Body: "rework the next task", Required: true,
 	}}
-	review := f.reviewREST("reviewer", task.ID, first.Run.ID, completed.Task.Revision,
+	review := f.reviewREST("reviewer", task.ID, first.Run.ID, completed.Task.ContentRevision,
 		"", string(domain.ReviewDecisionChangesRequested), "Следующая правка",
 		[]map[string]any{
 			fdFinding(string(wantFindings[0].ID), "major", "next.go", 3,
@@ -1028,7 +1077,7 @@ func TestFindingsDeliveryGenericClaimNext(t *testing.T) {
 		Body: "MCP rework finding", Required: false,
 	}}
 	reviewMCP := f.reviewMCP("reviewer", taskMCP.ID, firstMCP.Run.ID,
-		completedMCP.Task.Revision, "", string(domain.ReviewDecisionChangesRequested),
+		completedMCP.Task.ContentRevision, "", string(domain.ReviewDecisionChangesRequested),
 		"MCP next summary", []map[string]any{
 			fdFinding(string(mcpFindings[0].ID), "minor", "", 0,
 				mcpFindings[0].Body, false),
@@ -1077,7 +1126,7 @@ func TestFindingsDeliveryAssignmentPreference(t *testing.T) {
 		ID: "77777777-7777-4777-8777-777777777777", Severity: "major",
 		Path: "pref.go", Line: 5, Body: "preference finding", Required: true,
 	}}
-	review := f.reviewREST("reviewer", task.ID, first.Run.ID, completed.Task.Revision,
+	review := f.reviewREST("reviewer", task.ID, first.Run.ID, completed.Task.ContentRevision,
 		"", string(domain.ReviewDecisionChangesRequested), "Preference summary",
 		[]map[string]any{
 			fdFinding(string(wantFindings[0].ID), "major", "pref.go", 5,
@@ -1111,9 +1160,11 @@ func TestFindingsDeliveryAssignmentPreference(t *testing.T) {
 		t.Fatalf("expire preferred_until: %v", err)
 	}
 	afterExpire := f.taskREST("workerA", task.ID)
-	if afterExpire.Task.Revision != beforeExpire.Task.Revision {
-		t.Fatalf("SQL deadline update changed revision: %d -> %d",
-			beforeExpire.Task.Revision, afterExpire.Task.Revision)
+	if afterExpire.Task.Revision != beforeExpire.Task.Revision ||
+		afterExpire.Task.ContentRevision != beforeExpire.Task.ContentRevision {
+		t.Fatalf("SQL deadline update changed revisions: lifecycle %d -> %d, content %d -> %d",
+			beforeExpire.Task.Revision, afterExpire.Task.Revision,
+			beforeExpire.Task.ContentRevision, afterExpire.Task.ContentRevision)
 	}
 	claimedB, rawB := f.claimREST("workerB", &task.ID, "pref-b-late")
 	if !claimedB.Claimed || claimedB.Run == nil || claimedB.Continuation == nil {
@@ -1124,7 +1175,8 @@ func TestFindingsDeliveryAssignmentPreference(t *testing.T) {
 	}
 	if claimedB.Run.ContinuationOf == nil || *claimedB.Run.ContinuationOf != first.Run.ID ||
 		claimedB.Run.ReviewID == nil || *claimedB.Run.ReviewID != review.Review.ID ||
-		claimedB.Run.TaskRevision != afterExpire.Task.Revision {
+		claimedB.Run.TaskRevision != afterExpire.Task.ContentRevision ||
+		claimedB.Run.TaskSnapshot.ContentRevision != afterExpire.Task.ContentRevision {
 		t.Fatalf("workerB continuation run = %+v", claimedB.Run)
 	}
 	if claimedB.Continuation.Summary != "Preference summary" {
@@ -1141,7 +1193,7 @@ func TestFindingsDeliveryAssignmentPreference(t *testing.T) {
 	first2, _ := f.claimREST("workerA", &task2.ID, "orig-claim-1")
 	completed2 := f.completeREST("workerA", *first2.Run,
 		map[string]any{"outcome": "success"}, "orig-complete-1")
-	review2 := f.reviewREST("reviewer", task2.ID, first2.Run.ID, completed2.Task.Revision,
+	review2 := f.reviewREST("reviewer", task2.ID, first2.Run.ID, completed2.Task.ContentRevision,
 		"", string(domain.ReviewDecisionChangesRequested), "Original only summary",
 		[]map[string]any{
 			fdFinding("88888888-8888-4888-8888-888888888888", "critical",
@@ -1244,7 +1296,7 @@ func TestFindingsDeliveryGitHandoff(t *testing.T) {
 		ID: "99999999-9999-4999-8999-999999999999", Severity: "major",
 		Path: "git.go", Line: 17, Body: "git finding one", Required: true,
 	}}
-	review1 := f.reviewREST("reviewer", task.ID, run1.ID, completed1.Task.Revision,
+	review1 := f.reviewREST("reviewer", task.ID, run1.ID, completed1.Task.ContentRevision,
 		fdHeadH1, string(domain.ReviewDecisionChangesRequested), "Git review one",
 		[]map[string]any{
 			fdFinding(string(findings1[0].ID), "major", "git.go", 17,
@@ -1313,6 +1365,7 @@ func TestFindingsDeliveryGitHandoff(t *testing.T) {
 	if claimed2.Continuation.HeadCommit == nil ||
 		*claimed2.Continuation.HeadCommit != fdHeadH1 ||
 		claimed2.Continuation.TaskRevision != review1.Review.TaskRevision ||
+		claimed2.Continuation.ContentRevision != review1.Review.TaskRevision ||
 		claimed2.Continuation.Summary != "Git review one" {
 		t.Fatalf("Git continuation block = %+v", claimed2.Continuation)
 	}
@@ -1334,7 +1387,7 @@ func TestFindingsDeliveryGitHandoff(t *testing.T) {
 		ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Severity: "minor",
 		Path: "git.go", Line: 23, Body: "git finding two", Required: false,
 	}}
-	review2 := f.reviewREST("reviewer", task.ID, run2.ID, completed2.Task.Revision,
+	review2 := f.reviewREST("reviewer", task.ID, run2.ID, completed2.Task.ContentRevision,
 		fdHeadH2, string(domain.ReviewDecisionChangesRequested), "Git review two",
 		[]map[string]any{
 			fdFinding(string(findings2[0].ID), "minor", "git.go", 23,
@@ -1466,7 +1519,7 @@ func TestFindingsDeliveryEventsRESTAndMCP(t *testing.T) {
 		ID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", Severity: "major",
 		Path: "events.go", Line: 31, Body: "event finding", Required: true,
 	}}
-	review := f.reviewREST("reviewer", task.ID, first.Run.ID, completed.Task.Revision,
+	review := f.reviewREST("reviewer", task.ID, first.Run.ID, completed.Task.ContentRevision,
 		"", string(domain.ReviewDecisionChangesRequested), "Event summary",
 		[]map[string]any{
 			fdFinding(string(findings[0].ID), "major", "events.go", 31,
@@ -1499,6 +1552,10 @@ func TestFindingsDeliveryEventsRESTAndMCP(t *testing.T) {
 	if decision["task_revision"] != float64(review.Review.TaskRevision) {
 		t.Fatalf("decision task_revision = %v, want %d",
 			decision["task_revision"], review.Review.TaskRevision)
+	}
+	if decision["content_revision"] != float64(review.Review.TaskRevision) {
+		t.Fatalf("decision content_revision = %v, want %d",
+			decision["content_revision"], review.Review.TaskRevision)
 	}
 	if decision["head_commit"] != review.Review.HeadCommit {
 		t.Fatalf("decision head_commit = %v, want %q",
@@ -1533,7 +1590,7 @@ func TestFindingsDeliveryEmptyAndFindingShape(t *testing.T) {
 	first, _ := f.claimREST("workerA", &emptyTask.ID, "empty-claim-1")
 	completed := f.completeREST("workerA", *first.Run,
 		map[string]any{"outcome": "success"}, "empty-complete-1")
-	f.reviewREST("reviewer", emptyTask.ID, first.Run.ID, completed.Task.Revision,
+	f.reviewREST("reviewer", emptyTask.ID, first.Run.ID, completed.Task.ContentRevision,
 		"", string(domain.ReviewDecisionChangesRequested), "",
 		[]map[string]any{}, "empty-review-1")
 	detailREST := f.taskREST("workerA", emptyTask.ID)
@@ -1578,7 +1635,7 @@ func TestFindingsDeliveryEmptyAndFindingShape(t *testing.T) {
 		{ID: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", Severity: "major",
 			Path: "shape.go", Line: 0, Body: "path only", Required: false},
 	}
-	f.reviewMCP("reviewer", shapeTask.ID, shapeFirst.Run.ID, shapeCompleted.Task.Revision,
+	f.reviewMCP("reviewer", shapeTask.ID, shapeFirst.Run.ID, shapeCompleted.Task.ContentRevision,
 		"", string(domain.ReviewDecisionChangesRequested), "Shape summary",
 		[]map[string]any{
 			fdFinding(string(wantShape[0].ID), "critical", "", 0, wantShape[0].Body, false),
@@ -1627,7 +1684,7 @@ func TestFindingsDeliveryMultipleCycles(t *testing.T) {
 		ID: "11111111-aaaa-4aaa-8aaa-111111111111", Severity: "major",
 		Path: "cycle.go", Line: 4, Body: "cycle one finding", Required: true,
 	}}
-	review1 := f.reviewREST("reviewer", task.ID, firstRun.ID, completed1.Task.Revision,
+	review1 := f.reviewREST("reviewer", task.ID, firstRun.ID, completed1.Task.ContentRevision,
 		"", string(domain.ReviewDecisionChangesRequested), "Cycle one summary",
 		[]map[string]any{
 			fdFinding(string(findings1[0].ID), "major", "cycle.go", 4,
@@ -1656,7 +1713,7 @@ func TestFindingsDeliveryMultipleCycles(t *testing.T) {
 		{ID: "33333333-aaaa-4aaa-8aaa-333333333333", Severity: "minor",
 			Path: "cycle.go", Line: 0, Body: "cycle two finding two", Required: false},
 	}
-	review2 := f.reviewREST("reviewer", task.ID, run2.ID, completed2.Task.Revision,
+	review2 := f.reviewREST("reviewer", task.ID, run2.ID, completed2.Task.ContentRevision,
 		"", string(domain.ReviewDecisionChangesRequested), "Cycle two summary",
 		[]map[string]any{
 			fdFinding(string(findings2[0].ID), "critical", "cycle.go", 8,
@@ -1691,7 +1748,8 @@ func TestFindingsDeliveryMultipleCycles(t *testing.T) {
 	if third.Continuation.Summary != "Cycle two summary" ||
 		third.Continuation.ReviewID != review2.Review.ID ||
 		third.Continuation.ContinuationOf != run2.ID ||
-		third.Continuation.TaskRevision != review2.Review.TaskRevision {
+		third.Continuation.TaskRevision != review2.Review.TaskRevision ||
+		third.Continuation.ContentRevision != review2.Review.TaskRevision {
 		t.Fatalf("Run3 continuation block = %+v", third.Continuation)
 	}
 	fdAssertFindings(t, "Run3 continuation", third.Continuation.Findings, findings2)
@@ -1774,7 +1832,7 @@ func TestFindingsDeliveryAuthorization(t *testing.T) {
 	first, _ := f.claimREST("workerA", &task.ID, "auth-claim-1")
 	completed := f.completeREST("workerA", *first.Run,
 		map[string]any{"outcome": "success"}, "auth-complete-1")
-	review := f.reviewREST("reviewer", task.ID, first.Run.ID, completed.Task.Revision,
+	review := f.reviewREST("reviewer", task.ID, first.Run.ID, completed.Task.ContentRevision,
 		"", string(domain.ReviewDecisionChangesRequested), secretSummary,
 		[]map[string]any{
 			fdFinding("ffffffff-ffff-4fff-8fff-ffffffffffff", "major",
@@ -1896,7 +1954,7 @@ func TestFindingsDeliveryAuthorization(t *testing.T) {
 	firstNoRead, _ := f.claimREST("workerA", &taskNoRead.ID, "no-read-claim-first")
 	completedNoRead := f.completeREST("workerA", *firstNoRead.Run,
 		map[string]any{"outcome": "success"}, "no-read-complete-first")
-	f.reviewREST("reviewer", taskNoRead.ID, firstNoRead.Run.ID, completedNoRead.Task.Revision,
+	f.reviewREST("reviewer", taskNoRead.ID, firstNoRead.Run.ID, completedNoRead.Task.ContentRevision,
 		"", string(domain.ReviewDecisionChangesRequested), secretSummary,
 		[]map[string]any{
 			fdFinding("abababab-abab-4aba-8aba-abababababab", "major",
@@ -1936,7 +1994,7 @@ func TestFindingsDeliveryAuthorization(t *testing.T) {
 	_, _, body = f.httpError("noReview", http.MethodPost,
 		fmt.Sprintf("/v1/tasks/%s/review", task.ID), map[string]any{
 			"run_id":        string(first.Run.ID),
-			"task_revision": review.Task.Revision,
+			"task_revision": review.Review.TaskRevision,
 			"decision":      string(domain.ReviewDecisionApproved),
 			"summary":       "should fail",
 			"request_key":   "no-review-rest",
@@ -1945,7 +2003,7 @@ func TestFindingsDeliveryAuthorization(t *testing.T) {
 	_, mcpText = f.mcpError("noReview", "task_review", map[string]any{
 		"task_id":       string(task.ID),
 		"run_id":        string(first.Run.ID),
-		"task_revision": review.Task.Revision,
+		"task_revision": review.Review.TaskRevision,
 		"decision":      string(domain.ReviewDecisionApproved),
 		"summary":       "should fail",
 		"request_key":   "no-review-mcp",
@@ -1955,9 +2013,10 @@ func TestFindingsDeliveryAuthorization(t *testing.T) {
 		t.Fatalf("unauthorized review created a review: %d -> %d", reviewsBefore, reviews)
 	}
 
-	// N-FND-07: a review with a stale revision is rejected and creates no
-	// review or findings rows.
-	staleRevision := completed.Task.Revision - 1
+	// N-FND-07: a review with a stale content revision is rejected and
+	// creates no review or findings rows. The lifecycle token is not a
+	// content token either (FIND-002).
+	staleRevision := completed.Task.ContentRevision + 1
 	_, _, body = f.httpError("reviewer", http.MethodPost,
 		fmt.Sprintf("/v1/tasks/%s/review", task.ID), map[string]any{
 			"run_id":        string(first.Run.ID),
@@ -2028,7 +2087,7 @@ func TestFindingsDeliveryEventsProjectIsolation(t *testing.T) {
 	first, _ := f.claimREST("workerA", &task.ID, "iso-claim-1")
 	completed := f.completeREST("workerA", *first.Run,
 		map[string]any{"outcome": "success"}, "iso-complete-1")
-	f.reviewREST("reviewer", task.ID, first.Run.ID, completed.Task.Revision,
+	f.reviewREST("reviewer", task.ID, first.Run.ID, completed.Task.ContentRevision,
 		"", string(domain.ReviewDecisionChangesRequested), secretSummary,
 		[]map[string]any{
 			fdFinding("12121212-1212-4121-8121-121212121212", "major",

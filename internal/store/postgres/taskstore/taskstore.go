@@ -32,6 +32,23 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 	return &Repository{pool: pool}
 }
 
+// UpdateIntent classifies a task update for the content revision counter.
+//
+// Revision (lifecycle version) grows on every update. ContentRevision
+// grows only for a ContentChange; a LifecycleOnly update leaves the
+// content identity untouched, so a run snapshot and a review keep binding
+// to the same content version across state transitions. The intent is
+// computed by the service layer from the actual field diff; the store
+// never trusts a client supplied content revision.
+type UpdateIntent int
+
+const (
+	// LifecycleOnly updates state/runtime fields only.
+	LifecycleOnly UpdateIntent = iota
+	// ContentChange updates at least one content field.
+	ContentChange
+)
+
 // Create stores a new task and returns the stored revision.
 //
 // The task is created with status pending; the transition to ready happens
@@ -63,6 +80,9 @@ func (r *Repository) create(ctx context.Context, q querier, task domain.Task) (d
 	if err != nil {
 		return domain.Task{}, fmt.Errorf("taskstore: encode integration manifest: %w", err)
 	}
+	if task.ContentRevision < 1 {
+		task.ContentRevision = 1
+	}
 
 	row := q.QueryRow(ctx,
 		`INSERT INTO tasks (
@@ -70,16 +90,17 @@ func (r *Repository) create(ctx context.Context, q querier, task domain.Task) (d
 			status, priority, required_capabilities, execution_policy, review_policy,
 			workspace_mode, exclusive_resources, max_attempts, lease_seconds,
 			available_at, context, git_profile_id, base_commit, integration_manifest,
-			assignment_policy, preferred_agent_id, preferred_until, created_by)
+			assignment_policy, preferred_agent_id, preferred_until, created_by, content_revision)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-			COALESCE($16::timestamptz, now()), $17, $18, NULLIF($19, ''), $20, $21, $22, $23, $24)
+			COALESCE($16::timestamptz, now()), $17, $18, NULLIF($19, ''), $20, $21, $22, $23, $24, $25)
 		 RETURNING `+Columns,
 		task.ID, task.ProjectID, task.ParentTaskID, task.Title, task.Instructions, criteria,
 		string(task.Status), task.Priority, capabilityStrings(task.RequiredCapabilities),
 		string(task.ExecutionPolicy), string(task.ReviewPolicy), string(task.WorkspaceMode),
 		orEmptyStrings(task.ExclusiveResources), task.MaxAttempts, task.LeaseSeconds,
 		nullTime(task.AvailableAt), contextJSON, task.GitProfileID, task.BaseCommit, manifest,
-		string(task.AssignmentPolicy), task.PreferredAgentID, task.PreferredUntil, task.CreatedBy)
+		string(task.AssignmentPolicy), task.PreferredAgentID, task.PreferredUntil, task.CreatedBy,
+		task.ContentRevision)
 
 	return scanTask(row)
 }
@@ -116,9 +137,13 @@ func (r *Repository) Lock(ctx context.Context, tx pgx.Tx, id domain.TaskID) (dom
 //
 // The caller passes the revision it has read. When the stored revision has
 // moved on, the update is rejected with domain.ErrRevisionConflict and
-// nothing is written (SPEC §13, ACC-011).
+// nothing is written (SPEC §13, ACC-011). The lifecycle revision grows on
+// every successful update; the content revision grows only when the
+// caller classifies the update as ContentChange, decided from the actual
+// field diff under the same row lock (a client supplied content revision
+// is never trusted).
 func (r *Repository) Update(ctx context.Context, tx pgx.Tx, id domain.TaskID,
-	expectedRevision int64, task domain.Task) (domain.Task, error) {
+	expectedRevision int64, task domain.Task, intent UpdateIntent) (domain.Task, error) {
 
 	criteria, err := json.Marshal(orEmptyStrings(task.AcceptanceCriteria))
 	if err != nil {
@@ -136,6 +161,7 @@ func (r *Repository) Update(ctx context.Context, tx pgx.Tx, id domain.TaskID,
 	row := tx.QueryRow(ctx,
 		`UPDATE tasks SET
 			revision = revision + 1,
+			content_revision = content_revision + CASE WHEN $25 THEN 1 ELSE 0 END,
 			title = $3,
 			instructions = $4,
 			acceptance_criteria = $5,
@@ -167,7 +193,8 @@ func (r *Repository) Update(ctx context.Context, tx pgx.Tx, id domain.TaskID,
 		orEmptyStrings(task.ExclusiveResources), task.MaxAttempts, task.AvailableAt,
 		contextJSON, task.GitProfileID, task.BaseCommit, manifest,
 		string(task.AssignmentPolicy), task.PreferredAgentID, task.PreferredUntil,
-		string(task.Status), task.FailedAttempts, task.CurrentRunID, int64(task.FencingSeq))
+		string(task.Status), task.FailedAttempts, task.CurrentRunID, int64(task.FencingSeq),
+		intent == ContentChange)
 
 	updated, err := scanTask(row)
 	if err != nil {
@@ -185,8 +212,10 @@ func (r *Repository) Update(ctx context.Context, tx pgx.Tx, id domain.TaskID,
 func (r *Repository) revisionConflict(ctx context.Context, tx pgx.Tx,
 	id domain.TaskID, expectedRevision int64) error {
 
-	var current int64
-	err := tx.QueryRow(ctx, `SELECT revision FROM tasks WHERE id = $1`, id).Scan(&current)
+	var current, currentContent int64
+	err := tx.QueryRow(ctx,
+		`SELECT revision, content_revision FROM tasks WHERE id = $1`, id).
+		Scan(&current, &currentContent)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.ErrNotFound
 	}
@@ -196,6 +225,7 @@ func (r *Repository) revisionConflict(ctx context.Context, tx pgx.Tx,
 	return domain.NewError(domain.CodeRevisionConflict,
 		"task %s has revision %d, expected %d", id, current, expectedRevision).
 		WithDetail("current_revision", current).
+		WithDetail("current_content_revision", currentContent).
 		WithDetail("expected_revision", expectedRevision)
 }
 
@@ -558,7 +588,7 @@ func (r *Repository) hasCycle(ctx context.Context, tx pgx.Tx,
 }
 
 // Columns is the column list of a task row.
-const Columns = `id, revision, project_id, parent_task_id, title, instructions,
+const Columns = `id, revision, content_revision, project_id, parent_task_id, title, instructions,
 	acceptance_criteria, status, priority, required_capabilities, execution_policy,
 	review_policy, workspace_mode, exclusive_resources, max_attempts, failed_attempts,
 	lease_seconds, available_at, current_run_id, fencing_seq, context, git_profile_id,
@@ -605,7 +635,7 @@ func scanTaskRow(row rowScanner) (domain.Task, error) {
 	)
 
 	err := row.Scan(
-		&task.ID, &task.Revision, &task.ProjectID, &parentID, &task.Title,
+		&task.ID, &task.Revision, &task.ContentRevision, &task.ProjectID, &parentID, &task.Title,
 		&task.Instructions, &criteria, &status, &task.Priority,
 		&capability, &policy, &review, &workspace, &resources, &task.MaxAttempts,
 		&task.FailedAttempts, &task.LeaseSeconds, &task.AvailableAt,

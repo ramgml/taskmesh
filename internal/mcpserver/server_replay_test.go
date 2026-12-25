@@ -235,3 +235,88 @@ func TestArtifactPutReplaySurvivesARestart(t *testing.T) {
 		t.Fatalf("sha256 = %q, want %q", downloaded.Artifact.SHA256, sha256Hex(content))
 	}
 }
+
+// A second MCP review resolves a subset of the findings of the first
+// changes_requested review; task_get exposes them on the new review
+// (SPEC FIND-014).
+func TestTaskReviewResolvesPreviousFindingsOverMCP(t *testing.T) {
+	f := newFixture(t)
+
+	var task domain.Task
+	if err := json.Unmarshal([]byte(f.callOK(t, "task_create", map[string]any{
+		"title": "resolved over MCP", "review_policy": string(domain.ReviewPolicyRequired),
+	})), &task); err != nil {
+		t.Fatalf("decode task: %v", err)
+	}
+
+	claimAndComplete := func(key string) domain.Run {
+		var claimed struct {
+			Run domain.Run `json:"run"`
+		}
+		if err := json.Unmarshal([]byte(f.callOK(t, "task_claim", map[string]any{
+			"task_id": string(task.ID), "request_key": key,
+		})), &claimed); err != nil {
+			t.Fatalf("decode claim %s: %v", key, err)
+		}
+		f.callOK(t, "task_complete", map[string]any{
+			"run_id": string(claimed.Run.ID), "fencing_token": claimed.Run.FencingToken,
+			"result": map[string]any{"outcome": "success"},
+		})
+		return claimed.Run
+	}
+
+	findingIDs := []string{
+		"11111111-1111-4111-8111-111111111111",
+		"22222222-2222-4222-8222-222222222222",
+	}
+	first := claimAndComplete("claim-1")
+	f.callOK(t, "task_review", map[string]any{
+		"task_id": string(task.ID), "run_id": string(first.ID),
+		"decision": string(domain.ReviewDecisionChangesRequested), "summary": "fix",
+		"request_key": "review-1",
+		"findings": []any{
+			map[string]any{"id": findingIDs[0], "severity": "major", "body": "one", "required": true},
+			map[string]any{"id": findingIDs[1], "severity": "major", "body": "two", "required": true},
+		},
+	})
+
+	second := claimAndComplete("claim-2")
+	// An unknown resolved id is rejected over MCP as well.
+	result := f.call(t, "task_review", map[string]any{
+		"task_id": string(task.ID), "run_id": string(second.ID),
+		"decision": string(domain.ReviewDecisionApproved), "summary": "fixed",
+		"resolved_finding_ids": []any{"33333333-3333-4333-8333-333333333333"},
+	})
+	if code := f.errorCode(t, result); code != string(domain.CodeInvalidRequest) {
+		t.Fatalf("unknown resolved id code = %s, want invalid_request", code)
+	}
+
+	var reviewed struct {
+		Review domain.Review `json:"review"`
+	}
+	if err := json.Unmarshal([]byte(f.callOK(t, "task_review", map[string]any{
+		"task_id": string(task.ID), "run_id": string(second.ID),
+		"decision": string(domain.ReviewDecisionApproved), "summary": "fixed",
+		"request_key":          "review-2",
+		"resolved_finding_ids": []any{findingIDs[1]},
+	})), &reviewed); err != nil {
+		t.Fatalf("decode review: %v", err)
+	}
+	if len(reviewed.Review.ResolvedFindingIDs) != 1 ||
+		reviewed.Review.ResolvedFindingIDs[0] != domain.ReviewFindingID(findingIDs[1]) {
+		t.Fatalf("resolved = %v", reviewed.Review.ResolvedFindingIDs)
+	}
+
+	var detail struct {
+		LastReview domain.Review `json:"last_review"`
+	}
+	if err := json.Unmarshal([]byte(f.callOK(t, "task_get", map[string]any{
+		"task_id": string(task.ID),
+	})), &detail); err != nil {
+		t.Fatalf("decode task_get: %v", err)
+	}
+	if len(detail.LastReview.ResolvedFindingIDs) != 1 ||
+		detail.LastReview.ResolvedFindingIDs[0] != domain.ReviewFindingID(findingIDs[1]) {
+		t.Fatalf("task_get resolved = %v", detail.LastReview.ResolvedFindingIDs)
+	}
+}
